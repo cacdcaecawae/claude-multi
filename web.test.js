@@ -997,7 +997,9 @@ const press = async (key, shift = false) => {
     const rows = () => [...on().querySelectorAll('.pvRow span')].map((s) => s.textContent).join(','), tabs = () => [...pv.querySelectorAll('.pvTab span')].map((s) => s.textContent).join(',');
     const open = async (n) => { [...on().querySelectorAll('.pvRow')].find((r) => r.textContent === n).click(); await wait(300); };
     out.push(!pv.hidden && !document.querySelector('#pvSash').hidden, tabs(), rows());
+    const dl = pv.querySelector('[data-pv=dl]'); out.push(dl.hidden); // a folder: nothing to download
     await open('图7.pptx'); out.push(tabs(), on().querySelector('.pvWait')?.textContent ?? 'loaded', decodeURIComponent(on().querySelector('iframe').getAttribute('src')));
+    out.push(dl.hidden, decodeURIComponent(dl.getAttribute('href')), dl.getAttribute('download')); // shown as its PDF, downloaded as itself
     const deck = on(); pv.querySelector('[data-pvt="0"]').click(); await wait(100); out.push(rows(), deck.isConnected && !!deck.querySelector('iframe'));
     pv.querySelector('[data-pvt="1"]').click(); pv.querySelector('[data-pv=up]').click(); await wait(300); out.push(tabs(), rows());
     pv.querySelector('[data-pvt="0"]').click(); await open('x.exe'); out.push(!!on().querySelector('.pvWait a[download]'));
@@ -1009,7 +1011,8 @@ const press = async (key, shift = false) => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); out.push(pv.hidden === NARROW.matches);
     if (!pv.hidden) pv.querySelector('[data-pv=close]').click(); out.push(pv.hidden, document.querySelector('#pvSash').hidden, tabs() || 'none');
     d.remove(); return out.join(' | '); })()`),
-    '1 | figs | npm i | true | figs | old,图7.pptx,a.png,x.exe | figs,图7.pptx | 正在用 PowerPoint 转成 PDF…（第一次要几秒） | /api/peek/图7.pptx?path=D:\\figs\\图7.pptx'
+    '1 | figs | npm i | true | figs | old,图7.pptx,a.png,x.exe | true | figs,图7.pptx | 正在用 PowerPoint 转成 PDF…（第一次要几秒） | /api/peek/图7.pptx?path=D:\\figs\\图7.pptx'
+    + ' | false | /api/peek/图7.pptx?path=D:\\figs\\图7.pptx&raw=1 | 图7.pptx'
     + ' | old,图7.pptx,a.png,x.exe | true | figs,figs | old,图7.pptx,a.png,x.exe | true | IMG | 没有这个文件：D:\\figs\\missing.png | 预览要等网页服务重启后才能用'
     + ' | figs,figs,x.exe,a.png,missing.png | true | true | true | none');
   console.log('browser 预览 ok');
