@@ -1225,6 +1225,23 @@ function codexDb(home, name) {
 // has_user_event column is left 0), not archived, not a helper agent's, their folder still there; newest first. An account's read again only once its list changed (the database or
 // its write-ahead log written); a read that fails (a write in flight) keeps the last one.
 const gptHeads = new Map();
+// The thread each running Codex took as it started (pid → its id). Codex takes one at its start (0.173: its
+// thread-writer-locks/<id>.lock made a few seconds in), its row in the database only once its first message is sent; so
+// several new ones in one folder of one account are told apart by these: each the first lock made since it started, in
+// the order they started. Without it the first message's thread went to whichever came first (2026-12-12: three in one
+// folder, the conversation shown on an idle one's terminal and the one at work on none)
+function gptStarts(home, marks) {
+  const dir = path.join(home, 'thread-writer-locks'), own = new Map(), taken = new Set();
+  const locks = ls(dir).filter((n) => n.endsWith('.lock') && !n.startsWith('.')) // (.coordination.lock is Codex's own)
+    .flatMap((n) => { try { return [{ id: n.slice(0, -5), at: fs.statSync(path.join(dir, n)).mtimeMs }]; } catch { return []; } }).sort((a, b) => a.at - b.at);
+  for (const m of [...marks].sort((a, b) => a.since - b.since)) {
+    const l = locks.find((x) => !taken.has(x.id) && x.at >= m.since - 2000 && x.at <= m.since + 60000);
+    if (l) { taken.add(l.id); own.set(m.pid, l.id); }
+  }
+  return own;
+}
+// a thread another running Codex took as it started: not one for m
+const gptTheirs = (own, pid) => new Set([...own].filter(([p]) => p !== pid).map(([, id]) => id));
 function listGpt(reg = load()) {
   const out = [], marks = gptMarks();
   gptAccounts(reg).forEach((g, acct) => {
@@ -1244,9 +1261,10 @@ function listGpt(reg = load()) {
     // ponytail: bound once; a Codex that opens another conversation from its resume list later keeps the first one's
     const mine = marks.filter((m) => sameDir(m.home, g.home)), taken = new Set(mine.map((m) => m.id).filter(Boolean));
     const lockAt = (id) => { try { return fs.statSync(path.join(g.home, 'thread-writer-locks', `${id}.lock`)).mtimeMs; } catch { return 0; } };
+    const own = gptStarts(g.home, mine);
     for (const m of mine.filter((x) => !x.id)) {
-      const since = (at) => (at >= m.since - 5000 ? at : 0);
-      const t = (r?.rows ?? []).filter((x) => !taken.has(x.id) && sameDir(longPath(x.cwd), m.cwd))
+      const since = (at) => (at >= m.since - 5000 ? at : 0), theirs = gptTheirs(own, m.pid), rows = (r?.rows ?? []).filter((x) => !taken.has(x.id) && !theirs.has(x.id));
+      const t = rows.find((x) => x.id === own.get(m.pid)) ?? rows.filter((x) => sameDir(longPath(x.cwd), m.cwd))
         .map((x) => ({ x, at: since(x.made) || since(lockAt(x.id)) })).filter((c) => c.at).sort((a, b) => a.at - b.at)[0]?.x;
       if (t) { m.id = t.id; taken.add(t.id); gptMark(m); }
     }
@@ -4094,9 +4112,11 @@ async function web() {
       t.gpt.id = marks.find((m) => m.pid === t.pid)?.id ?? null;
       if (!t.gpt.id) {
         const d = codexDb(t.gpt.home, 'state_5.sqlite'), taken = new Set([...live.map((x) => x.gpt.id), ...marks.map((m) => m.id)].filter(Boolean));
+        const own = gptStarts(t.gpt.home, marks.filter((m) => sameDir(m.home, t.gpt.home))), theirs = gptTheirs(own, t.pid); // (its own once it's had a message)
         try {
-          t.gpt.id = d.prepare("select id, cwd from threads where created_at_ms >= ? and source not like '%subagent%' order by created_at_ms").all(t.gpt.since - 5000)
-            .find((r) => !taken.has(r.id) && sameDir(longPath(r.cwd), t.cwd))?.id ?? null;
+          const rows = d.prepare("select id, cwd from threads where created_at_ms >= ? and source not like '%subagent%' order by created_at_ms").all(t.gpt.since - 5000)
+            .filter((r) => !taken.has(r.id) && !theirs.has(r.id));
+          t.gpt.id = (rows.find((r) => r.id === own.get(t.pid)) ?? rows.find((r) => sameDir(longPath(r.cwd), t.cwd)))?.id ?? null;
         } finally { d.close(); }
         if (t.gpt.id && t.marked) markWeb(t);
       }

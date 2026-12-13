@@ -823,6 +823,21 @@ if (SESSION0) {
   require('child_process').spawnSync(process.execPath, [cli, 'notify', 'gpt', j({ type: 'agent-turn-complete', 'thread-id': 't1' })], { env: env2 });
   const card = JSON.parse(fs.readFileSync(path.join(cm2, 'inbox', fs.readdirSync(path.join(cm2, 'inbox'))[0]), 'utf8'));
   assert.deepEqual([JSON.parse(fs.readFileSync(mark, 'utf8')).id, card.pid, card.gpt], ['t1', keep.pid, true]);
+  // two new ones in that folder, neither with a message yet, each holding the thread it took as it started (its lock a
+  // few seconds in; not in the database till its first message): the first message's thread goes to the one holding it,
+  // not to the one listed first
+  const two = [0, 1].map(() => require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']));
+  const [pa, pb] = two.map((p) => p.pid).sort((x, y) => String(x).localeCompare(String(y))), t0 = Date.now(); // pa's marker listed first
+  const locks = path.join(home, 'thread-writer-locks'), lockAt = (id, at) => { fs.writeFileSync(path.join(locks, `${id}.lock`), ''); fs.utimesSync(path.join(locks, `${id}.lock`), at / 1000, at / 1000); };
+  fs.mkdirSync(locks);
+  for (const [pid, since, id] of [[pa, t0 - 20000, 'tA'], [pb, t0 - 10000, 't5']]) {
+    fs.writeFileSync(path.join(marks, `${pid}.json`), j({ pid, home, cwd: work, since, id: null, web: false })); lockAt(id, since + 3000);
+  }
+  const st2 = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  st2.prepare('insert into threads values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('t5', null, long(work), '对齐', null, null, '你接手', t0, t0 - 7000, null, null, 0, 0, 'cli');
+  st2.close();
+  assert.deepEqual([listing(), ...[pa, pb].map((p) => JSON.parse(fs.readFileSync(path.join(marks, `${p}.json`), 'utf8')).id)], [[['t5', pb], ['t1', keep.pid]], null, 't5']);
+  two.forEach((p) => p.kill()); fs.rmSync(locks, { recursive: true });
   keep.kill();
   fs.rmSync(root2, { recursive: true, force: true });
   // Codex on a question of its own (a new account's first start: its plugins' hooks to trust), not at its input box: the
