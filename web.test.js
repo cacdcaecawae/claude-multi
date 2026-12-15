@@ -937,7 +937,25 @@ const press = async (key, shift = false) => {
   gemRes.write(`event: data\ndata: ${JSON.stringify(codex('• Working (1s • esc to interrupt)'))}\n\n`);
   await until("/^GPT 正在回复/.test(hg.el.querySelector('.live .busy')?.textContent ?? '')");
   assert.equal(await evaluate("hg.el.querySelector('.live .hm.user.pending .lab')"), null);
-  await evaluate('closeConv(hg)'); await both("state.sessions = state.sessions.filter((x) => x.id !== 'GPT1')");
+  // its own question (files to edit, as 0.177 draws it in place of its box): a card with what it asks and its options, as
+  // Claude's, not 正在回复 (nor 停止: Esc would cancel what it asks); its tab waits; a message isn't typed into it (kept
+  // in the box, said why); an option clicked: the arrow keys to it, then Enter. Answered: the card gone, at work again
+  const codexAsks = '\x1b[2J\x1b[H' + ['› 改个文件', '', '• Added a.txt (+1 -0)', '', '  Would you like to make the following edits?', '', '  Description: Apply proposed file edits', '', '',
+    '› 1. Yes, proceed (y)', "  2. Yes, and don't ask again for these files (a)", '  3. No, and tell Codex what to do differently (esc)', '', '  Press enter to confirm or esc to cancel'].join('\r\n');
+  gemRes.write(`event: data\ndata: ${JSON.stringify(codexAsks)}\n\n`);
+  await until("hg.live === 'ask' && !!hg.el.querySelector('.live .ask .pick')");
+  assert.deepEqual(await evaluate("[hg.el.querySelector('.live .ask .q').textContent, [...hg.el.querySelectorAll('.live .ask .pick')].map((b) => b.textContent), !!hg.el.querySelector('.live .busy'), hg.el.querySelector('.go').classList.contains('stop'), !!hg.g.strip.querySelector('.tab.on .x.ask')]"),
+    ['Would you like to make the following edits?\nDescription: Apply proposed file edits', ['1Yes, proceed', "2Yes, and don't ask again for these files", '3No, and tell Codex what to do differently'], false, false, true]);
+  inputs.length = 0;
+  await evaluate("{ const t = hg.el.querySelector('.send textarea'); t.value = '先别改'; t.dispatchEvent(new Event('input')); hg.el.querySelector('.go').click(); }");
+  await until("/GPT 在等你先在上面选一项/.test(document.querySelector('#toast').textContent)");
+  assert.deepEqual([inputs, await evaluate("hg.el.querySelector('.send textarea').value")], [[], '先别改']);
+  await evaluate("{ const t = hg.el.querySelector('.send textarea'); t.value = ''; t.dispatchEvent(new Event('input')); hg.el.querySelector('.live .ask [data-pick=\"2\"]').click(); }");
+  for (let i = 0; i < 60 && inputs.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(inputs, ['\x1b[B', '\r']);
+  gemRes.write(`event: data\ndata: ${JSON.stringify(codex('• Working (2s • esc to interrupt)'))}\n\n`);
+  await until("hg.live === 'busy' && !hg.el.querySelector('.live .ask')");
+  await evaluate("closeConv(hg); document.querySelector('#toast').style.display = 'none'"); await both("state.sessions = state.sessions.filter((x) => x.id !== 'GPT1')"); // (its note off the page: the next test points where it sits)
   historyId = 'A'; histFeed = null; termGem = ''; gemRes = null;
   console.log('browser GPT 正在回复 ok');
   // a picture clicked: big in the middle of the page (no new tab), Esc puts it away; Ctrl+click left to the browser
@@ -1077,7 +1095,9 @@ const press = async (key, shift = false) => {
     btn(g1).click(); closeConv(b); await wait(100);
     out.push(groups.length, g1.min, a.el.classList.contains('on'));
     // shown, its screen idle while the list says it's at it (its teammates working): its tab still turns
-    a.live = ''; sA.busy = true; drawTabs(g1); out.push(a.started, !!g1.strip.querySelector('.tab.on .spin')); sA.busy = false; drawTabs(g1);
+    // (its row found again: the page reads its list every few seconds, and the one found before the waits above may be out of it)
+    const sNow = state.sessions.find((x) => x.id === a.id);
+    a.live = ''; sNow.busy = true; drawTabs(g1); out.push(a.started, !!g1.strip.querySelector('.tab.on .spin')); sNow.busy = false; drawTabs(g1);
     closeConv(a); return out.join(' | '); })()`),
     '2 | false | false | true | true | false | b | true | true | 展开这一栏 | true,false | 0 | true | x ask | visible | block | 1 | false | true | a,b | true | true | 1 | false | true | true | true');
   console.log('browser 收起这一栏 ok');
