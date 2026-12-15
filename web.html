@@ -2848,7 +2848,7 @@ function makeConv(body, title) {
   // connected, or a menu waiting (the message would be typed into it, and its Enter pick what's highlighted: "No, exit")
   const cantSend = () => (sending ? '上一条还在发，稍等一下'
     : !key || c.ended ? (c.started && !c.ended ? '还在连接，稍等一下再发' : '这个对话没有在运行，先点上面的「接着聊」')
-    : menuNow && !typeNow ? `${c.gem ? 'Gemini' : 'Claude'} 在等你先在上面选一项，选完再发（你写的还在输入框里）` : '');
+    : menuNow && !typeNow ? `${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（你写的还在输入框里）` : '');
   // One message, whole and in order: its pictures (uploaded, each path pasted, Claude attaching it), its text as a paste
   // (its new lines stay in it), then Enter on its own; the next waits till this one is through. Typed in one piece with
   // its Enter, a long text was taken for a paste, the Enter with it for a new line, and the message sat there unsent.
@@ -2899,7 +2899,7 @@ function makeConv(body, title) {
       }
       // asked again after the wait: the conversation ended, or a menu came up (Enter would pick what's highlighted)
       if (!current() || c.ended) return back('这个对话换了会话、终端或已结束，消息已放回草稿');
-      if (menuNow && !(answer && typeNow)) return back(`${c.gem ? 'Gemini' : 'Claude'} 在等你先在上面选一项，选完再发（消息放回了输入框）`);
+      if (menuNow && !(answer && typeNow)) return back(`${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（消息放回了输入框）`);
       const lost = '没发出去，消息放回了输入框'; // a step that didn't reach Claude: no Enter after it
       // each step to the terminal the message began on: switched to another account meanwhile, the rest isn't sent
       const step = (d) => (current() ? input(d) : Promise.resolve(false));
@@ -2914,7 +2914,7 @@ function makeConv(body, title) {
         for (const end = Date.now() + 4000; imagesShown() < before + pics.length && Date.now() < end;) await new Promise((ok) => setTimeout(ok, 100));
         // asked again after that wait: a menu up now would take the words and the Enter
         if (!current() || c.ended) return back('这个对话换了会话、终端或已结束，消息已放回草稿');
-        if (menuNow && !(answer && typeNow)) return back(`${c.gem ? 'Gemini' : 'Claude'} 在等你先在上面选一项，选完再发（消息放回了输入框）`);
+        if (menuNow && !(answer && typeNow)) return back(`${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（消息放回了输入框）`);
       }
       if (text && !(await step(`\x1b[200~${text.replace(/\n/g, '\r')}\x1b[201~`))) return back(lost);
       // the Enter not through: back here too (the words may still sit in Claude's own box)
@@ -3101,12 +3101,14 @@ function makeConv(body, title) {
     // a Gemini one's: its screen, or the service's (its record: at a tool, say). A GPT one's: Codex's status row at once
     // (the service's word comes 5–8 s later, its record read every few seconds), else the service's; the row is gone
     // while the answer streams, so it holds 8 s, the service caught up by then (none once 停止 is pressed: the row still
-    // there a moment after it doesn't hold it again; nor once it has ended)
+    // there a moment after it doesn't hold it again; nor once it has ended). Its own question (a command to run, files to
+    // edit: Codex asks unless its account is set never to) off its screen too, a card as Claude's: unseen, this said
+    // 「GPT 正在回复」 for good, and a message sent then was typed into the question, its Enter taking an option
     const told = !c.ended && state?.sessions.find((x) => x.id === c.id)?.busy ? [] : null;
     const sc = (c.gem || c.gpt) && term && !c.ended ? screen() : null;
     if (c.gem) queued = (sc?.queue ?? []).map((text) => ({ text, at: 0, cut: true })); // (its row may be cut short: one of yours that starts so)
     if (c.gpt && sc?.busy && Date.now() - stopAt > 3000) workAt = Date.now();
-    const { busy, menu } = c.gpt ? { busy: sc?.busy || told || (!c.ended && Date.now() - workAt < 8000 ? [] : null), menu: null }
+    const { busy, menu } = c.gpt ? { busy: sc?.busy || told || (!c.ended && Date.now() - workAt < 8000 ? [] : null), menu: sc?.menu ?? null }
       : c.gem ? { busy: sc?.busy || (sc?.writing ? null : told), menu: sc?.menu ?? null } : term && !c.ended ? screen() : {};
     const here = menu?.opts.find((o) => o.n === menu.cur);
     // 「Type something」: which option it is, per question, kept from when it still said so (written in, it shows the words)

@@ -1092,6 +1092,19 @@ if (SESSION0) {
   assert.deepEqual([loading.starting, loading.busy], [true, null]);
   const mcp = parseCodexScreen(['› 统计一下，一共多少个算法函数', '', '• Starting MCP servers (1/2): computer-use (0s • esc to interrupt)', ...foot]);
   assert.deepEqual([mcp.starting, mcp.busy?.[1]], [true, 'Starting MCP servers']); // (its words: up to the first bracket)
+  // its own question in place of its box (as 0.177 drew them): a command to run; files to edit on a narrow screen (a
+  // phone's: its heading and its long options over two rows each, › moved to the second); its hooks to trust (no heading
+  // known: the rows over its options). None at its box, nor for a list that isn't numbered (/hooks)
+  const yes = [{ n: 1, label: 'Yes, proceed' }], no = { n: 3, label: 'No, and tell Codex what to do differently' };
+  assert.deepEqual(parseCodexScreen(['› 建个文件夹', '', '', '    ▸ Running mkdir out', '', '', '  Would you like to run the following command?', '', '  Environment: local', '', '  $ mkdir out', '', '',
+    '› 1. Yes, proceed (y)', "  2. Yes, and don't ask again for commands that start with `mkdir out` (p)", '  3. No, and tell Codex what to do differently (esc)', '', '  Press enter to confirm or esc to cancel']).menu,
+  { cur: 1, ask: 'Would you like to run the following command?\nEnvironment: local\n$ mkdir out', opts: [...yes, { n: 2, label: "Yes, and don't ask again for commands that start with `mkdir out`" }, no] });
+  assert.deepEqual(parseCodexScreen(['› 改个文件', '', '', '• Added a.txt (+1 -0)', '    1 +hello', '    + Show details', '', '', '  Would you like to make the following', '  edits?', '', '  Description: Apply proposed file edits',
+    '  Destination:', '  C:\\work\\a.txt', '', '', '  1. Yes, proceed (y)', "› 2. Yes, and don't ask again for these files", '     (a)', '  3. No, and tell Codex what to do differently', '     (esc)', '', '  Press enter to confirm or esc to cancel']).menu,
+  { cur: 2, ask: 'Would you like to make the following\nedits?\nDescription: Apply proposed file edits\nDestination:\nC:\\work\\a.txt', opts: [...yes, { n: 2, label: "Yes, and don't ask again for these files" }, no] });
+  assert.deepEqual(parseCodexScreen(['', '  Hooks need review', '  3 hooks are new or changed.', '› 1. Review hooks', '  2. Trust all and continue', "  3. Continue without trusting (hooks won't run)", '  enter confirm · esc skip']).menu,
+    { cur: 1, ask: 'Hooks need review\n3 hooks are new or changed.', opts: [{ n: 1, label: 'Review hooks' }, { n: 2, label: 'Trust all and continue' }, { n: 3, label: "Continue without trusting (hooks won't run)" }] });
+  assert.equal(parseCodexScreen(['  Hooks', '  Event          Installed', '› SessionStart   1', '  UserPromptSubmit 1', '', '  enter details · esc close']).menu, null);
   console.log('codex screen ok');
 }
 // What's on Claude's screen (screen.js, the page's and the 管家's): a question's options, the trust question, and
@@ -1532,6 +1545,24 @@ if (SESSION0) {
   for (const data of ['\x1b[200~长长的一段\r第二行\x1b[201~', '\r', '\x1b[B', '\r', 'ok', '\r']) await inputApi(null, { key: 'codex', data });
   assert.deepEqual(keys.map((k) => k.replace(CODEX_END, '<End>').replace(/\x1b\[13;28;13;[01];16;1_/g, '<S>')),
     ['长长的一段<S><S>第二行', '<End>\r', '\x1b[B', '\r', 'ok', '<End>\r']);
+  // a GPT one on a question of its own, no page looking: read off the output kept for a page, a moment after it stops (a
+  // frame half drawn isn't read): it waits, and one note says so (none more as its cursor moves); answered, gone; asked
+  // again, told again; nothing written since the last look: not read again
+  const askRows = ['› 建个文件夹', '', '    ▸ Running mkdir out', '', '  Would you like to run the following command?', '', '  $ mkdir out', '', '',
+    '› 1. Yes, proceed (y)', '  2. Yes, and don\'t ask again for commands that start with `mkdir out` (p)', '  3. No, and tell Codex what to do differently (esc)', '', '  Press enter to confirm or esc to cancel'];
+  const gnotes = [], gt = { w: 100, h: 30, cwd: path.join('C:', 'work', 'proj'), pid: 7, buf: askRows.join('\r\n'), gpt: { id: 'T1', outs: 1, outAt: Date.now() } };
+  const gctx = { gptLive: () => [gt], codexAsk: require('./claude-multi').codexAsk, replay: (t) => t.buf, gptSessions: () => [{ id: 'T1', title: '建文件夹' }], path, gptCache: 'kept',
+    dropNote: (n, pid) => gnotes.push([n.kind, n.id, n.title, n.project, n.gpt, pid]) };
+  const gptAsks = vm.runInNewContext(part(js, '  const gptAsks = async () => {', '\n  setInterval(gptAsks') + '\ngptAsks;', gctx);
+  await gptAsks(); assert.equal(gt.gpt.ask, undefined);
+  gt.gpt.outAt -= 1000; await gptAsks();
+  assert.deepEqual([gt.gpt.ask?.cur, gt.gpt.ask?.opts.length, gnotes, gctx.gptCache], [1, 3, [['ask', 'T1', '建文件夹', 'proj', true, 7]], null]);
+  gt.buf = '\x1b[2J\x1b[H' + askRows.join('\r\n').replace('› 1.', '  1.').replace('  2.', '› 2.'); gt.gpt.outs++; await gptAsks();
+  assert.deepEqual([gt.gpt.ask.cur, gnotes.length], [2, 1]);
+  gt.buf = '\x1b[2J\x1b[H' + ['› 建个文件夹', '', '• Working (3s • esc to interrupt)', '', '› Ask Codex to do anything', '', '  ? for shortcuts'].join('\r\n'); gt.gpt.outs++; await gptAsks();
+  assert.deepEqual([gt.gpt.ask, gt.gpt.told], [null, null]);
+  gt.buf = askRows.join('\r\n'); gt.gpt.outs++; await gptAsks(); await gptAsks();
+  assert.deepEqual([gt.gpt.ask.cur, gnotes.length], [1, 2]);
   for (const codex of [true, false]) {
     const stdin = new Writable({ write(chunk, encoding, done) { process.nextTick(() => done(Error('EPIPE'))); } });
     stdin.on('error', () => {});

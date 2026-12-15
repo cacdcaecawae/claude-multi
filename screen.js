@@ -84,10 +84,38 @@
   // starting: not up yet, a message sent meanwhile held till it is: its conversation loading (「Waiting for startup · esc
   // cancel」 under its box), then its plugins' MCP servers starting (its status row 「• Starting MCP servers (1/2): …」), a
   // minute and more with many plugins
+  // menu: a question of its own in place of its box (0.177: a command to run, files to edit, each asked unless its account
+  // is set never to ask; its hooks to trust), as Claude's: under what it asks, its options numbered, › on the one Enter
+  // takes (the arrow keys move it), a long one going on on the rows under it; its last row says Enter confirms (「Press
+  // enter to confirm or esc to cancel」). What it asks: the rows over the options from its heading (「Would you like to
+  // …」), else the few right over them. A key's hint at an option's end, (y) or (esc), left out: here it's clicked
   function parseCodexScreen(rows) {
     const row = rows.map((r) => /^\s*[•◦]\s+(\S.*?)\s+\(.*esc to interrupt\)/.exec(r)).filter(Boolean).pop();
-    return { busy: row ? [row[0], row[1], ''] : null, menu: null,
+    return { busy: row ? [row[0], row[1], ''] : null, menu: codexMenu(rows),
       starting: /^Starting MCP servers/.test(row?.[1] ?? '') || rows.some((r) => /Waiting for startup/.test(r)) };
+  }
+  function codexMenu(rows) {
+    const foot = rows.findLastIndex((r) => r.trim());
+    if (foot < 2 || !/\benter\b.*\besc\b/i.test(rows[foot])) return null;
+    let z = foot - 1; while (z > 0 && !rows[z].trim()) z--;
+    let a = z; while (a > 0 && rows[a - 1].trim()) a--;
+    const opts = [], said = []; // the rows over the last one: its options, and what it asks when no row parts them
+    for (const r of rows.slice(a, z + 1)) {
+      const m = /^\s*(›)?\s*(\d+)\.\s+(\S.*)$/.exec(r);
+      if (m && +m[2] === opts.length + 1) opts.push({ n: +m[2], label: m[3].trim(), on: !!m[1] });
+      else if (opts.length) opts[opts.length - 1].label += ' ' + r.trim();
+      else said.push(r.trim());
+    }
+    const cur = opts.find((o) => o.on)?.n;
+    if (opts.length < 2 || !cur) return null;
+    let q = a - 1; while (q > 0 && !rows[q].trim()) q--;
+    if (!said.length && q >= 0 && rows[q].trim()) {
+      const over = rows.slice(Math.max(0, q - 12), q + 1), h = over.findLastIndex((r) => /^\s*(Would you like|Do you|Allow)\b/.test(r));
+      let from = h;
+      if (h < 0) for (from = over.length - 1; from > 0 && over[from - 1].trim();) from--; // no heading known: the rows right over them
+      said.unshift(...over.slice(from).map((r) => r.trim()).filter(Boolean));
+    }
+    return { cur, ask: said.join('\n'), opts: opts.map((o) => ({ n: o.n, label: o.label.replace(/\s*\((?:[a-z]|esc)\)$/i, '') })) };
   }
   if (typeof module !== 'undefined') module.exports = { parseScreen, parseAgyScreen, parseCodexScreen }; else Object.assign(root, { parseScreen, parseAgyScreen, parseCodexScreen });
 })(this);

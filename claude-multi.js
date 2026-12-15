@@ -2325,6 +2325,19 @@ async function screenRows(key, { max = 5000, still = 800 } = {}) {
   term.dispose();
   return rows;
 }
+// A Codex's own question as its screen has it now (screen.js: its menu; null: none), with no page looking: what a page is
+// sent as it connects (the output kept for it) drawn on a terminal of its size here
+async function codexAsk(past, cols, rows) {
+  const { Terminal } = require('@xterm/headless'), { Unicode11Addon } = require('@xterm/addon-unicode11');
+  const vt = new Terminal({ cols, rows, allowProposedApi: true });
+  try {
+    vt.loadAddon(new Unicode11Addon()); vt.unicode.activeVersion = '11'; // CJK two columns wide, as the page draws them
+    await new Promise((ok) => vt.write(past, ok));
+    const b = vt.buffer.active, out = [];
+    for (let i = 0; i < vt.rows; i++) out.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
+    return require('./screen.js').parseCodexScreen(out).menu;
+  } finally { vt.dispose(); }
+}
 // A Codex screen on a question of its own (hooks to trust, a folder, an update…) instead of its input box: its first line,
 // for the 管家 to pass on. null at its input box, or with nothing to tell (still starting: typed to as before)
 function codexBlocked(rows) {
@@ -4136,10 +4149,32 @@ async function web() {
       // ponytail: its records opened afresh each look (3 s) for each one running; cache on the database's change, as listGpt does, if many run
       const last = gptTurn(s.home, s.id);
       s.busy = last?.status === 'inProgress' && last.started >= (s.since ?? 0) - 5000;
+      if (t?.gpt.ask) { s.wait = true; s.busy = false; } // on a question of its own (gptAsks): its turn still going in its record
     }
     gptCache = list; gptAt = Date.now();
     return list;
   };
+  // A GPT one here on a question of its own (a command to run, files to edit: Codex asks unless its account is set never
+  // to). Its notify says nothing of it (0.177) and its record has its turn going, so the list said 正在回复 for good and
+  // nothing told you. Its screen is read here (codexAsk) each 3 s it wrote since the last look, once it's been still a
+  // moment (a frame half drawn reads as no question): on one, it waits on you, not busy (the list, its tab), and a note
+  // says so once a question, as a Claude one's (the page, the island, the phones); answered, it's gone at the next look.
+  // shortcut: its kept output (256 KB at most) drawn afresh each look, ~25 ms; a terminal kept per Codex if that shows
+  const gptAsks = async () => {
+    for (const t of gptLive().filter((x) => x.gpt.outs !== x.gpt.read && Date.now() - (x.gpt.outAt ?? 0) >= 400)) try {
+      t.gpt.read = t.gpt.outs;
+      const m = await codexAsk(replay(t), t.w, t.h), was = t.gpt.ask;
+      if (t.gone) continue;
+      t.gpt.ask = m;
+      if (!m !== !was) gptCache = null;
+      if (!m) t.gpt.told = null;
+      else if (t.gpt.id && t.gpt.told !== m.ask) {
+        t.gpt.told = m.ask;
+        dropNote({ kind: 'ask', project: path.basename(t.cwd), msg: '需要你确认一下', title: gptSessions().find((s) => s.id === t.gpt.id)?.title ?? null, id: t.gpt.id, gpt: true }, t.pid);
+      }
+    } catch {}
+  };
+  setInterval(gptAsks, 3000);
   // each GPT account and its usage as its records last said it (read again after 30 s)
   let gptUse = null, gptUseAt = 0;
   const gptState = () => {
@@ -4379,6 +4414,7 @@ async function web() {
     proc.onData((d) => {
       if (!t.marked && proc.pid) { t.marked = proc.pid; markWeb(t); saveTerms(); }
       keepOut(t, d); send(t, 'data', d);
+      t.gpt.outs = (t.gpt.outs ?? 0) + 1; t.gpt.outAt = Date.now(); // (for gptAsks: its screen changed)
     });
     proc.onExit(() => { t.gone = true; gptCache = null; if (t.marked) gptUnmark(t.marked); saveTerms(); send(t, 'gone', {}); setTimeout(() => terms.delete(key), 60000); });
     terms.set(key, t); gptCache = null; unDoze(resume);
@@ -5980,7 +6016,7 @@ async function setup() {
   if (!process.env.SSH_CONNECTION && !process.argv.includes('--no-open')) require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
 }
 
-module.exports = { CODEX_END, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);
