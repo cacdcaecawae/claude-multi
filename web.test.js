@@ -1123,8 +1123,26 @@ const press = async (key, shift = false) => {
     for (const c of allConvs()) closeConv(c); await projPost({ op: 'drop', id: p }); await projPost({ op: 'drop', id: none }); listMode = 'dirs'; await load();
     out.push(groups.length); return out.join(' | '); })()`),
     'A / PB | false | PA+PB / A min | true | true | true | false | true | false | true | PA+PB / A min | PA+PB / A | true | PA+PB / A min | PA | false | 1');
-  await both("state.sessions = state.sessions.filter((x) => !/^P[AB]$/.test(x.id))", 'renderChats()'); historyId = 'A';
+  await both("state.sessions = state.sessions.filter((x) => !/^P[AB]$/.test(x.id))", 'renderChats()');
   console.log('browser 项目 展开 ok');
+  // 关闭这一栏的全部标签: a column's button (not an empty column's; a collapsed one's too) closes its tabs, the shown one
+  // last (one behind, never shown, isn't started on the way), what they notified left unread; the column goes with them
+  // while another is left
+  assert.equal(await evaluate(`(async () => {
+    const wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), out = [], shut = (g) => g.el.querySelector('.shut'), vis = (g) => getComputedStyle(shut(g)).display !== 'none';
+    for (const c of allConvs()) closeConv(c);
+    out.push(vis(focusG));
+    const a = makeConv({ id: 'A' }, 'A'); addConv(focusG, a); const g1 = focusG; split(g1); const g2 = focusG, b = makeConv({ id: 'B1' }, 'B1'); addConv(g2, b);
+    const c = makeConv({ id: 'B2', acct: 1 }, 'B2'); c.g = g2; g2.tabs.push(c); g2.body.append(c.el); drawTabs(g2); await wait(100);
+    out.push(vis(g1), vis(g2)); fold(g1, true); out.push(vis(g1), shut(g1).offsetTop < g1.strip.offsetTop); fold(g1, false); focusGroup(g2);
+    state.notes = [{ id: 'B2', kind: 'done', at: 1, by: 'you' }];
+    shut(g2).click(); await wait(200);
+    out.push(groups.length, focusG === g1, allConvs().length, b.closed, c.closed, c.started, state.notes.length); state.notes = [];
+    shut(g1).click(); await wait(200);
+    out.push(groups.length, allConvs().length, a.closed, vis(g1)); return out.join(' | '); })()`),
+    'false | true | true | true | true | 1 | true | 1 | true | true | false | 1 | 1 | 0 | true | false');
+  historyId = 'A';
+  console.log('browser 关闭全部标签 ok');
   // a conversation's folder: a button (no account, nor where it runs); the mouse on it, what's in it (a folder gone into,
   // ← back; a file opened in 预览), gone when the mouse leaves; clicked, the folder in 预览. A Mac's own folder: its name
   const move = async ([x, y]) => { await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }); };

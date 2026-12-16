@@ -301,11 +301,11 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .group:not(.focus) .tab.on { color: var(--fg2); } /* the group in focus: its shown tab's title bright, as in VS Code */
   .tab.gone .tt { opacity: .6; text-decoration: line-through; }
   /* a column collapsed (收起这一栏): a strip of its tabs' marks (a dot: answered or asking), one clicked opens it at that one */
-  .tabs .fold[hidden] { display: none; }
+  .tabs .fold[hidden], .group.blank .tabs .shut { display: none; }
   .group.min { flex: none !important; width: 44px; }
   .group.min > .body, .group.min .tabs .split, .group.min .tabs .list { display: none; }
   .group.min .tabs { flex: 1; height: auto; flex-direction: column; padding: 6px 0; gap: 4px; box-shadow: none; }
-  .group.min .fold { order: -1; }
+  .group.min .fold, .group.min .shut { order: -1; }
   .group.min .strip { flex: 1; flex-direction: column; align-self: center; overflow: hidden auto; }
   .group.min .tab { width: 32px; height: 32px; padding: 0; justify-content: center; }
   .group.min .tab .tt { font-size: 0; } .group.min .tab .tt .mk { margin: 0; } /* a Mac's: its mark alone */
@@ -713,7 +713,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   /* a phone: one group; the side bar over it under the tab strip, the activity bar at the bottom */
   @media (max-width: 759px) {
     html, body { font-size: 15px; }
-    #status, .sash, .tabs .split, .tabs .fold, .row .aside, [data-pshow], [data-pv=min], .nav { display: none !important; }
+    #status, .sash, .tabs .split, .tabs .fold, .tabs .shut, .row .aside, [data-pshow], [data-pv=min], .nav { display: none !important; }
     #act { position: fixed; z-index: 7; left: 0; right: 0; bottom: 0; width: auto; flex-direction: row; display: none; border: 0;
       border-top: 1px solid var(--border); background: var(--bar); padding-bottom: env(safe-area-inset-bottom); }
     #app.side #act { display: flex; }
@@ -1114,7 +1114,7 @@ const I = { split: '<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path
   bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
   grid: '<rect x="4.5" y="4.5" width="6" height="6" rx="1.2"/><rect x="13.5" y="4.5" width="6" height="6" rx="1.2"/><rect x="4.5" y="13.5" width="6" height="6" rx="1.2"/><rect x="13.5" y="13.5" width="6" height="6" rx="1.2"/>',
   more: '<circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/>',
-  file: '<path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/>', min: '<path d="M6 12h12"/>', max: '<rect x="5.5" y="5.5" width="13" height="13" rx="2"/>',
+  file: '<path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/>', min: '<path d="M6 12h12"/>', max: '<rect x="5.5" y="5.5" width="13" height="13" rx="2"/>', shut: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5"/><path d="M9 9l6 6M15 9l-6 6"/>',
   bolt: '<path d="M13 3.5L5.5 13H11l-1 7.5L18.5 11H13z"/>', down: '<path d="M8 10l4 4 4-4"/>', code: '<path d="M9 7.5L4.5 12 9 16.5M15 7.5l4.5 4.5-4.5 4.5"/>',
   wrap: '<path d="M4.5 6.5h15M4.5 12h12a2.75 2.75 0 0 1 0 5.5H12"/><path d="M14 15.5l-2 2 2 2M4.5 17.5h4"/>',
   folder: '<path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4.5l2 2H19a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z"/>',
@@ -2396,7 +2396,7 @@ function makeGroup(ref, left) { // after ref (or before it: left), or last
   const g = { tabs: [], active: null, size: 1, el: document.createElement('div') };
   g.el.className = 'group blank';
   g.el.innerHTML = `<div class="tabs"><button class="ico list" title="对话列表">${svg(I.list)}</button><div class="strip"></div>
-    <button class="ico fold" title="收起这一栏" hidden>${svg(I.min)}</button><button class="ico split" title="向右拆分">${svg(I.split)}</button></div>
+    <button class="ico fold" title="收起这一栏" hidden>${svg(I.min)}</button><button class="ico split" title="向右拆分">${svg(I.split)}</button><button class="ico shut" title="关闭这一栏的全部标签">${svg(I.shut)}</button></div>
     <div class="body"><div class="hint">${SPARK}<div>在左边点一个对话，在这里打开</div>
       <div class="btns"><button class="btn primary" data-new>＋ 新对话</button><button class="btn" data-shut>关闭这一栏</button></div></div></div>`;
   g.strip = g.el.querySelector('.strip'); g.body = g.el.querySelector('.body');
@@ -2405,6 +2405,7 @@ function makeGroup(ref, left) { // after ref (or before it: left), or last
   g.el.querySelector('.list').onclick = () => { sideOn = !sideOn; drawSide(); save(); };
   g.el.querySelector('.split').onclick = () => split(g);
   g.el.querySelector('.fold').onclick = () => fold(g, !g.min);
+  g.el.querySelector('.shut').onclick = () => closeAll(g);
   g.el.querySelector('[data-new]').onclick = () => newSheet();
   g.el.querySelector('[data-shut]').onclick = () => dropGroup(g);
   g.strip.onclick = (e) => {
@@ -2507,6 +2508,14 @@ function closeConv(c) { // its Claude goes on (one started here runs in the serv
   if (!g.tabs.length && groups.length > 1) dropGroup(g); else drawTabs(g);
   if (!allConvs().length) drawSide(); // a phone: back to the list
   markRows(); save();
+}
+// 关闭这一栏的全部标签: each as its own × closes it (its Claude goes on), the shown one last, so that none behind it is
+// shown, and started, on the way. Closed unseen: what they notified stays unread (the list's dots, the bell)
+let closingAll = false;
+function closeAll(g) {
+  closingAll = true;
+  try { for (const c of [...g.tabs.filter((x) => x !== g.active), g.active].filter(Boolean)) closeConv(c); } finally { closingAll = false; }
+  readShown(); // (a collapsed column opened by this, the last open one gone: its conversation is looked at now)
 }
 function moveConv(c, g, at = g.tabs.length) {
   const from = c.g, i = from.tabs.indexOf(c);
@@ -2627,7 +2636,7 @@ function restore() {
 }
 // what a conversation notified, read once you look at it (the island drops it too)
 function readNote(id) {
-  if (!id || !state?.notes?.some((n) => n.id === id)) return;
+  if (closingAll || !id || !state?.notes?.some((n) => n.id === id)) return;
   state.notes = state.notes.filter((n) => n.id !== id);
   post('/api/read', { id }).catch(() => {});
   drawSide(); drawDesk(); drawBDot(); // its 答完了 in the 管家's 操作台 too, the 管家's dot
