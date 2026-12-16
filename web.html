@@ -713,7 +713,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   /* a phone: one group; the side bar over it under the tab strip, the activity bar at the bottom */
   @media (max-width: 759px) {
     html, body { font-size: 15px; }
-    #status, .sash, .tabs .split, .tabs .fold, .row .aside, [data-pv=min], .nav { display: none !important; }
+    #status, .sash, .tabs .split, .tabs .fold, .row .aside, [data-pshow], [data-pv=min], .nav { display: none !important; }
     #act { position: fixed; z-index: 7; left: 0; right: 0; bottom: 0; width: auto; flex-direction: row; display: none; border: 0;
       border-top: 1px solid var(--border); background: var(--bar); padding-bottom: env(safe-area-inset-bottom); }
     #app.side #act { display: flex; }
@@ -1562,7 +1562,7 @@ function renderChats() {
       .sort((a, b) => (b.list[0]?.at ?? b.p.at) - (a.list[0]?.at ?? a.p.at));
     $('#view').html = kindBar + `<button class="row one newp" data-newp><i class="ac0">${svg(I.plus)}</i><span class="main t">新建项目</span></button>`
       + (P.map(({ p, list }) => sec('p:' + p.id, `<i>${svg(I.grid)}</i><span class="t">${esc(p.name)}</span>${groupDot(list)}
-        <button class="ico fnew" data-pmenu="${p.id}" title="重命名、删除项目">${svg(I.more)}</button><button class="ico fnew" data-padd="${p.id}" title="添加对话">${svg(I.plus)}</button>`,
+        ${list.length ? `<button class="ico fnew" data-pshow="${p.id}" title="展开：右边只放这个项目的对话，其余标签收到一旁">${svg(I.out)}</button>` : ''}<button class="ico fnew" data-pmenu="${p.id}" title="重命名、删除项目">${svg(I.more)}</button><button class="ico fnew" data-padd="${p.id}" title="添加对话">${svg(I.plus)}</button>`,
         list.length ? list.map(chatRow).join('') : '<div class="empty">还没有对话，点右上角的 ＋ 添加</div>', 'dir proj')).join('')
         || '<div class="empty">还没有项目：建一个，把不同文件夹里的对话放进去</div>');
   } else {
@@ -1707,6 +1707,7 @@ $('#side').onclick = (e) => {
   if (b.matches('[data-proj]')) { listMode = listMode === 'proj' ? 'dirs' : 'proj'; save(); return renderChats(); }
   if (b.matches('[data-newp]')) { const name = prompt('新项目的名字')?.trim(); return name && projPost({ op: 'new', name }); }
   if (b.matches('[data-padd]')) { e.preventDefault(); return findSheet(projOf(b.dataset.padd)); } // not the fold
+  if (b.matches('[data-pshow]')) { e.preventDefault(); return showProj(projOf(b.dataset.pshow), [...b.closest('details').querySelectorAll('[data-open]')].map((r) => r.dataset.open)); } // as its card lists them
   if (b.matches('[data-pmenu]')) {
     e.preventDefault(); const p = projOf(b.dataset.pmenu), r = b.getBoundingClientRect();
     menuFor = { proj: p }; return popMenu(p.name, [['prename', '重命名…'], ['pdrop', '删除项目…']], r.left, r.bottom + 4);
@@ -2527,6 +2528,24 @@ function split(g) {
   const n = makeGroup(g);
   if (g.tabs.length > 1) moveConv(g.active, n); else focusGroup(n);
   save();
+}
+// 项目's 展开: the columns as that 项目. Its conversations the tabs of one column, in the order its card lists them (ids;
+// one not open yet comes as a tab back after a reload does: nothing started till it's shown; a new one of it without a
+// record yet: last), every other open tab in a column beside it, collapsed (收起这一栏's strip of marks: one clicked
+// opens it). Shown: the one you were on if it's the 项目's (not put to sleep on the way), else its first
+function showProj(p, ids) {
+  const all = allConvs(), mine = all.filter((c) => (c.id ? p.ids.includes(c.id) : c.joins?.includes(p.id))), rest = all.filter((c) => !mine.includes(c));
+  const tabs = ids.map((id) => state.sessions.find((s) => s.id === id)).filter(Boolean).map((s) => mine.find((c) => c.id === s.id) ?? convFor(s));
+  tabs.push(...mine.filter((c) => !tabs.includes(c)));
+  if (!tabs.length) return;
+  const show = mine.includes(focusG.active) ? focusG.active : tabs[0], back = rest.find((c) => c.g.active === c) ?? rest[0], P = groups[0];
+  const put = (g, list) => { for (const c of list) { c.g = g; g.tabs.push(c); g.body.append(c.el); } };
+  for (const g of groups) { if (!g.min && g.active !== show) g.active?.sleep(); g.active = g.prev = null; g.tabs = []; }
+  P.min = false; P.el.classList.remove('min');
+  while (groups.length > 1) dropGroup(groups[1]);
+  put(P, tabs);
+  if (back) { const R = makeGroup(P); put(R, rest); R.min = true; R.el.classList.add('min'); activate(R, back, true); relayout(); }
+  activate(P, show);
 }
 function dropGroup(g) {
   if (groups.length < 2) return;

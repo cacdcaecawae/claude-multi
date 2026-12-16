@@ -1101,6 +1101,30 @@ const press = async (key, shift = false) => {
     closeConv(a); return out.join(' | '); })()`),
     '2 | false | false | true | true | false | b | true | true | 展开这一栏 | true,false | 0 | true | x ask | visible | block | 1 | false | true | a,b | true | true | 1 | false | true | true | true');
   console.log('browser 收起这一栏 ok');
+  // 项目's 展开: its conversations the tabs of one column, as its card lists them (one not open yet a tab behind, nothing
+  // started), the one you were on still shown; every other open tab in a column beside it, collapsed. Its mark there brings
+  // that column back; 展开 again from there: the 项目's first shown. An empty 项目: no 展开
+  historyId = undefined; // (the fake's record names no one here: each pane keeps its own id)
+  await both("state.sessions.push({ id: 'PA', title: 'paper a', acct: 0, cwd: 'F:/other', at: Date.now() - 5000, pid: null }, { id: 'PB', title: 'paper b', acct: 0, cwd: 'F:/other', at: Date.now() - 9000, pid: null })");
+  assert.equal(await evaluate(`(async () => {
+    const wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), out = [], cols = () => groups.map((g) => g.tabs.map((c) => c.id).join('+') + (g.min ? ' min' : '')).join(' / ');
+    for (const c of allConvs()) closeConv(c);
+    await projPost({ op: 'new', name: '论文' }); await projPost({ op: 'new', name: '空的' }); await load();
+    const [p, none] = state.projects.slice(-2).map((x) => x.id); await projPost({ op: 'add', id: p, conv: ['PB', 'PA'] }); await load();
+    const a = makeConv({ id: 'A' }, 'A'); addConv(focusG, a); split(focusG); const b = makeConv({ id: 'PB' }, 'paper b'); addConv(focusG, b); await wait(100);
+    const btn = () => document.querySelector('#view [data-pshow="' + p + '"]');
+    menuAt = 0; side = 'chats'; listMode = 'proj'; folded.delete('p:' + p); renderChats();
+    out.push(cols(), !!document.querySelector('#view [data-pshow="' + none + '"]'));
+    btn().click(); await wait(300);
+    out.push(cols(), focusG === groups[0], focusG.active === b, b.el.classList.contains('on'), a.el.classList.contains('on'), groups[1].el.offsetWidth < 60,
+      convOf('PA')?.started, document.querySelector('#view [data-sec="p:' + p + '"]').open, JSON.parse(localStorage.getItem('cm-layout')).groups.map((x) => x.tabs.join('+') + (x.min ? ' min' : '')).join(' / '));
+    groups[1].strip.querySelector('[data-i="0"]').click(); await wait(300); out.push(cols(), focusG.active === a);
+    menuAt = 0; btn().click(); await wait(300); out.push(cols(), focusG.active.id, a.el.classList.contains('on'));
+    for (const c of allConvs()) closeConv(c); await projPost({ op: 'drop', id: p }); await projPost({ op: 'drop', id: none }); listMode = 'dirs'; await load();
+    out.push(groups.length); return out.join(' | '); })()`),
+    'A / PB | false | PA+PB / A min | true | true | true | false | true | false | true | PA+PB / A min | PA+PB / A | true | PA+PB / A min | PA | false | 1');
+  await both("state.sessions = state.sessions.filter((x) => !/^P[AB]$/.test(x.id))", 'renderChats()'); historyId = 'A';
+  console.log('browser 项目 展开 ok');
   // a conversation's folder: a button (no account, nor where it runs); the mouse on it, what's in it (a folder gone into,
   // ← back; a file opened in 预览), gone when the mouse leaves; clicked, the folder in 预览. A Mac's own folder: its name
   const move = async ([x, y]) => { await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }); };
