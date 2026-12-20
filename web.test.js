@@ -955,6 +955,21 @@ const press = async (key, shift = false) => {
   assert.deepEqual(inputs, ['\x1b[B', '\r']);
   gemRes.write(`event: data\ndata: ${JSON.stringify(codex('• Working (2s • esc to interrupt)'))}\n\n`);
   await until("hg.live === 'busy' && !hg.el.querySelector('.live .ask')");
+  // a question of its own (request_user_input_async), it sleeping till you answer: the service says it waits (its
+  // record), its screen still at work. Not 正在回复 (nor 停止), a line saying so, its tab waits; the answer sent as any
+  // message: at work again at once (the service sees it seconds later)
+  histFeed = [{ role: 'user', text: '统计一下', at: Date.now() }]; await until("!hg.el.querySelector('.live .hm.user.pending')"); // (the one sent above, in)
+  await both("Object.assign(state.sessions.find((x) => x.id === 'GPT1'), { wait: true, busy: false })");
+  gemRes.write(`event: data\ndata: ${JSON.stringify(codex('• Working (3m 2s • esc to interrupt)'))}\n\n`);
+  await until("hg.live === 'ask'");
+  assert.deepEqual(await evaluate("[hg.el.querySelector('.live .busy')?.textContent, hg.el.querySelector('.live .busy.still') != null, hg.el.querySelector('.go').classList.contains('stop'), !!hg.g.strip.querySelector('.tab.on .x.ask'), !!hg.g.strip.querySelector('.tab.on .spin')]"),
+    ['GPT 在等你回答上面的问题，直接回复就行', true, false, true, false]);
+  inputs.length = 0;
+  await evaluate("{ const t = hg.el.querySelector('.send textarea'); t.value = '先做甲'; t.dispatchEvent(new Event('input')); hg.el.querySelector('.go').click(); }");
+  await until("hg.live === 'busy'");
+  for (let i = 0; i < 60 && inputs.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(inputs, ['\x1b[200~先做甲\x1b[201~', '\r']);
+  await both("delete state.sessions.find((x) => x.id === 'GPT1').wait");
   await evaluate("closeConv(hg); document.querySelector('#toast').style.display = 'none'"); await both("state.sessions = state.sessions.filter((x) => x.id !== 'GPT1')"); // (its note off the page: the next test points where it sits)
   historyId = 'A'; histFeed = null; termGem = ''; gemRes = null;
   console.log('browser GPT 正在回复 ok');

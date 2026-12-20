@@ -1370,12 +1370,40 @@ function gptLast(home, id, kind) {
     } finally { d.close(); }
   } catch { return ''; }
 }
-// its last turn ({status, started: when, in ms}), or null
+// its last turn ({status, started: when, in ms, ask}), or null. ask: the turn going, but only waiting on you: a question of
+// its own (request_user_input_async, in its record as an answer with questions) no message of yours has come after, and it
+// sleeping till one does (its clock's sleep). Asked, it may go on working meanwhile (busy then): it then sleeps when it has
+// nothing left but the answer, a message of yours (or the answer picked in its terminal) ending the sleep. ask: its id
 function gptTurn(home, id) {
   try {
     const d = codexDb(home, 'thread_history_1.sqlite');
-    try { const r = d.prepare('select status, started_at s from thread_turns where thread_id = ? order by rollout_ordinal desc limit 1').get(id); return r ? { status: r.status, started: r.s * 1000 } : null; } finally { d.close(); }
+    try {
+      const r = d.prepare('select status, started_at s, rollout_ordinal o from thread_turns where thread_id = ? order by rollout_ordinal desc limit 1').get(id);
+      if (!r) return null;
+      const q = r.status === 'inProgress' ? d.prepare(`select item_type t, json_extract(item_json, '$.id') id from thread_items where thread_id = ? and rollout_ordinal >= ?
+        and (item_type = 'userMessage' or (item_type = 'agentMessage' and json_extract(item_json, '$.questions') is not null)) order by rollout_ordinal desc limit 1`).get(id, r.o) : null;
+      return { status: r.status, started: r.s * 1000, ask: q?.t === 'agentMessage' && gptSleeping(home, id) ? q.id : null };
+    } finally { d.close(); }
   } catch { return null; }
+}
+// the last call in its record (the rollout file's end) its clock's sleep, its end not in yet. False when unread
+function gptSleeping(home, id) {
+  try {
+    const d = codexDb(home, 'state_5.sqlite');
+    let f;
+    try { f = longPath(d.prepare('select rollout_path p from threads where id = ?').get(id)?.p); } finally { d.close(); }
+    const fd = fs.openSync(f, 'r');
+    try {
+      const size = fs.fstatSync(fd).size, n = Math.min(size, 65536), b = Buffer.alloc(n);
+      fs.readSync(fd, b, 0, n, size - n);
+      const rows = b.toString('utf8').split('\n');
+      for (let i = rows.length - 1; i >= (n < size ? 1 : 0); i--) { // (the first one read: likely cut)
+        let j; try { j = JSON.parse(rows[i]); } catch { continue; }
+        if (j.type === 'response_item') return j.payload?.type === 'function_call' && j.payload.name === 'sleep';
+      }
+    } finally { fs.closeSync(fd); }
+  } catch {}
+  return false;
 }
 // Codex's notify, which the web service sets on the ones it starts (-c notify=[node, this, notify, gpt, its CODEX_HOME]),
 // its JSON the last argument: a turn over (agent-turn-complete), or a permission asked (approval-requested). As Claude's
@@ -4137,6 +4165,7 @@ async function web() {
     } catch {}
   }
   let gptCache = null, gptAt = 0;
+  const gptAsked = new Map(); // each one's question last told (a note once a question, as a Claude one's)
   const gptSessions = () => {
     bindGpt();
     if (gptCache && Date.now() - gptAt < 3000) return gptCache;
@@ -4150,6 +4179,10 @@ async function web() {
       const last = gptTurn(s.home, s.id);
       s.busy = last?.status === 'inProgress' && last.started >= (s.since ?? 0) - 5000;
       if (t?.gpt.ask) { s.wait = true; s.busy = false; } // on a question of its own (gptAsks): its turn still going in its record
+      else if (s.busy && last.ask) { // asked you something and sleeps till you answer (gptTurn): its turn going, it at nothing
+        s.wait = true; s.busy = false;
+        if (gptAsked.get(s.id) !== last.ask) { gptAsked.set(s.id, last.ask); dropNote({ kind: 'ask', project: path.basename(s.cwd), msg: '在等你回答它的问题', title: s.title, id: s.id, gpt: true }, s.pid); }
+      }
     }
     gptCache = list; gptAt = Date.now();
     return list;
@@ -4175,6 +4208,7 @@ async function web() {
     } catch {}
   };
   setInterval(gptAsks, 3000);
+  setInterval(() => { try { gptSessions(); } catch {} }, 3000); // its questions told with no page open too (gptSessions' note)
   // each GPT account and its usage as its records last said it (read again after 30 s)
   let gptUse = null, gptUseAt = 0;
   const gptState = () => {

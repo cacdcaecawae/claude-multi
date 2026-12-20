@@ -609,6 +609,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   /* under the messages, live: what you sent (faded until the record has it), Claude at work, a menu to pick from */
   .busy { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--orange); }
   .busy i { width: 7px; height: 7px; border-radius: 4px; background: var(--orange); animation: pulse 1.2s infinite; }
+  .busy.still i { animation: none; } /* waiting on you, not at work */
   @keyframes pulse { 50% { opacity: .25; } }
   div.ask { background: var(--bar); border: 1px solid var(--cardB); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 6px; } /* the card: a waiting one's dot, tab × and 提示 ! carry ask too */
   .ask .head { align-self: flex-start; font-size: 11px; color: var(--fg2); background: var(--tint); border-radius: 9px; padding: 1px 8px; }
@@ -3132,11 +3133,13 @@ function makeConv(body, title) {
     // there a moment after it doesn't hold it again; nor once it has ended). Its own question (a command to run, files to
     // edit: Codex asks unless its account is set never to) off its screen too, a card as Claude's: unseen, this said
     // 「GPT 正在回复」 for good, and a message sent then was typed into the question, its Enter taking an option
-    const told = !c.ended && state?.sessions.find((x) => x.id === c.id)?.busy ? [] : null;
-    const sc = (c.gem || c.gpt) && term && !c.ended ? screen() : null;
+    // A GPT one asked you something and sleeps till you answer (the service's wait, from its record): not 正在回复, though
+    // its screen still says it's working; not once you've answered, before the service sees it
+    const me = state?.sessions.find((x) => x.id === c.id), told = !c.ended && me?.busy ? [] : null;
+    const sc = (c.gem || c.gpt) && term && !c.ended ? screen() : null, waits = c.gpt && !c.ended && me?.wait && !sc?.menu && !sent.length;
     if (c.gem) queued = (sc?.queue ?? []).map((text) => ({ text, at: 0, cut: true })); // (its row may be cut short: one of yours that starts so)
     if (c.gpt && sc?.busy && Date.now() - stopAt > 3000) workAt = Date.now();
-    const { busy, menu } = c.gpt ? { busy: sc?.busy || told || (!c.ended && Date.now() - workAt < 8000 ? [] : null), menu: sc?.menu ?? null }
+    const { busy, menu } = c.gpt ? { busy: waits ? null : sc?.busy || told || (!c.ended && Date.now() - workAt < 8000 ? [] : null), menu: sc?.menu ?? null }
       : c.gem ? { busy: sc?.busy || (sc?.writing ? null : told), menu: sc?.menu ?? null } : term && !c.ended ? screen() : {};
     const here = menu?.opts.find((o) => o.n === menu.cur);
     // 「Type something」: which option it is, per question, kept from when it still said so (written in, it shows the words)
@@ -3168,10 +3171,11 @@ function makeConv(body, title) {
         ${typeNow ? '<div class="hint2">在下面的输入框里写你的回答，发送后填进这一项</div>' : ''}
         <div class="row2">${menu.tabs ? '<button data-key="prev">← 上一题</button><button data-key="next" class="push">下一题 →</button>' : ''}<button data-key="esc">取消</button><button data-key="term">去终端里操作</button></div></div>`
       : busy ? `<div class="busy"><i></i>${/compact/i.test(busy[1]) ? '正在压缩对话' : sc?.starting ? 'GPT 正在启动' : `${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 正在回复`}${took ? ' · ' + took : ''}</div>`
+      : waits ? '<div class="busy still"><i></i>GPT 在等你回答上面的问题，直接回复就行</div>'
       : sc?.writing ? '<div class="ask"><div class="hint2">在下面的输入框里写你的回答，发送后就是你的答案</div><div class="row2"><button data-key="esc">回到选项</button><button data-key="term">去终端里操作</button></div></div>' : '');
     if (!menu) typing = null;
     busyNow = !!busy && !menu; menuNow = !!menu; writeNow = !menu && !!sc?.writing; goMode();
-    const st = menuNow ? 'ask' : busyNow ? 'busy' : ''; // the tab shows it too
+    const st = menuNow || waits ? 'ask' : busyNow ? 'busy' : ''; // the tab shows it too
     if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
     if (h === liveHtml && !toEnd) return;
     const atEnd = toEnd || hist.scrollHeight - hist.scrollTop - hist.clientHeight < 80;
