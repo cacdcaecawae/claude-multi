@@ -1086,7 +1086,8 @@ document.addEventListener('click', (e) => {
 }, true);
 $('#zoom').addEventListener('click', zoomOff);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#zoom').hidden) { e.preventDefault(); e.stopImmediatePropagation(); zoomOff(); } }, true);
-const toast = (t, ms = 2600) => { const e = $('#toast'); e.onclick = null; e.textContent = t; e.style.display = 'block'; clearTimeout(toast.h); toast.h = setTimeout(() => (e.style.display = 'none'), ms); };
+// clicked: gone (one with an action of its own sets its own onclick after)
+const toast = (t, ms = 2600) => { const e = $('#toast'); e.onclick = () => (e.style.display = 'none'); e.textContent = t; e.style.display = 'block'; clearTimeout(toast.h); toast.h = setTimeout(() => (e.style.display = 'none'), ms); };
 // Claude Code's copy in a terminal (a selection, /copy): OSC 52, the text in base64, to the clipboard here. Where the
 // browser lets a page write it only on a tap (an iPhone), the bubble is that tap.
 const clip = (b64) => {
@@ -2870,7 +2871,7 @@ function makeConv(body, title) {
       if (last && !answered && flat(last.textContent) === flat(m ? drawn : words)) hist.querySelectorAll(`[data-u="${CSS.escape(last.dataset.u)}"]`).forEach((e) => e.remove());
       const i = m?.wait ? sent.indexOf(m.wait) : sent.findIndex((s) => flat(s.text) === flat(words));
       if (i >= 0) { sent.splice(i, 1); drawLive(); }
-      return toast(`已停止。还没执行的那条消息回到了输入框，可以改了再发${pics ? '（图片要重新选一下）' : ''}`, 4000);
+      return toast(`已停止，消息放回了输入框${pics ? '（图片要重新选）' : ''}`, 2000); // short: it sits over the send button you're about to press
     }
   }
   // Why a message can't go now, '' when it can (what you wrote stays where it is): the last one still going, not
@@ -3854,7 +3855,7 @@ function makeSdk(body, title) {
     try { await post('/api/sdk/stop', { id: c.id }); } catch (e) { toast(e.message, 4000); return readState(); }
     if (back.length) {
       line.value = [...back, line.value.trim()].filter(Boolean).join('\n'); queued = []; sent = ''; grow(); goMode();
-      toast('已停止。还没执行的消息回到了输入框，可以改了再发', 4000);
+      toast('已停止，消息放回了输入框', 2000);
     }
     await readState(); load();
   }

@@ -693,7 +693,9 @@ const press = async (key, shift = false) => {
   for (let i = 0; i < 40 && !inputs.includes('\x1b'); i++) await new Promise((ok) => setTimeout(ok, 50));
   claudeShow([RULE, '❯ [Pasted text #2 +4 lines]', RULE, '  ? for shortcuts']);
   await until(`hp.el.querySelector('.send textarea').value === ${JSON.stringify(longMsg)}`);
-  assert.deepEqual(await evaluate("[!!hp.el.querySelector('.hNew .hm.user'), /回到了输入框/.test(document.querySelector('#toast').textContent)]"), [false, true]);
+  assert.deepEqual(await evaluate("[!!hp.el.querySelector('.hNew .hm.user'), document.querySelector('#toast').textContent]"), [false, '已停止，消息放回了输入框']);
+  // it goes in 2 s, or at once when clicked
+  assert.deepEqual(await evaluate("(() => { const t = document.querySelector('#toast'), up = t.style.display; t.click(); return [up, t.style.display]; })()"), ['block', 'none']);
   assert.ok(inputs.includes('\x03'), JSON.stringify(inputs));
   await evaluate("(() => { const t = hp.el.querySelector('.send textarea'); t.value = ''; t.dispatchEvent(new Event('input')); })()");
   claudeShow(['✻ Thinking… (3s · esc to interrupt)', RULE, '❯ ', RULE]);
