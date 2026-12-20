@@ -769,6 +769,21 @@ if (SESSION0) {
   const { gptLast, gptTurn, gistText } = require('./claude-multi');
   h.exec('alter table thread_turns add column started_at integer'); // when each began, in seconds (Codex's column)
   assert.deepEqual([gptLast(home, 't1', 'userMessage'), gptLast(home, 't1', 'agentMessage'), gptTurn(home, 't1')?.status, gptTurn(home, 'none')], ['再加个测试', '写好了', 'completed', null]);
+  // a question of its own, and it sleeping till you answer (its record's last call): ask, its id. At work after it, or
+  // its sleep over (a message of yours ended it), or a message of yours after the question: none
+  item(12, 'userMessage', { content: [{ type: 'text', text: '问我几个问题' }] }, 3000);
+  h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?, ?)').run('t1', 'u3', 12, null, 'inProgress', null, 3);
+  item(13, 'agentMessage', { id: 'call_q1', text: '先做哪个？\n- 甲\n- 乙', phase: 'final_answer', delivery: 'async', questions: [{ title: '先做哪个？', options: ['甲', '乙'] }] }, 3001);
+  const call = (name, call_id = 'c' + name) => j({ type: 'response_item', payload: { type: 'function_call', name, call_id, arguments: '{}' } });
+  const out = (call_id) => j({ type: 'response_item', payload: { type: 'function_call_output', call_id, output: 'Sleep interrupted by new input.' } });
+  const after = (...rows) => { fs.writeFileSync(rollout, ['x'.repeat(70000), call('request_user_input_async'), ...rows].join('\n') + '\n'); return gptTurn(home, 't1').ask; }; // (a cut first row: skipped)
+  const usage = j({ type: 'token_usage_record', payload: {} });
+  assert.deepEqual([after(call('sleep'), usage), after(call('sleep'), out('csleep')), after(call('exec_command')), after()], ['call_q1', null, null, null]);
+  item(14, 'userMessage', { content: [{ type: 'text', text: '先做甲' }] }, 3002);
+  assert.equal(after(call('sleep')), null);
+  h.prepare("update thread_turns set status = 'completed' where rollout_ordinal = 12").run(); item(15, 'agentMessage', { id: 'call_q2', questions: [{ title: '?' }] }, 3003);
+  assert.equal(after(call('sleep')), null); // its turn over
+  h.prepare('delete from thread_items where rollout_ordinal >= 12').run(); h.prepare('delete from thread_turns where rollout_ordinal = 12').run();
   assert.equal(gistText('好的。\n\n已经改好了 `a.js`，测试都过了。\n\n```js\nx\n```'), '好的。 已经改好了 a.js，测试都过了。');
   h.close();
   const now = Math.floor(Date.now() / 1000);
@@ -1563,6 +1578,17 @@ if (SESSION0) {
   assert.deepEqual([gt.gpt.ask, gt.gpt.told], [null, null]);
   gt.buf = askRows.join('\r\n'); gt.gpt.outs++; await gptAsks(); await gptAsks();
   assert.deepEqual([gt.gpt.ask.cur, gnotes.length], [1, 2]);
+  // one asking you something and sleeping till you answer (gptTurn's ask): waits on you, not busy, told once a question
+  // (looked at again: not again; a new one: again); at work: busy
+  let turn = { status: 'inProgress', started: Date.now(), ask: 'q1' };
+  const sctx = { bindGpt: () => {}, gptCache: null, gptAt: 0, gptAsked: new Map(), load: () => ({}), gptLive: () => [], gptTurn: () => turn, path,
+    listGpt: () => [{ id: 'T2', home: 'h', cwd: path.join('C:', 'work', 'paper'), title: '问我', pid: 9 }], dropNote: (n, pid) => gnotes.push([n.kind, n.id, n.title, n.project, n.gpt, pid]) };
+  const gptSessions = vm.runInNewContext(part(js, '  const gptSessions = () => {', '\n  // A GPT one here on a question') + '\ngptSessions;', sctx);
+  const look = () => { sctx.gptCache = null; const s = gptSessions()[0]; return [s.busy, !!s.wait]; };
+  gnotes.length = 0;
+  assert.deepEqual([look(), look(), gnotes], [[false, true], [false, true], [['ask', 'T2', '问我', 'paper', true, 9]]]);
+  turn = { ...turn, ask: null }; assert.deepEqual([look(), gnotes.length], [[true, false], 1]);
+  turn = { ...turn, ask: 'q2' }; assert.deepEqual([look(), gnotes.length], [[false, true], 2]);
   for (const codex of [true, false]) {
     const stdin = new Writable({ write(chunk, encoding, done) { process.nextTick(() => done(Error('EPIPE'))); } });
     stdin.on('error', () => {});
