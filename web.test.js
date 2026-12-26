@@ -32,7 +32,7 @@ let oaiHold = null; // a promise: GPT 聊天's send answered only once it settle
 let oaiSame = 0; // GPT 聊天 asked with the version it has (oai.v): answered "unchanged", counted
 let stateHold = null, stateHeld = false; // a promise: the next /api/state answered once it settles, with the state as it was when asked (held: it came)
 // an API 额度 one as the service has it (/api/sdk), and what the page sent it: messages, answers, 停止
-let rejectAnswer = false, sdkState = { busy: false }; const sdkPosts = [];
+let stopResult, rejectAnswer = false, sdkState = { busy: false }; const sdkPosts = [];
 const cmdAsks = []; // whose commands / asked for, in turn
 const CMDS = [{ name: 'usage', desc: 'Show usage', hint: '' }, { name: 'usage-credits', desc: 'Credits', hint: '' }, { name: 'clear', desc: 'Start anew', hint: '[name]' }, { name: 'status', desc: 'Status', hint: '' }];
 dirs['D:\\figs'] = { path: 'D:\\figs', up: 'D:\\', dirs: ['D:\\figs\\old'], files: ['图7.pptx', 'a.png', 'x.exe'] };
@@ -68,7 +68,7 @@ const server = http.createServer((req, res) => {
         res.writeHead(409, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ err: '它问的已经变了' }));
       }
       if (url.pathname === '/api/sdk/send') sdkState = { busy: true, since: Date.now(), note: '正在启动', model: JSON.parse(b).model };
-      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(url.pathname === '/api/sdk/send' ? { id: 'S1' } : {}));
+      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(url.pathname === '/api/sdk/send' ? { id: 'S1' } : url.pathname === '/api/sdk/stop' ? stopResult ?? {} : {}));
     });
   }
   if (url.pathname === '/api/term') {
@@ -304,7 +304,8 @@ const press = async (key, shift = false) => {
   assert.equal(await evaluate("document.querySelectorAll('#sheetIn [data-sdk]').length"), 0);
   await evaluate("document.querySelector('#cancel').click()");
   delete state.usage.accounts[0].sdk;
-  state.usage.accounts[0].api = true; await evaluate('load()');
+  Object.assign(state.usage.accounts[0], { api: true, id: 'chosen' }); await evaluate('load()');
+  openBodies.length = 0;
   await evaluate("document.querySelector('[data-new]').click()");
   await evaluate("document.querySelector('[data-k=\"claude\"]').click()");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#sheetIn [data-sdk]')].map((b) => b.textContent + (b.classList.contains('on') ? ' on' : ''))"), ['Claude Code on', 'API 额度：Agent SDK，按用量计费']);
@@ -319,11 +320,13 @@ const press = async (key, shift = false) => {
   assert.deepEqual(await evaluate("[document.querySelector('.pane.on .bset').textContent, localStorage.getItem('cm-sdk-effort'), document.querySelector('.bPop .h b').textContent]"), ['Sonnet 5.5 · 中', 'medium', '中']);
   await evaluate("(() => { const t=document.querySelector('.pane.on .send textarea');t.value='整理一下';t.dispatchEvent(new Event('input'));document.querySelector('.pane.on .go').click(); })()");
   await until("document.querySelector('.pane.on .live .busy')?.textContent.startsWith('正在启动')");
-  assert.deepEqual(sdkPosts.shift(), ['send', { id: null, acct: 1, dir: 'C:/test', text: '整理一下', paths: [], model: 'claude-sonnet-5-5', effort: 'medium' }]);
+  assert.deepEqual(sdkPosts.shift(), ['send', { id: null, acct: 1, accountId: 'chosen', dir: 'C:/test', text: '整理一下', paths: [], model: 'claude-sonnet-5-5', effort: 'medium' }]);
   assert.deepEqual(await evaluate("[focusG.active.id, document.querySelector('.pane.on .go').dataset.m, document.querySelector('.pane.on .live .hm.user').textContent]"), ['S1', 'stop', '整理一下']);
   historyId = 'S1'; histFeed = [{ role: 'user', text: '整理一下', at: Date.now() }];
-  sdkState = { busy: true, since: Date.now(), ask: { n: 7, tool: 'Bash', what: 'rm -rf build', why: '清理旧的构建' } };
-  await until("document.querySelector('.pane.on .live pre.sdkWhat')?.textContent === 'rm -rf build'");
+  const fullCommand = 'echo <内容>\n'.repeat(300) + '最后一行';
+  sdkState = { busy: true, since: Date.now(), ask: { n: 7, tool: 'Bash', what: fullCommand, why: '清理旧的构建' } };
+  await until("document.querySelector('.pane.on .live pre.sdkWhat')?.textContent.endsWith('最后一行')");
+  assert.equal(await evaluate("document.querySelector('.pane.on .live pre.sdkWhat').textContent"), fullCommand);
   assert.deepEqual(await evaluate("[document.querySelector('.pane.on .live .ask .head').textContent, document.querySelector('.pane.on .live .ask .q').textContent, [...document.querySelectorAll('.pane.on .live .ask .pick')].map((b) => b.textContent), !!document.querySelector('.pane.on .live .hm.user'), document.querySelector('.pane.on .hNew .hm.user').textContent]"),
     ['要用 Bash', '清理旧的构建', ['1允许', '2不允许'], false, '整理一下']);
   await evaluate("document.querySelector('.pane.on .live .pick[data-sa=\"1\"]').click()");
@@ -399,11 +402,37 @@ const press = async (key, shift = false) => {
   assert.deepEqual(sdkPosts.shift(), ['stop', { id: 'S1' }]);
   sdkState = { busy: false };
   await until("document.querySelector('.pane.on .send textarea').value === '再试一次' && !document.querySelector('.pane.on .live .hm.user')");
+  // Three sends before the SDK is ready. Only stop's drained messages should be restored.
+  const drafts = [];
+  for (const word of ['first', 'again', 'again']) {
+    await evaluate("(() => { const t=document.querySelector('.pane.on .send textarea');t.value=" + JSON.stringify(word) + ";t.dispatchEvent(new Event('input')); })()");
+    if (drafts.length === 1) await evaluate("focusG.active.attach([new File(['abc'], 'one.txt'), new File(['abc'], 'two.txt')])");
+    await evaluate("document.querySelector('.pane.on .go').click()");
+    await until("document.querySelector('.pane.on .go').dataset.m === 'stop' && document.querySelector('.pane.on .send textarea').value === ''");
+    const [op, { text, paths }] = sdkPosts.shift();
+    assert.equal(op, 'send');
+    drafts.push({ text, paths });
+  }
+  assert.deepEqual(drafts[1].paths, ['C:/uploads/one.txt', 'C:/uploads/two.txt']);
+  stopResult = { unsent: drafts };
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  await until("document.querySelector('.pane.on .send textarea').value === 'first\\nagain\\nagain' && document.querySelectorAll('.pane.on .send .att').length === 2");
+  assert.equal(sdkPosts.shift()[0], 'stop');
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  await until("document.querySelector('.pane.on .go').dataset.m === 'stop'");
+  assert.deepEqual(sdkPosts.shift()[1].paths, drafts[1].paths);
+  stopResult = { unsent: [] };
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  for (let i = 0; i < 100 && !sdkPosts.length; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(sdkPosts.shift()[0], 'stop');
+  assert.equal(await evaluate("document.querySelector('.pane.on .send textarea').value"), '');
+  stopResult = undefined;
   await evaluate('closeConv(focusG.active)'); histFeed = null; historyId = 'A'; sdkState = { busy: false }; delete state.usage.accounts[0].api;
   console.log('browser API 额度 ok');
   // a folder's ＋ and a conversation's ⋯ 新对话 on an API account: Claude, then Claude Code or API 额度 (a second sheet);
   // one whose gateway says no (sdk false): Claude Code at once
   state.usage.accounts[0].api = true; await evaluate('load()');
+  openBodies.length = 0;
   assert.equal(await evaluate(`(async () => {
     const out = [], wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
     const how = () => [...document.querySelectorAll('#sheetIn [data-s]')].map((b) => b.dataset.s + (b.textContent.includes('API 额度') ? 'api' : b.textContent.includes('Claude Code') ? 'cc' : '?')).join('/');
@@ -413,11 +442,14 @@ const press = async (key, shift = false) => {
     out.push([focusG.active.sdk === true, document.querySelector('.pane.on .path').textContent, document.querySelector('#sheet').classList.contains('on')].join());
     closeConv(focusG.active);
     const c = makeConv({ id: 'A' }, 'A'); addConv(focusG, c); c.fresh('claude'); out.push(how());
+    state.usage.accounts[0].id = 'replacement'; // another account now occupies that slot while the mode picker is open
     document.querySelector('#sheetIn [data-s=""]').click(); await wait(50); out.push(String(focusG.active !== c && !focusG.active.sdk));
     closeConv(focusG.active); closeConv(c);
     state.usage.accounts[0].sdk = false; plus(); await wait(50); out.push(String(document.querySelector('#sheet').classList.contains('on') || !!focusG.active.sdk));
     closeConv(focusG.active); delete state.usage.accounts[0].sdk;
     return out.join(' | '); })()`), '在「test」开新对话 | cc/1api | true,API 额度 · test,false | cc/1api | true | false');
+  assert.equal(openBodies.find((b) => b.dir === 'C:/test' && !b.id)?.accountId, 'chosen');
+  delete state.usage.accounts[0].id;
   delete state.usage.accounts[0].api; await evaluate('load()'); openBodies.length = 0;
   console.log('browser API 额度 entries ok');
   // a table's cell with math in it: the formula, not its stand-in
@@ -446,7 +478,12 @@ const press = async (key, shift = false) => {
   // 设置 as your avatar: your name's first character (none: the gear); the name in 设置
   state.user = '刘洋'; await evaluate('load()');
   assert.deepEqual(await evaluate("[document.querySelector('#gear .av')?.textContent, document.querySelector('#gear').title]"), ['刘', '刘洋 · 设置']);
-  await evaluate("document.querySelector('#gear').click()");
+  await evaluate(`(() => {
+    const real = window.fetch;
+    window.fetch = (u, o) => u === '/api/join' ? Promise.resolve(Response.json({ err: 'join.json 格式不正确' }, { status: 500 })) : real(u, o);
+    try { document.querySelector('#gear').click(); } finally { window.fetch = real; }
+  })()`);
+  await until("document.querySelector('#toast').textContent.includes('join.json')");
   assert.equal(await evaluate("document.querySelector('#meIn').value"), '刘洋');
   await evaluate('sheetOff()'); delete state.user; await evaluate('load()');
   assert.equal(await evaluate("!!document.querySelector('#gear svg') && !document.querySelector('#gear .av')"), true);
@@ -743,6 +780,25 @@ const press = async (key, shift = false) => {
   // service's, and one made in the page alone was gone with it (GEM1 not found, now and then)
   const both = (change, then = '') => { new Function('state', change)(state); return evaluate(`${change}; ${then}`); };
   openBodies.length = 0;
+  // On a Mac the local path also begins with /. A second machine can even have the very same folder.
+  await evaluate(`{
+    const dir = '/Users/test/work';
+    state.win = false; state.usage.accounts[0].id = 'stable'; state.usage.rec = 0;
+    state.sessions.push({ id: 'local', title: 'local', acct: 0, cwd: dir, at: Date.now() },
+      { id: 'remote', title: 'remote', acct: -1, cwd: dir, mac: 'other', macCwd: dir, at: Date.now() });
+    menuAt = 0; listMode = 'dirs'; renderChats();
+    document.querySelector('#view [data-newin="/Users/test/work"]:not([data-remote])').click();
+    if (document.querySelector('#sheet.on')) document.querySelector('#sheetIn [data-k="claude"]')?.click();
+  }`);
+  const local = await opened();
+  assert.deepEqual([local?.dir, local?.mac, local?.accountId], ['/Users/test/work', undefined, 'stable']);
+  await evaluate('closeConv(focusG.active)');
+  await evaluate("menuAt = 0; document.querySelector('#view [data-remote=remote]').click()");
+  const remote = await opened();
+  assert.deepEqual([remote?.mac, remote?.from, remote?.dir], ['other', 'remote', undefined]);
+  await evaluate('closeConv(focusG.active); load()');
+  openBodies.length = 0;
+  console.log('browser local and remote Mac folders ok');
   // 休眠: one ended after an hour left stays in 运行中, greyed; opened, it goes on at once on its own account (none asked).
   // A tab of one that went to rest out of sight: shown again, it goes on, once (a page reconnecting asks live: not counted)
   const fresh = async () => { for (let i = 0; i < 200; i++) { const k = openBodies.findIndex((b) => !b.live); if (k >= 0) return openBodies.splice(k, 1)[0]; await new Promise((r) => setTimeout(r, 50)); } };
@@ -1153,7 +1209,7 @@ const press = async (key, shift = false) => {
     const c = makeConv({ id: 'B2', acct: 1 }, 'B2'); c.g = g2; g2.tabs.push(c); g2.body.append(c.el); drawTabs(g2); await wait(100);
     out.push(vis(g1), vis(g2)); fold(g1, true); out.push(vis(g1), shut(g1).offsetTop < g1.strip.offsetTop); fold(g1, false); focusGroup(g2);
     state.notes = [{ id: 'B2', kind: 'done', at: 1, by: 'you' }];
-    shut(g2).click(); await wait(200);
+    shut(g2).click(); // closeAll is synchronous. The next state poll replaces the browser-only notification fixture.
     out.push(groups.length, focusG === g1, allConvs().length, b.closed, c.closed, c.started, state.notes.length); state.notes = [];
     shut(g1).click(); await wait(200);
     out.push(groups.length, allConvs().length, a.closed, vis(g1)); return out.join(' | '); })()`),
@@ -1247,6 +1303,9 @@ const press = async (key, shift = false) => {
     a.title = was; await evaluate('load()');
   }
   console.log('browser 状态 新旧 ok');
+  state.warnings = ['Gemini 需要内置 SQLite']; await evaluate('load()');
+  assert.equal(await evaluate("document.querySelector('#toast').textContent"), state.warnings[0]);
+  delete state.warnings;
   // 设置's 重启网页服务: asked once you say yes; the service still here when it ended (it failed): why; a new one answering
   // (another up): the page reloaded. Last, as the reload starts the page anew
   state.up = 1; await evaluate('load()');

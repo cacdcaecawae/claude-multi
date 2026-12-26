@@ -118,6 +118,39 @@ console.log('statusline ok');
     assert.deepEqual(fs.readdirSync(TEST_HOME).filter((n) => n.startsWith('atomic.')), ['atomic.json']);
   } finally { fs.renameSync = rename; }
 }
+{
+  const { readTickets, readProjects, readJoins, webKey } = require('./claude-multi'), path = require('path');
+  const file = (n) => path.join(TEST_HOME, '.claude-multi', n), read = fs.readFileSync;
+  for (const [name, get, row, invalid] of [
+    ['tickets.json', readTickets, { id: 7, ev: [] }, { id: 7, ev: [null] }],
+    ['projects.json', readProjects, { id: 7, ids: [] }, { id: 7, ids: null }],
+    ['join.json', readJoins, { id: 'abc', url: 'https://example.com', ticket: 'test' }, { id: 7 }]
+  ]) {
+    const f = file(name);
+    assert.deepEqual(get(), []);
+    for (const bad of ['[', '{}', '[null]', '[{"id":"oops"}]', JSON.stringify([invalid]), JSON.stringify([row, row])]) {
+      fs.writeFileSync(f, bad);
+      assert.throws(get, /未覆盖/);
+      assert.equal(read(f, 'utf8'), bad);
+    }
+    fs.writeFileSync(f, JSON.stringify([row]));
+    fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
+    try { assert.throws(get, /busy/); } finally { fs.readFileSync = read; }
+    assert.deepEqual(get(), [row]);
+    fs.unlinkSync(f);
+  }
+  const key = webKey(), f = file('web-key');
+  fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
+  try { assert.throws(webKey, /busy/); } finally { fs.readFileSync = read; }
+  assert.equal(webKey(), key);
+  for (const bad of ['short', 'with space' + key]) {
+    fs.writeFileSync(f, bad);
+    assert.throws(webKey, /不完整/);
+    assert.equal(read(f, 'utf8'), bad);
+  }
+  assert.notEqual(webKey(true), key);
+  console.log('failed reads preserve lists and login key ok');
+}
 const { tokenStats } = require('./claude-multi');
 const tmp = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'cm-tok-'));
 const A = require('path').join(tmp, 'a', 'p'), B = require('path').join(tmp, 'b', 'p');
@@ -195,7 +228,7 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   assert.deepEqual(t.accounts.map((a) => a.total), [5, 2]); // a: msg_a and msg_c; b: msg_b
 }
 // Gemini (agy): its records' model steps (input, output, cache reads), every account's in one folder, each reply the
-// account's that was on then (by the log; before any switch: the first's), at Google's prices by the reply's day (Argon
+// account's that was on then (by the log), at Google's prices by the reply's day (Argon
 // up on 2026-12-01); one read on as it grows; a deleted one stays counted
 {
   const path = require('path'), brain = path.join(tmp, 'gem', 'brain'), log = path.join(tmp, 'gem-events.jsonl'), cache = path.join(tmp, 'gem.json');
@@ -205,7 +238,8 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   fs.writeFileSync(rec('g1'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-20T11:59:00Z', content: '"output_tokens" in your words' }) + '\n'
     + step(1, '2026-11-20T12:00:00Z', 'gemini-4-neon-high', 1e6, 1e6, 1e6) + step(2, '2026-11-20T14:00:00Z', 'gemini-4-argon-high', 1e6, 0, 0));
   fs.writeFileSync(rec('g2'), step(0, '2026-12-02T12:00:00Z', 'gemini-4-argon-xhigh', 1e6, 1e6, 1e6) + '{"step_index":1');
-  fs.writeFileSync(log, JSON.stringify({ timestamp: '2026-11-20T13:00:00Z', event: 'gemini_on', profile_id: 'gb' }) + '\n');
+  const on = (profile_id, timestamp, event = 'gemini_on') => JSON.stringify({ timestamp, event, profile_id }) + '\n';
+  fs.writeFileSync(log, on('ga', '2026-11-20T11:59:00Z', 'gemini_registered') + on('gb', '2026-11-20T13:00:00Z'));
   const gr = [{ id: 'c', label: 'c', dir: path.join(tmp, 'none') }, { id: 'ga', label: 'ga', gem: 1, brain }, { id: 'gb', label: 'gb', gem: 2, brain }];
   t = tokenStats(gr, cache, log);
   assert.deepEqual(t.accounts.map((a) => [a.total, a.gem]), [[0, undefined], [3e6, 1], [4e6, 2]]);
@@ -215,6 +249,17 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   assert.deepEqual([t.accounts[2].total, t.accounts[2].usd.toFixed(2)], [6e6, '41.20']); // Hydrogen $7.50 out, read on once
   fs.rmSync(path.join(brain, 'g2'), { recursive: true }); // deleted: still counted
   assert.equal(tokenStats(gr, cache, log).total, 9e6);
+  // Removing an account leaves its historic steps on it even though its number changes.
+  const after = require('./claude-multi').tokenRoots({ profiles: [], gemini: [{ id: 'gb', label: 'B' }], removedGemini: [{ id: 'ga', label: 'A' }] });
+  for (const g of after) g.brain = brain;
+  assert.deepEqual(tokenStats(after, cache, log).accounts.map((a) => [a.label, a.total]), [['B', 6e6], ['A（已移除）', 3e6]]);
+  const older = [{ id: 'm', label: 'Mac', dir: path.join(tmp, 'no-mac'), mac: 'm' }, { of: 'm', dir: path.join(tmp, 'no-extra'), other: true }];
+  const recovered = tokenStats(older, cache, log);
+  assert.deepEqual(recovered.accounts.map((a) => [a.label, a.total]), [['Mac', 0], ['ga（已移除）', 3e6], ['gb（已移除）', 6e6]]);
+  assert.deepEqual(recovered.days[0].by.map((x) => x.n), [0, 1, 1]);
+  fs.writeFileSync(log, '{bad\n' + on('gb', '2026-11-20T13:00:00Z') + on('gb', '2026-11-21T13:00:00Z', 'gemini_removed'));
+  assert.deepEqual(tokenStats([gr[2]], cache, log).accounts.map((a) => [a.gem, a.total]), [[2, 3e6], ['?', 6e6]]);
+  assert.deepEqual(tokenStats([], cache, log + '.missing').accounts.map((a) => [a.gem, a.total]), [['?', 9e6]]);
 }
 // GPT (Codex): its records' responses (input with its cached part in it, output), each at the model its turn named and
 // the tier its settings said (Fast: 2x), at OpenAI's prices; one read on as it grows (the model and tier kept from before);
@@ -335,6 +380,27 @@ if (SESSION0) {
   assert.equal(head.items.length + tail.items.length, 90);
   assert.equal(head.items.at(-1).text, 'Bash  ls');
   assert.ok(!('pos' in tail.items[0]));
+
+  const line = (s) => Buffer.from(JSON.stringify(u(s)) + '\n'), first = line('最早'), final = line('最新');
+  for (const n of [(16 << 20) - 1, 16 << 20, (16 << 20) + 1]) {
+    const middle = Buffer.alloc(n, 32);
+    middle.write(JSON.stringify(u('整条'))); middle[n - 1] = 10;
+    fs.writeFileSync(f, first); fs.appendFileSync(f, middle); fs.appendFileSync(f, final);
+    const tail = history(f), page = history(f, { end: tail.start }), head = history(f, { end: page.start });
+    assert.deepEqual([tail.start, page.start, head.start], [first.length + n, first.length, 0], String(n));
+    assert.deepEqual([...head.items, ...page.items, ...tail.items].map((x) => x.text), ['最早', '整条', '最新']);
+    assert.equal(history(f, { from: first.length }).end, first.length + n);
+  }
+  fs.writeFileSync(f, first); fs.truncateSync(f, first.length + (32 << 20));
+  assert.equal(history(f).end, first.length); // not terminated yet
+  assert.equal(history(f, { from: first.length }).end, first.length);
+  fs.appendFileSync(f, '\n');
+  const huge = history(f);
+  assert.match(huge.items[0].text, /32 MiB/);
+  assert.equal(huge.start, first.length);
+  assert.equal(history(f, { end: huge.start }).items[0].text, '最早');
+  assert.equal(history(f, { from: first.length }).end, huge.end);
+  for (const bad of [-1, 'abc', 0.5]) assert.throws(() => history(f, { end: bad }), /位置/);
   fs.rmSync(f);
   console.log('history ok');
 }
@@ -558,6 +624,7 @@ if (SESSION0) {
   // timed from idle, not from the start: these timers wait for the rest of this file's tests, all run first (it took 4.4 s)
   assert.ok(idleAt && Date.now() - idleAt < 2500, `out ${idleAt && Date.now() - idleAt} ms after idle`); // through busy and shell, out at idle (a 1 s poll)
   status('busy'); t = Date.now(); await untilFree(dir, process.pid, true);
+  await assert.rejects(untilFree(dir, process.pid, false, 30000, 0), /超时.*没有换账号/);
   assert.ok(Date.now() - t < 200);                                        // now: at once
   status('waiting'); t = Date.now(); await untilFree(dir, process.pid, false);
   assert.ok(Date.now() - t < 200);                                        // waiting on you: nothing to cut
@@ -941,6 +1008,14 @@ if (SESSION0) {
   const noFetch = 'data:text/javascript,globalThis.fetch=()=>Promise.reject(new Error("no service in tests"))';
   const cli = (...x) => spawnSync(process.execPath, ['--import', noFetch, path.join(__dirname, 'claude-multi.js'), ...x], { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' }).stdout.trim();
   assert.deepEqual(JSON.parse(cli('sessions', '--json', '--all')).filter((s) => s.gem).map((s) => [s.id, s.title, s.who, s.cwd]), [[id, '修复登录', 'A1', work]]);
+  const withoutSqlite = (...args) => spawnSync(process.execPath, ['--no-experimental-sqlite', '--import', noFetch, require.resolve('./claude-multi'), ...args],
+    { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' });
+  const missing = withoutSqlite('sessions', '--json', '--all');
+  assert.equal(missing.status, 0);
+  assert.deepEqual(JSON.parse(missing.stdout), []);
+  assert.match(missing.stderr, /Gemini.*22\.13.*SQLite/);
+  assert.equal(JSON.parse(withoutSqlite('usage', '--json').stdout).sqliteWarning, missing.stderr.trim());
+  assert.equal(JSON.parse(cli('usage', '--json')).sqliteWarning, undefined);
   assert.equal(cli('chat', 'look', '登录'), `「修复登录」 ${id}\nGemini 账号 A1 · ${work} · 没在运行\n\n最后的回答：\n改好了。`);
   assert.equal(cli('chat', 'new', work, '你好', '--gemini', '--acct', 'A3'), '没有 Gemini 账号 A3（用户要先运行 claude-multi new gemini 加一个）');
   fs.rmSync(root, { recursive: true, force: true });
@@ -1489,22 +1564,90 @@ if (SESSION0) {
     return s.slice(start, end + indent.length + 2);
   };
   const api = (name, next) => '(' + part(js, `'POST /api/${name}': `, `    'POST /api/${next}'`).replace(/^.*?: /, '').replace(/\n    },[\s\S]*$/, '\n    }') + ')';
+  {
+    const accounts = path.join(TEST_HOME, 'reserve'), day = new Date().toLocaleDateString('sv').replace(/-/g, '');
+    const load = () => ({ profiles: [], removed: [{ id: 'acct-' + day + '-001' }], removedGpt: [{ id: 'gpt-' + day + '-001' }],
+      removedGemini: [{ id: 'gemini-' + day + '-001' }] });
+    const LOG = path.join(TEST_HOME, 'reserve.log'), TOKEN_CACHE = path.join(TEST_HOME, 'reserve.json');
+    const reserve = vm.runInNewContext(fn(js, 'reserveAccount') + ';reserveAccount;', { fs, path, ACCOUNTS: accounts, load, LOG, TOKEN_CACHE });
+    for (const prefix of ['acct', 'gpt', 'gemini']) {
+      assert.equal(reserve(prefix).id, prefix + '-' + day + '-002');
+      assert.equal(reserve(prefix).id, prefix + '-' + day + '-003');
+    }
+    fs.writeFileSync(LOG, JSON.stringify({ event: 'gemini_removed', profile_id: 'gemini-' + day + '-004' }));
+    fs.writeFileSync(TOKEN_CACHE, JSON.stringify({ files: { ['acct-' + day + '-004/old']: {} } }));
+    assert.equal(reserve('gemini').id, 'gemini-' + day + '-005');
+    assert.equal(reserve('acct').id, 'acct-' + day + '-005');
+  }
+
+  // The final setup output inherits the web updater's log file.
+  const installed = part(js, "  if (!(await up()))", '\n}');
+  const messages = [];
+  await vm.runInNewContext('(async () => {' + installed + '})()', {
+    up: async () => true, process: { argv: ['setup', '--no-open'], env: {} }, WEB_PORT: 7777, webKey: () => 'fake-secret',
+    console: { log: (s) => messages.push(s) }
+  });
+  assert.equal(messages.length, 1);
+  assert.doesNotMatch(messages[0], /key=|fake-secret/);
+  {
+    const profile = { id: 'api', configDir: 'acct', api: true }, reg = { profiles: [profile] }, records = [], doing = new Map();
+    let shared = 0;
+    const sdk = require('./sdk').createSdk({ lib: async () => { throw Error('offline'); }, exe: 'stub', envOf: () => ({}) });
+    const send = vm.runInNewContext(api('sdk/send', 'sdk/stop'), {
+      path, load: () => reg, sdkParts: require('./claude-multi').sdkParts, sdk, sessCache: null, sessions: () => records,
+      isDir: () => true, accountById: () => profile, shareMemory() { shared++; }, shareMcp() {}, projectFolder: () => 'work', resuming: () => false, doing
+    });
+    const { id } = send(null, { dir: 'work', text: 'first' });
+    const retry = () => send(null, { id, text: 'second' });
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(sdk.origin(id).accountId, profile.id);
+    doing.set(id, 'change'); assert.throws(retry, /正在改名/); doing.clear();
+    reg.profiles = [{ ...profile, id: 'other' }]; assert.throws(retry, /账号已移除/);
+    reg.profiles = [profile]; profile.api = false; assert.throws(retry, /API 账号/); profile.api = true;
+    assert.equal(shared, 1);
+    assert.equal(retry().id, id); // a first failure can be retried on the same profile
+    await new Promise((ok) => setImmediate(ok));
+    records.push({ id, sdk: true, accountId: profile.id, cwd: 'work' });
+    retry(); await new Promise((ok) => setImmediate(ok));
+    records.pop();
+    assert.throws(retry, /已经删除/);
+    assert.equal(shared, 3);
+    let resolve, started = false;
+    const envOf = vm.runInNewContext([fn(js, 'accountById'), fn(js, 'sdkEnv', '  '), 'sdkEnv;'].join('\n'), {
+      load: () => reg, isDir: () => true, childEnv: () => ({})
+    });
+    const slow = require('./sdk').createSdk({ lib: () => new Promise((ok) => { resolve = ok; }), exe: 'stub', envOf });
+    const call = { accountId: profile.id, configDir: profile.configDir, cwd: 'work', text: 'draft' };
+    const pending = slow.send(call).id;
+    assert.throws(() => slow.send({ ...call, id: pending, accountId: 'other' }), /账号已变化/);
+    slow.send({ ...call, id: pending, fresh: false });
+    assert.equal(slow.origin(pending), null);
+    reg.profiles = [];
+    resolve({ query: () => { started = true; return []; } });
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(started, false);
+    assert.match(slow.view(pending).err, /账号已移除/);
+  }
 
   const opened = vm.runInNewContext(part(js, 'const opened = async', '\n      const reg') + '\nopened;', { sleep: async () => {} });
   await assert.rejects(opened({ key: 'B', pid: null }), /PID/);
   await assert.rejects(opened({ key: 'B', pid: 22, gone: true }));
   assert.equal((await opened({ key: 'B', pid: 22 })).pid, 22);
   let pid = null, binding = null, written = null, looked = 0;
-  const chatNew = vm.runInNewContext(fn(js, 'chatNew') + ';chatNew;', {
+  const chatNew = vm.runInNewContext(['pasteEnter', 'typeIn', 'chatNew'].map((name) => fn(js, name)).join('\n') + ';chatNew;', {
     path, isDir: () => true, HOME: 'home',
     sameDir: (a, b) => a === b, inLive: () => false, load: () => ({ profiles: [{ configDir: 'acct' }] }), shareTrust() {},
-    webPost: async () => ({ key: 'B', pid }), untilReady: async () => {}, blog() {}, console: { log() {} },
+    webPost: async (p, b) => {
+      if (p === '/api/ticket') binding = b.conv;
+      if (p === '/api/input' && b.give) written = [b.key, b.id];
+      return { key: 'B', pid };
+    }, untilReady: async () => {}, blog() {}, console: { log() {} },
     waitLive: async (match) => { looked++; return [{ pid: 11, sessionId: 'A' }, { pid: 22, sessionId: 'B' }].find(match); },
-    typeIn: async (key, live) => { written = [key, live.sessionId]; return true; }
+    sleep: async () => {}, statusOf: () => 'busy'
   });
-  await assert.rejects(chatNew('project', 'task', 1, (id) => { binding = id; }), /PID/);
+  await assert.rejects(chatNew('project', 'task', 1, { id: 1, n: 1 }), /PID/);
   assert.equal(looked, 0); assert.equal(binding, null); assert.equal(written, null);
-  pid = 22; await chatNew('project', 'task', 1, (id) => { binding = id; });
+  pid = 22; await chatNew('project', 'task', 1, { id: 1, n: 1 });
   assert.equal(binding, 'B'); assert.deepEqual(written, ['B', 'B']);
 
   // Existing streams lose access on key rotation, and the close handler releases the client and heartbeat.
@@ -1527,9 +1670,81 @@ if (SESSION0) {
     where: () => null, mirror: (pid, dir) => (mirrored = { key: 'w11', kind: 'pc', pid, dir }), sdk: { busy: (id) => id === 'S' }
   });
   await open(null, { id: 'A' }); assert.equal(mirrored.dir, 'acct');
+  {
+    // A was removed while the page was open. Its old #2 (B) is now #1, #2 now means C.
+    const id = 'test-move', base = path.join(TEST_HOME, 'move');
+    const profiles = ['B', 'C'].map((id) => ({ id, configDir: path.join(base, id), email: id + '@example.com' }));
+    const [file, target] = profiles.map((p) => path.join(p.configDir, 'projects', 'project', id + '.jsonl'));
+    const child = (p) => path.join(p.slice(0, -6), 'side'), originals = [[file, 'current'], [target, 'older']];
+    for (const [f, data] of originals) {
+      fs.mkdirSync(f.slice(0, -6), { recursive: true });
+      fs.writeFileSync(f, data); fs.writeFileSync(child(f), data);
+    }
+    const unchanged = () => {
+      for (const [f, data] of originals) {
+        assert.equal(fs.readFileSync(f, 'utf8'), data);
+        assert.equal(fs.readFileSync(child(f), 'utf8'), data);
+      }
+    };
+    const s = { id, file, cwd: base, acct: 0, accountId: 'B' }, starts = [], doing = new Map();
+    let auth = { loggedIn: false }, timeout = false, killed = 0;
+    const ctx = vm.createContext({ fs, path, load: () => ({ profiles }), sessions: () => [s], sdk: { busy: () => false },
+      resuming: () => false, doing, hold(k, op) { doing.set(k, op); return () => doing.delete(k); },
+      sameDir: (a, b) => a === b, BUTLER: '', copyTo: require('./claude-multi').copyTo, sleep: async () => {},
+      process: {}, console: { error() {} }, log() {}, claudeCmd: () => 'stub', childEnv: () => ({}),
+      execA: async () => ({ status: 0, stdout: JSON.stringify(auth) }),
+      startPty(p) {
+        starts.push(p.id);
+        if (p.id === 'B') return { key: 'B', kind: 'pty', pid: 123 };
+        assert.equal(fs.readFileSync(target, 'utf8'), 'current');
+        assert.equal(fs.readFileSync(child(file), 'utf8'), 'current');
+        if (!timeout) throw Error('spawn');
+        return { proc: { kill() { killed++; } } };
+      }
+    });
+    vm.runInContext([part(js, 'const AUTH_STATUS =', 'async function checkLaunch'), fn(js, 'checkLaunch'), fn(js, 'start'), fn(js, 'accountById'), fn(js, 'resumePty', '  ')].join('\n'), ctx);
+    const resume = vm.runInContext(api('open', 'switch'), ctx), move = { id, acct: 3, accountId: 'C' };
+    await assert.rejects(resume(null, { dir: base, acct: 2 }), /刷新网页/);
+    assert.throws(() => ctx.accountById(profiles, null), /缺少账号/);
+    assert.equal((await resume(null, { id, acct: 2 })).key, 'B');
+    await assert.rejects(resume(null, { id, acct: 1, accountId: 'A' }), /账号已移除/);
+    await ctx.start(profiles[1], [], 'resume', s);
+    assert.equal(ctx.process.exitCode, 1);
+    await assert.rejects(resume(null, move), /未启动/);
+    auth = { loggedIn: true, email: profiles[0].email };
+    await assert.rejects(resume(null, move), /未启动/);
+    assert.deepEqual(starts, ['B']); unchanged();
+    auth.email = profiles[1].email;
+    await assert.rejects(resume(null, move), /spawn/); unchanged();
+    timeout = true;
+    await assert.rejects(resume(null, move), /终端没有启动/); unchanged();
+    assert.deepEqual([starts, killed, doing.size], [['B', 'C', 'C'], 1, 0]);
+  }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
   await assert.rejects(openS(null, { id: 'S' }), /API 额度/);
+  {
+    const gemini = [{ id: 'gemini-a' }, { id: 'gemini-b' }], log = [];
+    const ctx = {
+      load: () => ({ gemini }), geminiAccounts: (r) => r.gemini, listSessions: () => [{ id: 'sdk', sdk: true }],
+      listGemini: () => [{ id: 'gem', accountId: 'gemini-b' }], gemAgyConvs: () => new Map(), agyPids: () => [],
+      runGem: (g) => g.id, process: { chdir() {}, exit() { throw Error('refused'); } },
+      WEB_PORT: 9876, webKey: () => 'test-key', openBrowser: (url) => url, console: { log: (v) => { log.push(v); } }
+    };
+    const resume = vm.runInNewContext(js.match(/^const gemByName = .+$/m)[0] + '\n' + fn(js, 'resume') + ';resume;', ctx);
+    assert.equal(resume('gem'), 'gemini-b');
+    assert.equal(resume('gem', 'A1'), 'gemini-a');
+    gemini.shift();
+    assert.throws(() => resume('gem', 'gemini-a'), /refused/);
+    assert.equal(resume('gem', 'gemini-b'), 'gemini-b');
+    assert.equal(resume('sdk'), 'http://127.0.0.1:9876/?key=test-key&open=sdk');
+    assert.equal(resume('sdk', 'acct-1'), undefined);
+    assert.doesNotMatch(log.join(''), /test-key/);
+    const redirect = vm.runInNewContext('(url) => { let to; const res = { writeHead: (code, h) => to = h.location }; ' +
+      part(js, "        const id = url.searchParams.get('open');", '\n        return res.end();') + 'return to; }', ctx);
+    assert.equal(redirect(new URL(resume('sdk'))), '/?open=sdk');
+    assert.equal(redirect(new URL('http://localhost/?open=bad%26key%3Dtest')), '/');
+  }
   let marker = 'B', files = [], corrupt = false;
   const recordOf = vm.runInNewContext(fn(js, 'recordOf', '  ') + ';recordOf;', {
     terms: new Map([['w11', mirrored]]), path, ls: () => ['project'], sessions: () => [],
@@ -1540,10 +1755,84 @@ if (SESSION0) {
   files = ['B.jsonl']; assert.match(recordOf(query).file, /B\.jsonl$/);
   corrupt = true; assert.match(recordOf(query).file, /B\.jsonl$/);
   corrupt = false; marker = 'C'; assert.equal(recordOf(query).file, null);
+  // Machines have separate PID spaces. The terminal, transcript and restart list all use the same identity.
+  {
+    const list = ['west', 'east'].map((mac) => ({ id: mac, mac, pid: -808, file: mac + '.jsonl' }));
+    const terms = new Map(list.map(({ mac, pid }) => [mac, { key: mac, kind: 'pty', mac, pid }]));
+    const saved = {};
+    const ctx = { terms, sessions: () => list, gemLive: () => [], WEB_RUN: 'run', WEB_TERMS: 'terms',
+      writeWhole: (file, data) => { saved[file] = JSON.parse(data); }, fs: { existsSync: () => true } };
+    const code = [part(js, 'function termPid(', '\n'), part(js, '  const where = (s) =>', '\n'), fn(js, 'recordOf', '  '),
+      fn(js, 'saveTerms', '  '), 'let ranHere = null;', fn(js, 'saveRun', '  '), '({ where, recordOf, saveTerms, saveRun })'];
+    const svc = vm.runInNewContext(code.join('\n'), ctx);
+    for (const s of list) {
+      assert.equal(svc.where(s).key, s.mac);
+      assert.equal(svc.recordOf(new URLSearchParams({ key: s.mac })).file, s.file);
+    }
+    terms.delete('west'); svc.saveTerms(); svc.saveRun();
+    assert.deepEqual(saved, { terms: ['east:-808'], run: ['east'] });
+    assert.equal(svc.where(list[0]), undefined);
+    terms.get('east').file = undefined; terms.get('east').pid = 0; // connected before the first PID
+    assert.equal(svc.recordOf(new URLSearchParams({ key: 'east', id: 'west' })).file, undefined);
+  }
 
   // A Writable can fail after write() returns. The API must await its callback, for both GPT and Claude mirrors.
   const { CODEX_END } = require('./claude-multi');
   const terms = new Map(), inputApi = vm.runInNewContext(api('input', 'resize'), { terms, sleep: async () => {}, codexKeys: require('./claude-multi').codexKeys, CODEX_END, gemKeys: require('./claude-multi').gemKeys });
+
+  // Rejected before writing, partial delivery, and a worker reporting before it has a conversation id.
+  {
+    const { ticketOp, stageOf, notesInto } = require('./claude-multi'), all = [], news = new Set(), writes = [];
+    const worker = { kind: 'pty', typed: Date.now(), proc: { write: (d) => writes.push(d) } };
+    terms.set('worker', worker);
+    let at = 1000, interrupt = false;
+    const ctx = {
+      path, fs: { readFileSync: () => JSON.stringify({ sessionId: 'another', status: 'idle' }) },
+      terms, editTickets: (fn) => fn(all), ticketOp: (list, b) => ticketOp(list, b, at), notesInto, seenTo: 1500,
+      allNotes: () => [{ id: 'new', at: 900, kind: 'done' }, { id: 'new', at: 1300, kind: 'done' }],
+      wordsOf: () => 'done', anyChat: () => ({}), tries: new Map(), replies: new Map(), toTell: news
+    };
+    const input = vm.runInNewContext(api('input', 'resize'), ctx);
+    const ticket = vm.runInNewContext(api('ticket', 'push/sub'), ctx);
+    const t = ticket(null, { op: 'new', name: 'task', ask: 'test' });
+    const paste = vm.runInNewContext(fn(js, 'pasteEnter') + ';pasteEnter;', {
+      sleep: async () => { if (interrupt) worker.typed = Date.now(); },
+      webPost: async (p, b) => {
+        if (p === '/api/input') return input(null, b);
+        if (p === '/api/ticket') return ticket(null, b);
+        assert.match(p, /^\/api\/history/);
+        at = 1200;
+        assert.throws(() => ticket(null, { op: 'report', id: '1-1', k: '做完', text: 'stale' }), /改派/);
+        ticket(null, { op: 'report', id: '1-2', k: '做完', text: 'early' });
+        at = 2000;
+        return { id: 'new' };
+      }
+    });
+    const first = () => paste('worker', 'task', 'old', { id: t.id, n: 1 });
+    await assert.rejects(first(), /两分钟/);
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
+    worker.typed = 0;
+    worker.dir = 'test';
+    await assert.rejects(first(), /对话已变化/);
+    delete worker.dir;
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
+    const writer = worker.proc.write;
+    worker.proc.write = () => { throw Error('closed'); };
+    await assert.rejects(first(), /closed/);
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
+    worker.proc.write = writer; interrupt = true;
+    await assert.rejects(first(), /两分钟/);
+    assert.equal(stageOf(t)[0], '待核实');
+    worker.typed = 0; interrupt = false;
+    await assert.rejects(first(), /核实/);
+    assert.throws(() => ticket(null, { op: 'confirm', id: t.id, conv: 'wrong' }), /核实/);
+    ticket(null, { op: 'confirm', id: t.id, conv: 'old' });
+    assert.deepEqual([t.n, t.conv, writes.length], [1, 'old', 1]);
+    await paste('worker', 'another', null, { id: t.id, n: 2 });
+    assert.deepEqual([t.n, t.conv, t.sending, [...news]], [2, 'new', undefined, [1]]);
+    assert.deepEqual(t.ev.slice(1).map((e) => [e.k, e.at]), [['give', 1000], ['做完', 1200], ['stop', 1300]]);
+    assert.deepEqual(stageOf(t), ['等你验收', 'you', 'early']);
+  }
   // a Gemini this service runs: × as a key carrying it; one in a terminal window (console-bridge.ps1 types each character
   // as a key already) and a Claude one as sent
   const typedIn = {};
@@ -1565,6 +1854,32 @@ if (SESSION0) {
   // again, told again; nothing written since the last look: not read again
   const askRows = ['› 建个文件夹', '', '    ▸ Running mkdir out', '', '  Would you like to run the following command?', '', '  $ mkdir out', '', '',
     '› 1. Yes, proceed (y)', '  2. Yes, and don\'t ask again for commands that start with `mkdir out` (p)', '  3. No, and tell Codex what to do differently (esc)', '', '  Press enter to confirm or esc to cancel'];
+  // A worker may finish by asking, or open a prompt in the delay between the paste and Enter.
+  const ready = (states) => vm.runInNewContext(fn(js, 'gptUntilReady') + ';gptUntilReady;', {
+    webPost: async () => states.shift(), sleep: async () => {}
+  })({ id: 'T1', pid: 7 });
+  await assert.rejects(ready([{ pid: 7, busy: true }, { pid: 7, wait: true }]), /等人确认/);
+  await assert.rejects(ready([{ pid: 8 }]), /终端已变/);
+  await ready([{ pid: 7, busy: false }]);
+  const posted = [], bot = { key: 'auto', by: 'butler', id: 'T1' }, run = { pid: 7, id: 'T1' };
+  const box = { pid: 7, w: 100, h: 30, kind: 'pty', gpt: { id: 'T1' }, proc: { write: (v) => posted.push(v) }, buf: '› Ask Codex to do anything' };
+  terms.set('auto', box);
+  const send = vm.runInNewContext(fn(js, 'codexRows') + '\n' + api('input', 'resize'), {
+    terms, require, codexBlocked: require('./claude-multi').codexBlocked, codexKeys: require('./claude-multi').codexKeys, CODEX_END,
+    replay: (t) => t.buf, gptSessions: () => [run], gptCache: null, sleep: async () => { box.buf = askRows.join('\r\n'); }
+  });
+  await send(null, { ...bot, data: 'test' });
+  await assert.rejects(send(null, { ...bot, data: '\r' }), /等人确认/);
+  await assert.rejects(send(null, { ...bot, data: 'blocked' }), /等人确认/);
+  assert.deepEqual(posted, ['test']);
+  await send(null, { key: 'auto', data: '\r' }); assert.deepEqual(posted, ['test', '\r']);
+  box.buf = '› Ask Codex to do anything';
+  for (const diff of [{ pid: 8 }, { wait: true }, { busy: true }]) {
+    Object.assign(run, { pid: 7, wait: false, busy: false }, diff);
+    await assert.rejects(send(null, { ...bot, data: 'blocked' }), /已暂停输入/);
+  }
+  assert.equal(posted.length, 2);
+
   const gnotes = [], gt = { w: 100, h: 30, cwd: path.join('C:', 'work', 'proj'), pid: 7, buf: askRows.join('\r\n'), gpt: { id: 'T1', outs: 1, outAt: Date.now() } };
   const gctx = { gptLive: () => [gt], codexAsk: require('./claude-multi').codexAsk, replay: (t) => t.buf, gptSessions: () => [{ id: 'T1', title: '建文件夹' }], path, gptCache: 'kept',
     dropNote: (n, pid) => gnotes.push([n.kind, n.id, n.title, n.project, n.gpt, pid]) };
@@ -1892,6 +2207,11 @@ if (SESSION0) {
   fs.writeFileSync(path.join(TEST_HOME, '.claude-multi', 'accounts', 'la-a1', 'live.json'), JSON.stringify([{ pid: 77, sessionId: id, status: 'idle', kind: 'interactive' }]));
   const s = listSessions(reg).find((x) => x.id === id);
   assert.deepEqual([s.mac, s.acct, s.pid, s.who, s.cwd], ['la-a1', -1, -77, 'Mac a1', '/Users/me/work']);
+  const live = path.join(TEST_HOME, '.claude-multi', 'accounts', 'la-a1', 'live.json');
+  const other = '0f1e2d3c-4b5a-4968-8776-655443322110';
+  fs.writeFileSync(live, JSON.stringify([{ pid: 4321, sessionId: other, status: 'busy' }]));
+  assert.equal(listSessions(reg).find((x) => x.id === other).pid, null, 'an ID on another machine cannot claim a local record');
+  fs.writeFileSync(live, '[]');
   // started with its config dir, as its launcher sets it ($HOME's, the string its sign-in is filed under); continued: its sessions there
   const script = (c) => Buffer.from(/echo (\S+) \| base64 -D/.exec(c)[1], 'base64').toString();
   const fresh = script(macCmd({ into: 'cd x', name: 'cm-p3', config: la.config }));
@@ -1966,10 +2286,13 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
     const { oaiPoll, oaiStop } = require('./claude-multi'), mode = { id, mode: 'standard', effort: 'low' };
     fs.writeFileSync(path.join(root, 'island-off'), '');
     let result = { status: 'completed', id: 'resp_1', output: [{ type: 'message', content: [{ text: '好了' }] }] }, status = 200;
-    let hold;
+    let hold, conflict;
     globalThis.fetch = async (u, opts) => {
       if (!String(u).startsWith('https://api.openai.com/')) return real(u, opts);
+      if (conflict && String(u).endsWith('/cancel')) return new Response('{}', { status: conflict });
       if (opts.method === 'GET' && hold) await hold;
+      if (result === 'offline') throw Error('offline');
+      if (result === 'truncated') return new Response('{', { status: 200 });
       return { ok: status === 200, status, json: async () => result };
     };
     await oaiPoll();
@@ -1977,12 +2300,38 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
     for (const code of [200, 404]) {
       result = { id: 'resp_2' }; status = 200; await oaiSend({ ...mode, text: '继续' });
       status = 503; await oaiPoll(); assert.equal(oaiRead(id).pending, 'resp_2');
-      result = { status: 'incomplete', incomplete_details: { reason: 'limit' } }; status = code;
+      result = { id: 'resp_2', status: 'incomplete', incomplete_details: { reason: 'limit' } }; status = code;
       await oaiPoll();
       const chat = oaiRead(id); assert.equal(chat.pending, null); assert.equal(chat.resp, 'resp_1');
       assert.match(chat.msgs.at(-1).text, code === 404 ? /404/ : /limit/);
     }
-    status = 200; result = { id: 'resp_3' }; await oaiSend({ ...mode, text: '停止测试' });
+    status = 200;
+    for (const invalid of ['truncated', {}, { id: '  ' }, { id: 'x/y' }]) {
+      result = invalid;
+      const old = oaiRead(id);
+      await assert.rejects(oaiSend({ ...mode, text: '待确认' }), /不完整|任务编号/);
+      assert.deepEqual(oaiRead(id), old);
+    }
+    for (conflict of [null, 400, 409]) {
+      result = { id: 'resp_done' }; await oaiSend({ ...mode, text: '恰好完成' });
+      result = { id: 'resp_done', status: 'completed', output: [{ type: 'message', content: [{ text: '刚完成的回复' }] }] };
+      await oaiStop(id);
+      assert.equal(oaiRead(id).msgs.at(-1).text, '刚完成的回复');
+      assert.equal(oaiRead(id).resp, 'resp_done');
+    }
+    conflict = null;
+    status = 200; result = { id: 'resp_3' };
+    const creating = oaiSend({ ...mode, text: '停止测试' });
+    await assert.rejects(oaiStop(id), /正在发送/);
+    await creating;
+    for (const bad of ['offline', 'truncated', {}, { status: 'cancelled' }, { id: 'resp_3', status: 'in_progress' }, { id: 'resp_3', status: 'completed' }, { id: 'wrong', status: 'cancelled' }]) {
+      result = bad;
+      await assert.rejects(oaiStop(id), /还不能确认/);
+      await assert.rejects(require('./claude-multi').oaiDelete(id, () => assert.fail('uncertain cancellation must not delete')), /还不能确认/);
+      await oaiPoll();
+      assert.equal(oaiRead(id).pending, 'resp_3');
+    }
+    result = { id: 'resp_3', status: 'cancelled' };
     let release; hold = new Promise((ok) => { release = ok; });
     const poll = oaiPoll(); await oaiStop(id); release(); await poll;
     assert.equal(oaiRead(id).msgs.at(-1).role, 'note'); assert.match(oaiRead(id).msgs.at(-1).text, /已停止/);
@@ -2177,7 +2526,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   const reg = () => JSON.parse(fs.readFileSync(path.join(TEST_HOME, '.claude-multi', 'profiles.json'), 'utf8'));
   fs.mkdirSync(path.join(TEST_HOME, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(TEST_HOME, '.claude', 'settings.json'), JSON.stringify({ apiKeyHelper: 'x', env: { KEEP: '1', ANTHROPIC_API_KEY: 'mine' }, hooks: { Stop: [] } }));
-  let st = 'pending', models = 200, done = 0, quotas = 200, sdkOn = null;
+  let st = 'pending', models = 200, done = 0, quotas = 200, sdkOn = null, applications = 0;
   const srv = http.createServer((req, res) => {
     let s = '';
     req.on('data', (d) => (s += d)).on('end', () => {
@@ -2186,7 +2535,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
       if (req.url === '/m/v1/models') return send(req.headers.authorization === 'Bearer sk-cm-test' ? models : 401, {});
       if (req.url === '/m/_quota') return send(req.headers.authorization === 'Bearer sk-cm-test' ? quotas : 401, [{ provider: 'claude', name: 'Claude Code', plan: 'pro', user: 's***@example.com', windows: [{ name: '5 hours', used: 14 }] }]);
       if (req.url === '/m/_sdk' && sdkOn) return send(req.headers.authorization === 'Bearer sk-cm-test' ? 200 : 401, sdkOn);
-      if (req.url === '/m/apply') return send(200, { ticket: 'T-' + b.name });
+      if (req.url === '/m/apply') { applications++; return send(200, { ticket: 'T-' + b.name }); }
       if (b.ticket === 'T-gone') { res.writeHead(404, { 'content-type': 'text/html' }); return res.end('<html>Gone</html>'); }
       if (b.ticket !== 'T-me' && b.ticket !== 'T-no') return send(404, { err: '没有这个申请' });
       if (req.url === '/m/apply/done') { done++; return send(200, { ok: true }); }
@@ -2196,6 +2545,12 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   await new Promise((r) => srv.once('listening', r));
   const url = `http://127.0.0.1:${srv.address().port}/m`, mine = () => reg().profiles.filter((p) => p.api?.baseURL === url);
   await assert.rejects(joinApply({ url: 'ftp://x', name: 'me' }), /https/);
+  const joinFile = path.join(TEST_HOME, '.claude-multi', 'join.json');
+  fs.writeFileSync(joinFile, '[');
+  await assert.rejects(joinApply({ url, name: 'me' }), /join.json/);
+  assert.equal(fs.readFileSync(joinFile, 'utf8'), '[');
+  assert.equal(applications, 0);
+  fs.unlinkSync(joinFile);
   const shown = await joinApply({ url: url + '/', name: 'me', note: 'n' });
   assert.deepEqual(shown.map((j) => [j.url, j.state, 'ticket' in j]), [[url, 'pending', false]]);
   await checkJoins();
@@ -2230,6 +2585,24 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   // 代理额度 from the gateway joined, with the account's key; one that won't tell (403: Magpie's key not let see) adds nothing
   assert.deepEqual((await quotaSource().read()).quotas.map((q) => [q.name, q.plan, q.user]), [['Claude Code', 'pro', 's***@example.com']]);
   quotas = 403; assert.deepEqual((await quotaSource().read()).quotas, []); quotas = 200;
+  // Same gateway adapter, two distinct sources. Only the failed one drops out of a partial result.
+  {
+    const other = { ...p, api: { ...p.api, baseURL: url + '/other' } };
+    let status = 200;
+    const source = require('vm').runInNewContext('(' + quotaSource.toString() + ')', {
+      load: () => ({ profiles: [p, other] }), fs, path, AbortSignal, jsonBody: require('./claude-multi').jsonBody,
+      fetch: (u, opts) => u.includes('/other/') ? Promise.resolve(Response.json(status === 200 ? [{ provider: 'second' }] : { err: 'SECRET' }, { status })) : fetch(u, opts)
+    });
+    const panel = require('./quota-panel').createQuotaPanel({ source, ttl: 0 });
+    const full = await panel.get(); assert.equal(full.accounts.length, 2); assert.equal(full.error, '');
+    for (status of [502, 403, 404, 401]) {
+      const r = await panel.get();
+      assert.equal(r.accounts.length, 1);
+      if (status === 502) assert.match(r.error, /列表可能不完整/); else assert.equal(r.error, '');
+      assert.doesNotMatch(JSON.stringify(r), /SECRET|sk-cm-test/);
+      await assert.rejects(panel.refresh(full.accounts[1].id), /没有这个/);
+    }
+  }
   models = 401;
   assert.match((await fetchUsage(p)).err, /接入已失效/);
   await joinApply({ url, name: 'no' }); // a new one at the same address replaces the last
@@ -2460,8 +2833,26 @@ if (process.platform === 'win32') {
     fs.mkdirSync(path.join(GEM, d), { recursive: true }); fs.writeFileSync(path.join(GEM, d, f), 'x');
   }
   const regNow = JSON.parse(fs.readFileSync(regFile, 'utf8')); // (the tests after this one change it before it goes on)
+  const latest = path.join(GEM, 'brain', 'c-new', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.appendFileSync(latest, '\n' + JSON.stringify({ step_index: 22, model: 'gemini-4-neon-high', input_tokens: 11, output_tokens: 4, created_at: '2026-11-20T10:06:00Z' }));
   (async () => { // (the web service's bin: in the background)
+    const cache = path.join(TEST_HOME, '.claude-multi', 'tokens-cache.json'), read = fs.readFileSync, rename = fs.renameSync;
+    let binned = false;
+    const busy = () => { throw Object.assign(Error('busy'), { code: 'EBUSY' }); };
+    const failures = [];
+    try {
+      fs.readFileSync = (f, ...a) => f === cache ? busy() : read(f, ...a);
+      failures.push(gemDelete('c-new', () => { binned = true; }));
+      fs.readFileSync = read;
+      fs.renameSync = (src, dst) => dst === cache ? busy() : rename(src, dst);
+      failures.push(gemDelete('c-new', () => { binned = true; }));
+    } finally { fs.readFileSync = read; fs.renameSync = rename; }
+    const rejected = Promise.all(failures.map((p) => assert.rejects(p, /busy/)));
+    assert.equal(binned, false);
     const gone = []; await gemDelete('c-new', async (p) => { gone.push(...p.map((x) => path.relative(GEM, x))); p.forEach((x) => fs.rmSync(x, { recursive: true })); return { status: 0 }; });
+    const counted = tokenStats(require('./claude-multi').tokenRoots(regNow)).accounts.filter((a) => a.gem);
+    assert.equal(counted.reduce((total, a) => total + a.total, 0), 15, 'a never-counted conversation keeps its usage');
+    await rejected;
     assert.deepEqual([gone, listGemini(regNow).map((s) => s.id), dbTitle('c-new'), 'c-new' in JSON.parse(fs.readFileSync(path.join(TEST_HOME, '.claude-multi', 'gem-titles.json'), 'utf8'))],
       [[path.join('brain', 'c-new'), path.join('conversations', 'c-new.db'), path.join('annotations', 'c-new.pbtxt'), path.join('presence', 'c-new.lock')], ['c-old'], null, false]);
   })().catch((e) => { console.error(e); process.exitCode = 1; });

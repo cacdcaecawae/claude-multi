@@ -13,6 +13,7 @@ const ROOT = path.join(HOME, '.claude-multi');
 const ACCOUNTS = path.join(ROOT, 'accounts');
 const REGISTRY = path.join(ROOT, 'profiles.json');
 const LOG = path.join(ROOT, 'events.jsonl');
+const TOKEN_CACHE = path.join(ROOT, 'tokens-cache.json');
 const INBOX = path.join(ROOT, 'inbox');
 const ISLAND = path.join(ROOT, 'island.ps1');
 // the island switched off in the page's settings: not started (not by a note, not by the CLI; at login island.ps1
@@ -212,9 +213,25 @@ function run(dir, args) {
   return r;
 }
 
-function authStatus(dir) {
-  const r = spawnSync(claudeCmd(), ['auth', 'status', '--json'], { env: childEnv(dir), encoding: 'utf8' });
-  try { return JSON.parse(r.stdout); } catch { return { loggedIn: false }; }
+const AUTH_STATUS = ['auth', 'status', '--json'];
+function authStatus(r) {
+  try { if (r.status === 0) return JSON.parse(r.stdout); } catch {}
+  return { loggedIn: false };
+}
+
+async function checkLaunch(p) {
+  if (!p || !fs.existsSync(p.configDir)) throw new Error('账号目录不存在，请刷新后重新选择');
+  if (p.api) {
+    const { env } = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8'));
+    if (!env?.ANTHROPIC_AUTH_TOKEN || !env.ANTHROPIC_BASE_URL) throw new Error('API 账号配置不完整，请重新接入');
+    return {};
+  }
+  const s = authStatus(await execA(claudeCmd(), AUTH_STATUS, { env: childEnv(p.configDir), timeout: 15000 }));
+  if (s.loggedIn !== true || !p.email || s.email !== p.email) {
+    log('launch_refused', { profile_id: p.id, reason: s.loggedIn ? 'account_changed' : 'logged_out' });
+    throw new Error(`Profile ${p.id} 当前不是已登录的 ${p.email}，未启动 Claude。`);
+  }
+  return s;
 }
 
 // Blocking line read from fd 0: consumes only the answer, leaves stdin untouched for claude.
@@ -234,15 +251,30 @@ function ask(q) {
 
 // A new account's folder, acct-<day>-<n>: the shared files linked in, your preferences (theme, onboarding) copied.
 // settings(id): its own settings.json (an API account's), written first so the shared one isn't linked in its place.
-function accountDir(settings) {
+function reserveAccount(prefix) {
   fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, ''); // local YYYYMMDD
-  let id, dir;
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, failed profiles keep their number
-    id = `acct-${day}-${String(n).padStart(3, '0')}`;
-    dir = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(dir); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
+  const reg = load(); // a removed account's directory is gone but its history and caches still use its ID
+  const used = new Set(['profiles', 'removed', 'gpt', 'removedGpt', 'gemini', 'removedGemini']
+    .flatMap((k) => (reg[k] ?? []).map((a) => a.id)));
+  // Older versions could drop the registry entry. A failed login never owned the ID.
+  const today = new RegExp(`${prefix}-${day}-[0-9]+`, 'g');
+  for (const file of [LOG, TOKEN_CACHE]) try {
+    const data = fs.readFileSync(file, 'utf8');
+    for (const line of file === LOG ? data.split('\n') : [data]) {
+      if (file === LOG && !/"event":"(\w+_(registered|joined|removed)|gemini_on|gemini_relogin|session_copied)"/.test(line)) continue;
+      for (const id of line.match(today) ?? []) used.add(id);
+    }
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  for (let n = 1; ; n++) {
+    const id = `${prefix}-${day}-${String(n).padStart(3, '0')}`;
+    if (used.has(id)) continue;
+    const dir = path.join(ACCOUNTS, id);
+    try { fs.mkdirSync(dir); return { id, dir }; } catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
+}
+function accountDir(settings) {
+  const { id, dir } = reserveAccount('acct');
   try {
     if (settings) fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(settings(id), null, 2) + '\n');
     ensureLinks(dir);
@@ -266,8 +298,18 @@ function discardNewAccount(dir) {
 // 申请接入: your applications to a gateway's apply service, in join.json (never in git: each keeps its ticket, the
 // secret the service knows it by). Approved, one becomes an API account: your settings (the shared settings.json) with
 // the gateway's address and the key it gave. Once per application (api.join), however often it's asked.
+// These lists are edited by reading and replacing the entire file. A failed read must never become an empty write.
+function readList(f, valid) {
+  let raw;
+  try { raw = fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  let rows;
+  try { rows = JSON.parse(raw); } catch {}
+  if (!Array.isArray(rows) || rows.some((r) => !r || !valid(r)) || new Set(rows.map((r) => r.id)).size !== rows.length)
+    throw new Error(`${path.basename(f)} 格式不正确，未覆盖原文件`);
+  return rows;
+}
 const JOINS = path.join(ROOT, 'join.json');
-const readJoins = () => { try { return JSON.parse(fs.readFileSync(JOINS, 'utf8')); } catch { return []; } };
+const readJoins = () => readList(JOINS, (j) => typeof j.id === 'string' && j.id && typeof j.url === 'string' && j.url && j.ticket);
 const saveJoins = (js) => writeWhole(JOINS, JSON.stringify(js, null, 2));
 const editJoin = (id, fn) => saveJoins(readJoins().flatMap((j) => (j.id === id ? fn(j) : [j])));
 const joinsShown = () => readJoins().map(({ ticket, ...j }) => j);
@@ -286,8 +328,7 @@ function pointJoins(via) {
 }
 // 代理额度 (quota-panel.js): the quotas behind a proxy. Yours, when profiles.json's localQuota.source names an adapter (a
 // file of your own, outside the repo: { read, refresh(target) }); else what each gateway 申请接入 joined lets its key see
-// (<its address>/_quota). A gateway that says no (none there, 401, 403) adds nothing; all of them unreachable is an
-// error, as an adapter's is.
+// (<its address>/_quota). A gateway that says no adds nothing. A failed read makes the list incomplete.
 const quotaOn = (reg = load()) => !!reg.localQuota?.source || reg.profiles.some((p) => p.api?.join); // its view shown
 function quotaSource() {
   const f = load().localQuota?.source;
@@ -297,10 +338,13 @@ function quotaSource() {
       const key = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8')).env?.ANTHROPIC_AUTH_TOKEN;
       const r = await fetch(`${p.api.baseURL}/_quota`, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000) });
       if (!r.ok) { await r.body?.cancel(); if ([401, 403, 404].includes(r.status)) return []; throw Error(`_quota ${r.status}`); }
-      return jsonBody(r.body, 1 << 20);
+      const rows = await jsonBody(r.body, 1 << 20);
+      if (!Array.isArray(rows)) throw Error('_quota 数据不完整');
+      return rows;
     }));
-    if (got.length && got.every((g) => g.status === 'rejected')) throw got[0].reason;
-    return { quotas: got.flatMap((g) => (g.status === 'fulfilled' && Array.isArray(g.value) ? g.value : [])) };
+    const ok = got.filter((g) => g.status === 'fulfilled');
+    if (!ok.length && got.length) throw got[0].reason;
+    return { quotas: ok.flatMap((g) => g.value), partial: ok.length < got.length };
   };
   return { read, refresh: read }; // a gateway's reading is its own: asked again, not refreshed
 }
@@ -338,6 +382,7 @@ function joinAccount(j, key) {
 async function joinApply(b) {
   const url = String(b.url ?? '').trim().replace(/\/+$/, '');
   if (!/^https?:\/\/[^\s/]+/.test(url)) throw Error('地址要以 https:// 或 http:// 开头');
+  readJoins(); // fail before creating a remote application, then read again after the network round trip
   const r = await askApply(url, 'apply', { name: b.name, note: b.note });
   if (!r.ticket) throw Error(r.status === 404 ? '这个地址不收申请' : '接入地址没给回执');
   saveJoins([...readJoins().filter((j) => j.url !== url), // one per address: a new one replaces the last
@@ -371,7 +416,7 @@ function newProfile() {
   run(dir, ['auth', 'login', '--claudeai']);
 
   console.log('正在验证登录状态……');
-  const s = authStatus(dir); // the only source of truth, never the login command's output
+  const s = authStatus(spawnSync(claudeCmd(), AUTH_STATUS, { env: childEnv(dir), encoding: 'utf8' })); // the only source of truth, never the login command's output
   if (s.loggedIn !== true || !s.email) {
     log('profile_login_failed', { profile_id: id });
     console.log(`新 profile 已保留，但尚未检测到成功登录。\nProfile：${id}\n该 profile 未加入可用账号列表。`);
@@ -426,13 +471,9 @@ function launch(args) {
 }
 
 // Verified start of one profile; shared by the menu and by `usage` (Enter on its recommendation).
-function start(p, args, source) {
-  const s = authStatus(p.configDir);
-  if (s.loggedIn !== true || s.email !== p.email) {
-    log('launch_refused', { profile_id: p.id, reason: s.loggedIn ? 'account_changed' : 'logged_out' });
-    console.log(`Profile ${p.id} 当前不是已登录的 ${p.email}，未启动 Claude。`);
-    process.exit(1);
-  }
+async function start(p, args, source, from) {
+  let s;
+  try { s = await checkLaunch(p); } catch (e) { console.error(e.message); process.exitCode = 1; return; }
   ensureLinks(p.configDir);
   shareMemory([[p.configDir, projectFolder(process.cwd())]]);
   shareMcp(p.configDir); shareTrust(p.configDir);
@@ -446,13 +487,24 @@ function start(p, args, source) {
   log('account_activated', { profile_id: p.id, source });
   console.log(`使用账号：${label(q)}\nProfile：${p.id}\n正在启动 Claude Code……`);
   log('claude_started', { profile_id: p.id });
-  const r = run(p.configDir, args);
-  if (r.error) { console.error(`无法启动 claude：${r.error.message}`); process.exit(1); }
-  const sw = takeSwitch(r.pid); // ended by `claude-multi swap`: this tab goes on with the account picked
-  // the terminal reset first: the Claude ended mid-draw can leave a control sequence half written (a title, say),
-  // which swallowed the new one's output and left its screen drawn wrong. ESC \ ends one, ESC c resets the rest.
-  if (sw) { process.stdout.write('\x1b\\\x1bc'); console.log(`换到账号 ${sw.n}，接着这段对话……\n`); return resume(sw.id, sw.n); }
-  process.exit(r.status ?? 1);
+  // Wait for spawn, not for Claude to exit, before committing a transcript move.
+  const ignore = () => {};
+  process.on('SIGINT', ignore);
+  try {
+    const child = await copyTo(from, p, async () => {
+      const proc = require('child_process').spawn(claudeCmd(), args, { stdio: 'inherit', env: childEnv(p.configDir) });
+      await require('events').once(proc, 'spawn');
+      return proc;
+    });
+    const [status] = await require('events').once(child, 'exit');
+    const sw = takeSwitch(child.pid);
+    if (!sw) process.exit(status ?? 1);
+    // Clear a partial terminal control sequence left by the previous Claude.
+    process.stdout.write('\x1b\\\x1bc');
+    console.log(`换到账号 ${sw.n}，接着这段对话……\n`);
+    return resume(sw.id, sw.accountId ?? sw.n);
+  } catch (e) { console.error(`无法启动 claude：${e.message}`); process.exitCode = 1; }
+  finally { process.off('SIGINT', ignore); }
 }
 
 function switchDefault() {
@@ -719,6 +771,8 @@ const stillClaude = (js) => { const starts = procStarts(js.map((j) => j.pid)); r
 // leaves out one with nothing said yet (no record), no title, or its folder gone.
 // ponytail: one the web service has just spawned writes its file within a moment; that moment isn't covered
 const runsOn = (dir) => stillClaude(sessionFiles(dir)).length > 0;
+// Keep local PIDs numeric for web-terms.json. A remote PID is unique only on that machine.
+function termPid({ pid, mac }) { return mac ? `${mac}:${pid}` : pid; }
 function listSessions(reg, heads = readHeads) {
   const live = new Map(), found = new Map(), alive = [];
   // and the Macs', as the web service copies them here (acct -1: none of this PC's accounts; mac: which one's)
@@ -735,8 +789,8 @@ function listSessions(reg, heads = readHeads) {
     }
   }
   for (const j of stillClaude(alive)) live.set(j.sessionId, j);
-  // a Mac's pid negative: never one of this PC's. shortcut: two Macs' Claudes with one pid would be taken for each other; give an entry its own sign if that bites
-  for (const m of macs) for (const j of macLive(m)) live.set(j.sessionId, { ...j, pid: -j.pid });
+  // Negative on the wire so a remote PID can never be used as a local one.
+  for (const m of macs) for (const j of macLive(m)) live.set(`${m.id}:${j.sessionId}`, { ...j, pid: -j.pid });
   const macTo = Object.fromEntries(macs.map((m) => [m.id, macFolders(m)])); // a Mac project folder's folder here
   let webPids = new Set(); // the Claudes the web service runs (web-terms.json, written by it)
   try { webPids = new Set(JSON.parse(fs.readFileSync(WEB_TERMS, 'utf8'))); } catch {}
@@ -768,10 +822,10 @@ function listSessions(reg, heads = readHeads) {
     }
     const { cwd, title, prompt, req, sdk } = r;
     if (!cwd || !title || (!s.mac && (cwd.toLowerCase().startsWith(tmp) || !exists(cwd)))) continue; // nothing to go back to (a Mac's folder is there)
-    const pid = live.get(s.id)?.pid ?? null, st = live.get(s.id)?.status;
+    const run = live.get(s.mac ? `${s.mac}:${s.id}` : s.id), pid = run?.pid ?? null, st = run?.status;
     // busy: answering or running a command (its session file's status), for 换账号继续's 答完再换; wait: on a question for you
     // a Mac one: shown in the folder here its project folder is for (macCwd: where it runs there)
-    out.push({ ...s, cwd: (s.mac && macPcOf(cwd, macBy.get(s.mac), macTo[s.mac])) || cwd, ...(s.mac && { macCwd: cwd }), ...(sdk && { sdk }), title, prompt: prompt === title ? null : prompt, pid, req, web: !!pid && webPids.has(pid), busy: st === 'busy' || st === 'shell', wait: st === 'waiting',
+    out.push({ ...s, ...(!s.mac && { accountId: reg.profiles[s.acct].id }), cwd: (s.mac && macPcOf(cwd, macBy.get(s.mac), macTo[s.mac])) || cwd, ...(s.mac && { macCwd: cwd }), ...(sdk && { sdk }), title, prompt: prompt === title ? null : prompt, pid, req, web: !!pid && webPids.has(termPid({ pid, mac: s.mac })), busy: st === 'busy' || st === 'shell', wait: st === 'waiting',
       who: s.mac ? macBy.get(s.mac).label : reg.profiles[s.acct].label.split('@')[0] });
   }
   const files = new Set([...found.values()].map((s) => s.file));
@@ -1140,7 +1194,7 @@ function runGpt(g, args = []) {
   child.on('exit', (code) => { gptUnmark(child.pid); process.exit(code ?? 1); });
 }
 // a GPT account by its G name (g1, G2): null if there's none
-const gptByName = (x, reg) => (/^g\d+$/i.test(x ?? '') ? gptAccounts(reg)[Number(x.slice(1)) - 1] ?? null : null);
+const gptByName = (x, reg = load()) => gptAccounts(reg).find((g) => g.id === x) ?? (/^g\d+$/i.test(x ?? '') ? gptAccounts(reg)[Number(x.slice(1)) - 1] : null);
 // who a GPT account is, from its login (the ChatGPT id token's email and plan): read, never kept
 function gptWho(home) {
   try {
@@ -1154,13 +1208,7 @@ function gptWho(home) {
 function newGpt() {
   const codex = codexCmd();
   if (!codex) { console.log('没找到 codex，先装好 Codex：npm i -g @openai/codex'); return null; }
-  fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
-  let id, home;
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, as newProfile's
-    id = `gpt-${day}-${String(n).padStart(3, '0')}`; home = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(home); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  }
+  const { id, dir: home } = reserveAccount('gpt');
   for (const f of ['config.toml', 'AGENTS.md']) try { fs.copyFileSync(path.join(CODEX_SHARED, f), path.join(home, f)); } catch {}
   for (const d of ['skills', 'rules', 'prompts']) if (fs.existsSync(path.join(CODEX_SHARED, d))) try { fs.symlinkSync(path.join(CODEX_SHARED, d), path.join(home, d), 'junction'); } catch {}
   log('gpt_created', { profile_id: id });
@@ -1212,13 +1260,21 @@ function gptTrust(home, dir) {
 }
 // Codex's SQLite (its conversation list, state_5.sqlite; their records, thread_history_1.sqlite), read only: node:sqlite,
 // Node 22.13 and later (its "experimental" warning kept off the 管家's command output)
-let sqlite = null;
-function codexDb(home, name) {
-  if (!sqlite) {
+const SQLITE_REQUIRED = '无法读取 GPT 和 Gemini 对话。请使用 Node.js 22.13 或更新版本，启用内置 SQLite 后重启网页服务。';
+let sqlite;
+function sqliteReady() {
+  if (sqlite === undefined) {
     const warn = process.emitWarning;
     process.emitWarning = () => {};
-    try { sqlite = require('node:sqlite'); } catch { throw new Error('读 GPT 对话要 Node 22.13 或更新的版本'); } finally { process.emitWarning = warn; }
+    try { sqlite = require('node:sqlite'); }
+    catch { sqlite = null; console.warn(SQLITE_REQUIRED); } // once, on stderr: keep the CLI's JSON readable
+    finally { process.emitWarning = warn; }
   }
+  return !!sqlite;
+}
+const sqliteWarning = (reg) => (gptAccounts(reg).length || geminiAccounts(reg).length) && !sqliteReady() ? SQLITE_REQUIRED : undefined;
+function codexDb(home, name) {
+  if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
   return new sqlite.DatabaseSync(path.join(home, name), { readOnly: true });
 }
 // The GPT conversations: each account's threads (Codex's list), the ones something was said in (a first message: its
@@ -1243,6 +1299,7 @@ function gptStarts(home, marks) {
 // a thread another running Codex took as it started: not one for m
 const gptTheirs = (own, pid) => new Set([...own].filter(([p]) => p !== pid).map(([, id]) => id));
 function listGpt(reg = load()) {
+  if (gptAccounts(reg).length && !sqliteReady()) return [];
   const out = [], marks = gptMarks();
   gptAccounts(reg).forEach((g, acct) => {
     const f = path.join(g.home, 'state_5.sqlite'), at = Math.max(0, ...['', '-wal'].map((x) => { try { return fs.statSync(f + x).mtimeMs; } catch { return 0; } }));
@@ -1272,7 +1329,7 @@ function listGpt(reg = load()) {
       const cwd = longPath(t.cwd), title = String(t.name || t.title || t.first || t.preview || '').split('\n')[0].trim().slice(0, 100);
       if (!cwd || !title || !fs.existsSync(cwd)) continue;
       const prompt = String(t.preview ?? '').split('\n')[0].trim().slice(0, 200), m = mine.find((x) => x.id === t.id);
-      out.push({ id: t.id, gpt: true, acct, home: g.home, cwd, title, prompt: prompt && prompt !== title ? prompt : null, at: t.up,
+      out.push({ id: t.id, gpt: true, acct, accountId: g.id, home: g.home, cwd, title, prompt: prompt && prompt !== title ? prompt : null, at: t.up,
         model: t.model, effort: t.effort, pid: m?.pid ?? null, web: !!m?.web, since: m?.since ?? null, busy: false, wait: false });
     }
   });
@@ -1436,7 +1493,7 @@ function notifyGpt(arg, home = process.env.CODEX_HOME) {
 // the new account, as it reads the entry again).
 const GEMINI_HOME = path.join(HOME, '.gemini'), AGY_CRED = 'gemini:antigravity';
 const geminiAccounts = (reg = load()) => reg.gemini ?? [];
-const gemByName = (x, reg) => (/^a\d+$/i.test(x ?? '') ? geminiAccounts(reg)[Number(x.slice(1)) - 1] ?? null : null);
+const gemByName = (x, reg = load()) => geminiAccounts(reg).find((g) => g.id === x) ?? (/^a?\d+$/i.test(x ?? '') ? geminiAccounts(reg)[Number(String(x).replace(/^a/i, '')) - 1] : null);
 const gemLogin = (home) => path.join(home, 'cm-login.dpapi');
 const AGY_GET = 'irm https://antigravity.google/cli/install.ps1 | iex';
 function agyCmd() { // its installer's agy.exe (on the PATH, or where it puts it); CM_AGY: another program, for tests
@@ -1510,6 +1567,7 @@ function gemOn(g, running = agyRunning) {
 }
 async function gemSwitch(g, running) {
   const reg = load(), all = geminiAccounts(reg), n = all.findIndex((x) => x.id === g.id) + 1;
+  if (!n) throw new Error('选中的 Gemini 账号已移除，请刷新后重新选择');
   if (reg.geminiOn === g.id) return;
   if (await running()) throw new Error(`有 Gemini（agy）在运行：先结束它，才能换到 Gemini 账号 A${n}（同一时间只有一个 Gemini 账号在线）`);
   const was = all.find((x) => x.id === reg.geminiOn && x.id !== g.id);
@@ -1553,13 +1611,7 @@ async function newGemini(running = agyRunning) {
   if (await running()) { console.log('有 Gemini（agy）在运行：先结束它，再加账号'); return null; }
   const reg = load(), first = !geminiAccounts(reg).length, was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn);
   if (was && ![0, 3].includes((await agyCred('save', gemLogin(was.home))).status)) { console.log('现在在线的 Gemini 账号的登录没能存下来，先不加新账号'); return null; }
-  let id, home;
-  fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, as newGpt's
-    id = `gemini-${day}-${String(n).padStart(3, '0')}`; home = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(home); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  }
+  const { id, dir: home } = reserveAccount('gemini');
   update((x) => { x.geminiOn = null; }); // the entry is no account's from here till it's this one's, or the one before's again
   // (the first's) agy's own sign-in, from before there were accounts: kept here till one is made, so one cut short (its
   // window closed) gets it back the next time; kept as it is when the entry has none to keep now
@@ -1617,7 +1669,11 @@ function removeGemini(n) {
   const g = geminiAccounts()[n - 1];
   if (!g) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); }
   canRecycle();
-  update((r) => { r.gemini = (r.gemini ?? []).filter((x) => x.id !== g.id); if (r.geminiOn === g.id) r.geminiOn = null; });
+  update((r) => {
+    r.gemini = (r.gemini ?? []).filter((x) => x.id !== g.id);
+    (r.removedGemini ??= []).push({ id: g.id, label: g.label });
+    if (r.geminiOn === g.id) r.geminiOn = null;
+  });
   log('gemini_removed', { profile_id: g.id });
   const r = recycle([g.home]);
   if (fs.existsSync(g.home)) console.log(`已移除 Gemini 账号 ${g.label}，但文件夹没能放进回收站（${(r.stderr || '').trim().split('\n')[0]}），可以之后手动删：${g.home}`);
@@ -1809,7 +1865,8 @@ const GEM_TITLES = path.join(ROOT, 'gem-titles.json');
 const gemTitles = () => { try { return JSON.parse(fs.readFileSync(GEM_TITLES, 'utf8')); } catch { return {}; } };
 const gemTitlesSave = (t) => writeWhole(GEM_TITLES, JSON.stringify(t));
 function gemDb(sql, ...args) { // agy's list written (it waits a moment for an agy writing it too)
-  const { DatabaseSync } = require('node:sqlite'), d = new DatabaseSync(path.join(GEMINI_HOME, 'antigravity-cli', 'conversation_summaries.db'));
+  if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
+  const d = new sqlite.DatabaseSync(path.join(GEMINI_HOME, 'antigravity-cli', 'conversation_summaries.db'));
   try { d.exec('PRAGMA busy_timeout = 3000'); return d.prepare(sql).run(...args); } finally { d.close(); }
 }
 function gemRename(id, name, running = false) {
@@ -1824,6 +1881,7 @@ async function gemDelete(id, bin = recycle) {
   const a = path.join(GEMINI_HOME, 'antigravity-cli'), title = listGemini().find((x) => x.id === id)?.title ?? '这个对话';
   const files = [path.join(a, 'brain', id), ...['', '-wal', '-shm'].map((x) => path.join(a, 'conversations', `${id}.db${x}`)),
     path.join(a, 'annotations', `${id}.pbtxt`), path.join(a, 'presence', `${id}.lock`)].filter((p) => fs.existsSync(p));
+  if (files.length) tokenStats(tokenRoots(), TOKEN_CACHE, LOG, id); // the shared transcript goes to the bin, so count its latest steps first
   const r = files.length ? await bin(files) : { status: 0 };
   if (r.status !== 0 || files.some((p) => fs.existsSync(p))) throw new Error(`删除失败：${(r.stderr || '').trim().split('\n')[0] || '可能有 agy 开着它的文件'}`);
   try { gemDb('delete from conversation_summaries where conversation_id = ?', id); } catch {}
@@ -1841,7 +1899,7 @@ let gemHead = null;
 const gemTime = (s) => { const t = Date.parse(String(s ?? '').replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1')); return t > 0 ? t : 0; };
 function listGemini(reg = load()) {
   const out = [], mt = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }, all = geminiAccounts(reg);
-  if (all.length) {
+  if (all.length && sqliteReady()) {
     const acct = Math.max(0, all.findIndex((g) => g.id === reg.geminiOn)), dir = path.join(GEMINI_HOME, 'antigravity-cli');
     const at = Math.max(0, ...['conversation_summaries.db', 'conversation_summaries.db-wal'].map((x) => mt(path.join(dir, x))));
     if (at && gemHead?.at !== at) try {
@@ -1857,7 +1915,7 @@ function listGemini(reg = load()) {
       const s = gemSum(t.id);
       if (!s) continue;
       const title = String(named[t.id] || t.title || s.first).split('\n')[0].trim().slice(0, 100);
-      out.push({ id: t.id, gem: true, acct, cwd, title, prompt: s.first && s.first !== title ? s.first.slice(0, 200) : null,
+      out.push({ id: t.id, gem: true, acct, accountId: all[acct].id, cwd, title, prompt: s.first && s.first !== title ? s.first.slice(0, 200) : null,
         at: Math.max(gemTime(t.up), s.lastAt), made: s.made, said: s.said, pid: null, busy: false, wait: false, going: s.going, lastAt: s.lastAt });
     }
   }
@@ -1951,8 +2009,9 @@ async function oaiApi(p, body) {
   if (!key) throw new Error('还没有 OpenAI 的 key：存进 .claude-multi\\openai-key.txt');
   const r = await fetch(`https://api.openai.com/v1/${p}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(`OpenAI：${j.error?.message ?? r.status}`), { status: r.status });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw Object.assign(new Error(`OpenAI：${j?.error?.message ?? r.status}`), { status: r.status });
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('OpenAI 返回的结果不完整，暂时无法确认请求是否成功');
   return j;
 }
 // a message as OpenAI takes it: your words, then each picture and file
@@ -2017,6 +2076,7 @@ async function oaiSend(b) {
     // ponytail: a chat whose last answer OpenAI no longer keeps (30 days) can't go on; sending its messages again would
     const r = await oaiApi('responses', { model: OAI_MODEL, reasoning: opts, tools: [{ type: 'web_search' }], input: [{ role: 'user', content: oaiInput(text, ups) }],
       previous_response_id: old?.resp ?? undefined, background: true, store: true, truncation: 'auto' }); // a chat grown past its window: its oldest dropped there, not this message refused
+    if (typeof r.id !== 'string' || !/^[\w-]+$/.test(r.id)) throw new Error('没有收到 GPT 的任务编号，暂时无法确认是否发出');
     const c = old ? oaiRead(id) : { id, title: (text.split('\n')[0] || oaiName(ups[0])).slice(0, 40), msgs: [], resp: null }, now = Date.now();
     // its files into the chat's folder; one that won't go (sent twice in one message, held open) stays where it was: the
     // answer is under way at OpenAI, paid for, and must be kept
@@ -2031,6 +2091,30 @@ async function oaiSend(b) {
 }
 // the web service, every few seconds: each answer pending asked after; one done goes into its chat, and a note out (the
 // page's dot, the island, the phones). A failed one is said there, the chat going on from the answer before it.
+const oaiFinished = (r) => r?.status === 'completed' ? Array.isArray(r.output)
+  : ['incomplete', 'cancelled', 'failed'].includes(r?.status) && (r.output == null || Array.isArray(r.output));
+function oaiFinish(c, r) {
+  const now = Date.now(), text = oaiText(r), ok = r.status === 'completed' && !!text;
+  if (r.status === 'cancelled') c.msgs.push({ role: 'note', text: '已停止，这一条不算进对话', at: now });
+  else {
+    if (text) c.msgs.push({ role: 'claude', text, at: now, ...(ok && { took: now - c.since }) });
+    if (!ok) c.msgs.push({ role: 'note', text: `没有答完（${r.error?.message ?? r.incomplete_details?.reason ?? r.status}），这一条不算进对话，可以再发一次`, at: now });
+    if (ok) c.resp = c.pending;
+  }
+  Object.assign(c, { pending: null, at: now });
+  oaiSave(c);
+  return { ok, text };
+}
+async function oaiCancel(pending) {
+  let r;
+  try { r = await oaiApi(`responses/${pending}/cancel`, {}); }
+  catch (e) {
+    // The answer may have finished while the button was pressed. Let polling settle an uncertain outcome.
+    if (e.status === 400 || e.status === 409) r = await oaiApi(`responses/${pending}`).catch(() => null);
+  }
+  if (!oaiFinished(r) || r.id !== pending) throw new Error('还不能确认 GPT 已停止，任务仍在跟踪中，请稍后重试');
+  return r;
+}
 let oaiPolling = false;
 async function oaiPoll() {
   if (oaiPolling) return;
@@ -2040,28 +2124,23 @@ async function oaiPoll() {
       let r;
       try { r = await oaiApi(`responses/${pending}`); } catch (e) {
         if (e.status !== 404) continue;
-        r = { status: 'failed', error: { message: e.message } };
+        r = { id: pending, status: 'failed', error: { message: e.message } };
       }
-      if (['queued', 'in_progress'].includes(r.status)) continue;
+      if (!oaiFinished(r) || r.id !== pending) continue;
       let c;
       try { c = oaiRead(id); } catch { continue; } // deleted meanwhile
       if (c.pending !== pending) continue; // stopped meanwhile
-      const now = Date.now(), text = oaiText(r), ok = r.status === 'completed' && !!text;
-      if (text) c.msgs.push({ role: 'claude', text, at: now, ...(ok && { took: now - c.since }) });
-      if (!ok) c.msgs.push({ role: 'note', text: `没有答完（${r.error?.message ?? r.incomplete_details?.reason ?? r.status}），这一条不算进对话，可以再发一次`, at: now });
-      if (ok) c.resp = r.id;
-      Object.assign(c, { pending: null, at: now });
-      oaiSave(c);
+      const { ok, text } = oaiFinish(c, r);
       dropNote({ kind: 'done', project: 'GPT 聊天', msg: ok ? '回答好了' : '没有答完', title: c.title, id, gpt: true, gist: ok ? gistText(text, 150) : null }); // its start, for the phones
     }
   } finally { oaiPolling = false; }
 }
 async function oaiStop(id) {
   const c = oaiRead(id);
+  if (oaiSending.has(id)) throw new Error('消息正在发送，稍后再试');
   if (!c.pending) return {};
-  await oaiApi(`responses/${c.pending}/cancel`, {}).catch(() => {}); // done just now: stopped all the same, not kept
-  const now = oaiRead(id);
-  if (now.pending === c.pending) { now.msgs.push({ role: 'note', text: '已停止，这一条不算进对话', at: Date.now() }); now.pending = null; oaiSave(now); }
+  const r = await oaiCancel(c.pending), now = oaiRead(id);
+  if (now.pending === c.pending) oaiFinish(now, r);
   return {};
 }
 
@@ -2070,7 +2149,7 @@ async function oaiDelete(id, bin = recycleA) {
   if (oaiSending.has(id)) throw new Error('消息正在发送，稍后再删');
   oaiDeleting.add(id);
   try {
-    if (c.pending) await oaiApi(`responses/${c.pending}/cancel`, {}).catch(() => {});
+    if (c.pending) oaiFinish(c, await oaiCancel(c.pending)); // a failed delete still keeps the final state
     const files = [path.join(OAI, id), path.join(OAI, id + '.json')].filter((f) => fs.existsSync(f));
     const r = await bin(files);
     if (r.status !== 0 || files.some((f) => fs.existsSync(f))) throw new Error(`删除失败：${(r.stderr || '').trim().split('\n')[0]}`);
@@ -2127,13 +2206,25 @@ function rename(id, name) {
 // A Gemini one from the command line (the island, the 管家): which agy run (any: here or in a window), and the account
 // n names (A2 or 2; the one on when none: its record is every account's)
 const agyPids = () => (WIN ? new Set(agyFrom(spawnSync('tasklist', ['/fi', `imagename eq ${agyImage()}`, '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout)) : new Set());
-const gemAcct = (n, reg = load()) => { const all = geminiAccounts(reg); return all[Number(String(n ?? '').replace(/^A/i, '')) - 1] ?? all.find((g) => g.id === reg.geminiOn) ?? all[0]; };
+// Account numbers belong to one snapshot of the list. Resolve a selection by its durable ID.
+function accountById(list, id) {
+  if (!id) throw new Error('缺少账号标识，请刷新网页后重新选择');
+  const account = list.find((a) => a.id === id);
+  if (!account) throw new Error('选中的账号已移除，请刷新后重新选择');
+  return account;
+}
 function resume(id, n) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id), gm = !s && listGemini(reg).find((x) => x.id === id);
   if (gm) { // a Gemini one: in its folder, on that account (switched on first)
     if (gemAgyConvs(agyPids()).has(id)) { console.log('这个对话正在运行：在网页上打开它，或者切到它的终端窗口。'); process.exit(1); }
+    const g = gemByName(n ?? gm.accountId, reg);
+    if (!g) { console.log('找不到这个 Gemini 账号，请刷新后重新选择'); process.exit(1); }
     process.chdir(gm.cwd);
-    return runGem(gemAcct(n, reg), ['--conversation', id]);
+    return runGem(g, ['--conversation', id]);
+  }
+  if (s?.sdk) {
+    if (n != null) return console.log('API 额度对话不能换账号');
+    return openBrowser(`http://127.0.0.1:${WEB_PORT}/?key=${webKey()}&open=${encodeURIComponent(s.id)}`);
   }
   if (!s) { // a GPT one: on its own account (a GPT one changes none), in its folder
     const g = listGpt(reg).find((x) => x.id === id);
@@ -2144,11 +2235,10 @@ function resume(id, n) {
   }
   if (s.mac) return attach(id); // the Mac's: continued there by the web service, this tab joined to it
   if (s.pid) { console.log(s.web ? '这个对话正在网页服务里运行：用 claude-multi attach 接上它。' : `这个对话正在运行（进程 ${s.pid}），直接切到它的窗口即可。`); process.exit(1); }
-  const p = reg.profiles[Number(n) - 1] ?? reg.profiles[s.acct];
-  if (!p) { console.log('请指定账号编号：claude-multi resume <对话 id> <账号编号>'); process.exit(1); }
-  copyTo(s, p);
+  const p = n == null ? reg.profiles[s.acct] : reg.profiles.find((x) => x.id === n) ?? reg.profiles[Number(n) - 1];
+  if (!p) { console.log('没有这个账号，请用 claude-multi list 重新确认'); process.exit(1); }
   process.chdir(s.cwd);
-  start(p, ['--resume', id], 'resume');
+  return start(p, ['--resume', id], 'resume', s);
 }
 
 // --- 换账号继续: a running conversation goes on with the account you pick (the island, the page, `swap`) ------
@@ -2172,10 +2262,10 @@ function atLimit(p, now = Date.now()) {
 // isn't at work (busy, shell: answering, running a command; waiting on you or idle are fine).
 // A status it can't read (the file gone, or caught mid-write) isn't taken for free: read again, and after unknownMs of
 // that, an error (nothing is ended).
-// ponytail: an answer still going after 2 h is ended anyway
-async function untilFree(dir, pid, now, unknownMs = 30000) {
+async function untilFree(dir, pid, now, unknownMs = 30000, maxMs = 7200000) {
   let unknownSince = null;
-  for (const end = Date.now() + 7200000; !now && Date.now() < end && alive(pid); await sleep(1000)) {
+  for (const end = Date.now() + maxMs; !now && alive(pid); await sleep(1000)) {
+    if (Date.now() >= end) throw new Error('等待这一轮答完超时，没有换账号。要立即换请用 --now');
     let st = null;
     try { st = JSON.parse(fs.readFileSync(path.join(dir, 'sessions', `${pid}.json`), 'utf8')).status; } catch {}
     if (st == null) {
@@ -2187,22 +2277,23 @@ async function untilFree(dir, pid, now, unknownMs = 30000) {
     if (st !== 'busy' && st !== 'shell') return;
   }
 }
-// Conversation s, running in a window here, to go on with account n; nothing is sent, it waits for you there.
-// 'tab' or 'new': where it went on.
-async function switchWindow(s, n, now) {
-  const reg = load(), own = reg.profiles[s.acct], to = reg.profiles[n - 1]?.id;
+// Continue a conversation running in a window, in the same tab if it can take the handoff.
+async function switchWindow(s, to, now) {
+  const { profiles } = load(), own = accountById(profiles, s.accountId), dest = accountById(profiles, to);
   await untilFree(own.configDir, s.pid, now || atLimit(own));
-  // the account it was asked for, by its id: one removed while this waited (up to 2 h) moved the numbers after it
-  n = load().profiles.findIndex((p) => p.id === to) + 1;
+  await checkLaunch(dest);
+  const current = load();
+  const n = current.profiles.findIndex((p) => p.id === to) + 1;
   if (!n) throw new Error('要换去的账号已经不在了');
+  if (!listSessions(current).some((x) => x.id === s.id && x.pid === s.pid)) throw new Error('原对话已结束或换了终端，请重新打开');
   fs.mkdirSync(SWITCH, { recursive: true });
   const f = path.join(SWITCH, `${s.pid}.json`);
-  fs.writeFileSync(f, JSON.stringify({ id: s.id, n: Number(n) }));
-  try { process.kill(s.pid); } catch {}
+  fs.writeFileSync(f, JSON.stringify({ id: s.id, n, accountId: to }));
+  try { process.kill(s.pid); } catch (e) { fs.rmSync(f, { force: true }); throw e; }
   for (let k = 0; k < 50 && fs.existsSync(f); k++) await sleep(100); // its tab picks the request up
   if (!fs.existsSync(f)) return 'tab';
   fs.rmSync(f, { force: true });
-  require('child_process').spawn('wt.exe', ['-d', s.cwd, process.execPath, __filename, 'resume', s.id, String(n)],
+  require('child_process').spawn('wt.exe', ['-d', s.cwd, process.execPath, __filename, 'resume', s.id, to],
     { detached: true, stdio: 'ignore' }).unref();
   return 'new';
 }
@@ -2210,23 +2301,24 @@ async function switchWindow(s, n, now) {
 // service's to switch.
 async function switchChat(id, n, now) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id);
+  if (s?.sdk) return console.log('API 额度对话不能换账号');
   if (!s && listGemini(reg).some((x) => x.id === id)) { // a Gemini one: in the web service, on An (ended there and started again; one not running: started there)
-    const k = Number(String(n ?? '').replace(/^A/i, ''));
+    const k = geminiAccounts(reg).indexOf(gemByName(n, reg)) + 1;
     if (!geminiAccounts(reg)[k - 1]) return console.log('没有这个 Gemini 账号（写 A1、A2…）。');
-    try { await webPost('/api/open', { id, gem: true, swap: true, acct: k, cols: 120, rows: 40 }); return console.log(`这个 Gemini 对话在网页服务里换到 A${k} 接着了。`); }
+    try { await webPost('/api/open', { id, gem: true, swap: true, acct: k, accountId: geminiAccounts(reg)[k - 1].id, cols: 120, rows: 40 }); return console.log(`这个 Gemini 对话在网页服务里换到 A${k} 接着了。`); }
     catch (e) { return console.log(`没换成：${e.message}`); }
   }
-  n = Number(n);
+  n = reg.profiles.findIndex((a) => a.id === n) + 1 || Number(n);
   if (!s || !reg.profiles[n - 1]) return console.log(s ? '没有这个账号。' : `找不到对话 ${id}。`);
   if (!s.pid) return console.log(`这个对话没在运行，用 claude-multi resume ${id} ${n} 打开即可。`);
   if (s.web) {
-    const r = await fetch(`http://127.0.0.1:${WEB_PORT}/api/switch`, { method: 'POST', body: JSON.stringify({ id, acct: Number(n), now }),
+    const r = await fetch(`http://127.0.0.1:${WEB_PORT}/api/switch`, { method: 'POST', body: JSON.stringify({ id, acct: n, accountId: reg.profiles[n - 1].id, now }),
       headers: { cookie: `cm=${webKey()}`, 'content-type': 'application/json', 'accept-encoding': 'identity' } });
     const j = await r.json().catch(() => ({}));
     return console.log(r.ok ? `网页上的这个对话会换到账号 ${n} 接着` : `没换成：${j.err ?? r.status}`);
   }
   let where;
-  try { where = await switchWindow(s, n, now); } catch (e) { process.exitCode = 1; return console.log(`没换成：${e.message}`); }
+  try { where = await switchWindow(s, reg.profiles[n - 1].id, now); } catch (e) { process.exitCode = 1; return console.log(`没换成：${e.message}`); }
   console.log(where === 'tab' ? `已换到账号 ${n}，在原来的窗口里接着` : `已换到账号 ${n}，在新窗口里接着`);
 }
 // attach ID: this terminal joins a conversation running in the web service (one started or continued from
@@ -2355,7 +2447,7 @@ async function screenRows(key, { max = 5000, still = 800 } = {}) {
 }
 // A Codex's own question as its screen has it now (screen.js: its menu; null: none), with no page looking: what a page is
 // sent as it connects (the output kept for it) drawn on a terminal of its size here
-async function codexAsk(past, cols, rows) {
+async function codexRows(past, cols, rows) {
   const { Terminal } = require('@xterm/headless'), { Unicode11Addon } = require('@xterm/addon-unicode11');
   const vt = new Terminal({ cols, rows, allowProposedApi: true });
   try {
@@ -2363,8 +2455,11 @@ async function codexAsk(past, cols, rows) {
     await new Promise((ok) => vt.write(past, ok));
     const b = vt.buffer.active, out = [];
     for (let i = 0; i < vt.rows; i++) out.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
-    return require('./screen.js').parseCodexScreen(out).menu;
+    return out;
   } finally { vt.dispose(); }
+}
+async function codexAsk(past, cols, rows) {
+  return require('./screen.js').parseCodexScreen(await codexRows(past, cols, rows)).menu;
 }
 // A Codex screen on a question of its own (hooks to trust, a folder, an update…) instead of its input box: its first line,
 // for the 管家 to pass on. null at its input box, or with nothing to tell (still starting: typed to as before)
@@ -2391,13 +2486,23 @@ async function untilReady(live, ms = 600000) {
   }
 }
 // as the page sends a message: pasted in one piece, then Enter; whether it got to work
-async function pasteEnter(key, text) {
-  await webPost('/api/input', { key, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
+async function pasteEnter(key, text, id, give) {
+  await webPost('/api/input', { key, id, give, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
   await sleep(400);
-  await webPost('/api/input', { key, by: 'butler', data: '\r' });
+  await webPost('/api/input', { key, id, by: 'butler', data: '\r' });
+  if (!id) { // Codex and agy create the conversation with the first message
+    for (let k = 0; k < 30; k++, await sleep(1000)) {
+      id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id;
+      if (id) break;
+    }
+    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
+  }
+  if (give) await webPost('/api/ticket', { ...give, op: 'give', conv: id });
+  return id;
 }
-async function typeIn(key, live, text) {
-  await pasteEnter(key, text);
+async function typeIn(key, live, text, give) {
+  if (!live.sessionId) throw new Error('没有取得对话编号，没有发');
+  await pasteEnter(key, text, live.sessionId, give);
   for (let k = 0; k < 20; k++, await sleep(1000)) if (['busy', 'shell'].includes(statusOf(live))) return true;
   return false;
 }
@@ -2405,8 +2510,13 @@ async function typeIn(key, live, text) {
 // turn goes on; 2 minutes at most: a permission it asks keeps its turn going, and isn't read yet. Taken in: what it was
 // sent is its last message from you (within 20 s)
 async function gptUntilReady(s, ms = 120000) { // as the web service tells it: at work in the Codex running there
-  for (const end = Date.now() + ms; (await webPost(`/api/gpt?id=${encodeURIComponent(s.id)}`, null, 'GET')).busy; await sleep(2000))
-    if (Date.now() >= end) throw new Error('它一直在忙，或者在等人确认（GPT 的确认还认不出来），没有发。用 chat look 看看，或让用户在网页上打开它');
+  for (const end = Date.now() + ms; ; await sleep(2000)) {
+    const run = await webPost(`/api/gpt?id=${encodeURIComponent(s.id)}`, null, 'GET');
+    if (run.wait) throw new Error('GPT 在等人确认，没有发。请用户在网页上打开它回答');
+    if (!run.pid || (s.pid && run.pid !== s.pid)) throw new Error('这个 GPT 对话的终端已变，没有发');
+    if (!run.busy) return;
+    if (Date.now() >= end) throw new Error('它一直在忙，没有发。用 chat look 看看');
+  }
 }
 // A Gemini one for the 管家's commands: done with its turn (its screen and its record) and asking nothing (a question:
 // told, not typed into); 2 minutes at most. Taken in: what it was sent is its last message from you (within 20 s)
@@ -2415,6 +2525,7 @@ async function gemUntilReady(s, key, ms = 120000) {
     const sc = require('./screen.js').parseAgyScreen((await screenRows(key, { max: 6000, still: 800 })) ?? []);
     if (sc.menu || sc.writing) throw new Error('它在等人回答问题，先用 chat look 看它在问什么');
     const run = await webPost(`/api/gem?id=${encodeURIComponent(s.id)}`, null, 'GET');
+    if (run.wait) throw new Error('它在等人回答问题，先用 chat look 看它在问什么');
     if (!sc.busy && !run.busy) return;
     if (Date.now() >= end) throw new Error('它一直在忙，没有发。用 chat look 看看');
   }
@@ -2484,9 +2595,9 @@ async function chatWait(ref, until, note) {
     if (s) await chatLook(s.id);
   } finally { fs.rmSync(wf, { force: true }); }
 }
-async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode and effort
+async function chatSay(ref, text, give, ask) { // ask: a GPT 聊天 one's mode and effort
   if (!text) throw new Error('要说什么？');
-  const s = findChat(ref), t0 = Date.now();
+  const s = findChat(ref);
   if (s.oai) return oaiSay(s, text, ask);
   // its Claude runs there: one started for it here would never be found (waitLive reads this PC's accounts)
   if (s.mac) throw new Error('Mac 上的对话管家还发不了消息，请用户在网页上打开它');
@@ -2494,8 +2605,7 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
     const { key, pid } = await webPost('/api/open', { id: s.id, gem: true, cols: 120, rows: 40 }); // pid: just started for it
     if (pid && !(await gemBox(key))) throw new Error(`「${s.title}」的 agy 没能准备好，没有发。请用户在网页上打开它看看`);
     await gemUntilReady(s, key);
-    await before?.(s.id);
-    await pasteEnter(key, text);
+    await pasteEnter(key, text, s.id, give);
     const went = await gemWent(s.id, text);
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但还没看到它收下，稍后用 chat look 看看。`);
@@ -2506,20 +2616,18 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
     const stuck = codexBlocked(await screenRows(key, { max: 20000, still: 1500 }));
     if (stuck != null) throw new Error(`「${s.title}」的 GPT 停在它自己的一个问题上（${stuck}），没有发。请用户在网页上打开它，切到「终端」回答一次`);
     await gptUntilReady(s);
-    await before?.(s.id);
-    await pasteEnter(key, text);
+    await pasteEnter(key, text, s.id, give);
     const went = await gptWent(s.home, s.id, text);
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但还没看到它收下，稍后用 chat look 看看。`);
     return { id: s.id, title: s.title };
   }
-  const { key, pid } = await webPost('/api/open', { id: s.id, acct: s.acct + 1, cols: 120, rows: 40 }); // not running: continued in the web service
+  const { key, pid } = await webPost('/api/open', { id: s.id, cols: 120, rows: 40 }); // not running: continued in the web service
   const run = s.pid ?? pid; // its Claude: the one it runs in, or the one the service just started for it
-  const live = await waitLive((j) => j.sessionId === s.id || j.pid === run || (!run && sameDir(j.cwd, s.cwd) && j.startedAt >= t0 - 5000), 60000);
+  const live = await waitLive((j) => j.sessionId === s.id && (!run || j.pid === run), 60000);
   if (!live) throw new Error('它没能启动起来');
   await untilReady(live);
-  await before?.(s.id); // ticket give: bound first, so its first turn ending is seen
-  const went = await typeIn(key, live, text);
+  const went = await typeIn(key, live, text, give);
   blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
   console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但它还没动，稍后用 chat look 看看。`);
   return { id: s.id, title: s.title };
@@ -2561,7 +2669,7 @@ function gemTrust(dir, home = GEMINI_HOME) {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, JSON.stringify({ ...s, trustedWorkspaces: [...have, path.resolve(dir)] }, null, 2) + '\n');
 }
-async function chatNew(dir, text, n, before, gpt = false, gem = false) {
+async function chatNew(dir, text, n, give, gpt = false, gem = false) {
   dir = path.resolve(dir ?? '');
   if (!isDir(dir)) throw new Error(`没有这个文件夹：${dir}`);
   if (sameDir(dir, HOME)) throw new Error('主文件夹 Claude 每次都要问是否信任，换一个具体的文件夹');
@@ -2571,33 +2679,24 @@ async function chatNew(dir, text, n, before, gpt = false, gem = false) {
     const all = geminiAccounts(), on = all.findIndex((g) => g.id === load().geminiOn) + 1;
     n = n || on || 1;
     if (!all[n - 1]) throw new Error(`没有 Gemini 账号 A${n}（用户要先运行 claude-multi new gemini 加一个）`);
-    const { key } = await webPost('/api/open', { dir, acct: n, gem: true, cols: 120, rows: 40 });
+    const { key } = await webPost('/api/open', { dir, acct: n, accountId: all[n - 1].id, gem: true, cols: 120, rows: 40 });
     if (!(await gemBox(key))) throw new Error(`Gemini 账号 A${n} 的 agy 没能准备好，请用户在网页上新开一个 Gemini 对话看看`);
-    await pasteEnter(key, text);
-    let id = null; // its conversation once agy made it with the first message (the service finds it a few seconds on)
-    for (let k = 0; k < 30 && !id; k++, await sleep(1000)) id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id ?? null;
-    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
-    await before?.(id);
+    const id = await pasteEnter(key, text, null, give);
     blog(`新开了对话（${path.basename(dir)}，Gemini 账号 A${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, id);
     console.log(`已在 Gemini 账号 A${n} 新建对话，编号 ${id}（文件夹 ${dir}）。第一句已发出。`);
     return { id, title: '' };
   }
   if (gpt) { // a GPT one, on GPT account n (G1 when none given), in the web service: its Codex up, the first words typed
     n = n || 1;
-    if (!gptAccounts()[n - 1]) throw new Error(`没有 GPT 账号 G${n}（用户要先运行 claude-multi new gpt 加一个）`);
-    const { key } = await webPost('/api/open', { dir, acct: n, gpt: true, cols: 120, rows: 40 });
+    const g = gptAccounts()[n - 1];
+    if (!g) throw new Error(`没有 GPT 账号 G${n}（用户要先运行 claude-multi new gpt 加一个）`);
+    const { key } = await webPost('/api/open', { dir, acct: n, accountId: g.id, gpt: true, cols: 120, rows: 40 });
     const stuck = codexBlocked(await screenRows(key, { max: 20000, still: 1500 }));
     if (stuck != null) { // no conversation yet, so not in any list: ended, not left waiting where nobody finds it
       for (let k = 0; k < 2; k++) { await webPost('/api/input', { key, by: 'butler', data: '\x03' }); await sleep(600); }
       throw new Error(`GPT 账号 G${n} 的 Codex 一启动就停在它自己的一个问题上（${stuck}），没有开成对话。请用户在网页上新开一个 GPT 对话（这个账号），切到「终端」回答一次，以后就不会再问`);
     }
-    await pasteEnter(key, text);
-    // Codex makes its thread with the first message: its id (which a ticket is bound to: before) once it's typed, a second
-    // or two into its turn, before that turn can end
-    let id = null;
-    for (let k = 0; k < 30 && !id; k++, await sleep(1000)) id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id ?? null;
-    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
-    await before?.(id);
+    const id = await pasteEnter(key, text, null, give);
     blog(`新开了对话（${path.basename(dir)}，GPT 账号 G${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, id);
     console.log(`已在 GPT 账号 G${n} 新建对话，编号 ${id}（文件夹 ${dir}）。第一句已发出。`);
     return { id, title: '' };
@@ -2608,13 +2707,12 @@ async function chatNew(dir, text, n, before, gpt = false, gem = false) {
   const p = reg.profiles[n - 1];
   if (!p) throw new Error('没有这个账号');
   shareTrust(p.configDir, undefined, [dir.replace(/\\/g, '/')]); // no trust question to stop at
-  const { key, pid } = await webPost('/api/open', { dir, acct: n, cols: 120, rows: 40 });
+  const { key, pid } = await webPost('/api/open', { dir, acct: n, accountId: p.id, cols: 120, rows: 40 });
   if (!pid) throw new Error('没有取得新终端的 PID，未绑定工单或发送消息；请先在网页确认启动状态');
   const live = await waitLive((j) => j.pid === pid, 60000);
   if (!live) throw new Error('它没能启动起来');
   await untilReady(live, 60000);
-  await before?.(live.sessionId);
-  const went = await typeIn(key, live, text);
+  const went = await typeIn(key, live, text, give);
   blog(`新开了对话（${path.basename(dir)}，账号 ${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, live.sessionId);
   console.log(`已在账号 ${n} 新建对话，编号 ${live.sessionId}（文件夹 ${dir}）。${went ? '第一句已发出，它开始干活了。' : '第一句已发出，但它还没动，稍后用 chat look 看看。'}`);
   return { id: live.sessionId, title: '' };
@@ -2649,6 +2747,7 @@ async function ticket([sub, ...a]) {
       const t = (await webPost('/api/tickets', null, 'GET')).find((x) => x.id === Number(id));
       if (!t) throw new Error(`没有工单 #${id}`);
       if (t.end) throw new Error(`工单 #${t.id} 已经结束了`);
+      if (t.sending) throw new Error(t.stage[2]);
       if (!where || !text) throw new Error('用法：ticket give <工单号> <文件夹 或 对话> <交代>');
       const no = `${t.id}-${(t.n ?? 0) + 1}`; // this give's number, which its reports carry
       const brief = `${text}\n\n（这是管家派的工单 #${t.id}「${t.name}」。用户的原话：${t.ask}${t.done ? `\n做到什么算完：${t.done}` : ''}${t.limits ? `\n约束：${t.limits}` : ''}`
@@ -2658,9 +2757,15 @@ async function ticket([sub, ...a]) {
       const dir = fs.existsSync(where) && fs.statSync(where).isDirectory();
       if (!dir && findChat(where).oai) throw new Error('GPT 聊天只能问问题，不能在电脑上干活，不派工单：要问它就用 chat say');
       if (inLive(dir ? where : findChat(where).cwd)) throw new Error(LIVE_NO);
-      const bind = (conv) => webPost('/api/ticket', { op: 'give', id: t.id, n: (t.n ?? 0) + 1, conv, title: dir ? path.basename(path.resolve(where)) : findChat(conv).title });
-      const c = dir ? await chatNew(where, brief, n, bind, gpt, gem) : await chatSay(where, brief, bind); // to a GPT or Gemini one going already: it is one
+      const give = { id: t.id, n: (t.n ?? 0) + 1, title: dir ? path.basename(path.resolve(where)) : findChat(where).title };
+      const c = dir ? await chatNew(where, brief, n, give, gpt, gem) : await chatSay(where, brief, give);
       console.log(`工单 #${t.id} 已交给${dir ? '新开的对话' : `「${c.title}」`}（编号 ${c.id}）。它停下时你会收到通知。`);
+    } else if (sub === 'confirm') { // after verifying a partial send, link its worker without retyping the brief
+      if (!a[0] || !a[1]) throw new Error('用法：ticket confirm <工单号> <已收到交代的对话>');
+      const s = findChat(a[1]);
+      if (s.oai) throw new Error('GPT 聊天不能接工单');
+      const t = await webPost('/api/ticket', { op: 'confirm', id: a[0], conv: s.id, title: s.title });
+      console.log(`工单 #${t.id} 已关联对话 ${s.id}，没有重发。`);
     } else if (sub === 'end') {
       const [id, how, ...rest] = a, text = rest.join(' ');
       if (!['done', 'stop'].includes(how)) throw new Error('用法：ticket end <工单号> done|stop [一句话]');
@@ -2671,7 +2776,7 @@ async function ticket([sub, ...a]) {
       const all = await webPost('/api/tickets', null, 'GET');
       if (!all.length) return console.log('还没有工单。');
       for (const t of all) console.log(`#${t.id} ${t.name} · ${st(t)}${t.end ? '' : `\n   对话：${t.conv ? `${t.convTitle || '（还没标题）'}（编号 ${t.conv}）` : '还没派'}\n   原话：${t.ask}${t.done ? `\n   做到什么算完：${t.done}` : ''}${t.limits ? `\n   约束：${t.limits}` : ''}`}\n`);
-    } else console.log('claude-multi ticket [list] | new <名字> --ask <用户原话> [--done <做到什么算完>] [--limits <约束>] [--inferred] | give <工单号> <文件夹 或 对话> <交代> [--acct N] [--gpt] [--gemini] | end <工单号> done|stop [一句话]');
+    } else console.log('claude-multi ticket [list] | new <名字> --ask <用户原话> [--done <做到什么算完>] [--limits <约束>] [--inferred] | give <工单号> <文件夹 或 对话> <交代> [--acct N] [--gpt] [--gemini] | confirm <工单号> <已收到交代的对话> | end <工单号> done|stop [一句话]');
   } catch (e) { process.exitCode = 1; console.log(e.message === 'fetch failed' ? '连不上网页服务，它在运行吗？' : e.message); }
 }
 // claude-multi report N <word> <一句话> / ask N <问题>: a worker telling the 管家 how its ticket stands
@@ -2683,19 +2788,39 @@ async function reportTo(cmd, [id, ...a]) {
   } catch (e) { process.exitCode = 1; console.log(e.message === 'fetch failed' ? '连不上网页服务，它在运行吗？' : e.message); }
 }
 // Before account p continues conversation s: its newest record (and side folder) moved into p's config dir.
-function copyTo(s, p) {
+async function copyTo(s, p, launch) {
+  if (!s) return launch();
   const dst = path.join(p.configDir, 'projects', path.basename(path.dirname(s.file)));
-  if (sameDir(dst, path.dirname(s.file))) return;
+  if (sameDir(dst, path.dirname(s.file))) return launch?.();
   fs.mkdirSync(dst, { recursive: true });
-  fs.copyFileSync(s.file, path.join(dst, `${s.id}.jsonl`));
-  const side = s.file.slice(0, -6);
-  if (fs.existsSync(side)) fs.cpSync(side, path.join(dst, s.id), { recursive: true });
-  log('session_copied', { profile_id: p.id, session_id: s.id });
-  // then the old one goes (a month of switches left 1.1 GB of them), its tokens counted first as a delete does. Copied,
-  // not renamed: a rename keeps the birth time, and usage gives a tie to the older file's account.
-  // shortcut: the count stops the web service 0.2–0.4 s (all its records, 2026-11-22); counted in a child instead, the old
-  // copy would have to stay till that's done, or the switch wait for it, each a new gap in its one-writer steps
-  try { tokenStats(); fs.rmSync(side, { recursive: true, force: true }); fs.rmSync(s.file, { force: true }); } catch {} // not counted (a full disk), held open: it stays
+  const side = s.file.slice(0, -6), moved = [];
+  let result;
+  try {
+    // Older releases can have left a copy on the destination. Restore it too on a failed launch.
+    for (const src of [s.file, ...(fs.existsSync(side) ? [side] : [])]) {
+      const to = path.join(dst, path.basename(src));
+      const old = fs.existsSync(to) ? to + '.before-' + require('crypto').randomUUID() : null;
+      if (old) fs.renameSync(to, old);
+      moved.push({ to, old });
+      if (old && src === side) fs.cpSync(old, to, { recursive: true });
+      fs.cpSync(src, to, { recursive: true });
+    }
+    if (launch) result = await launch();
+  } catch (e) {
+    for (const { to, old } of moved.reverse()) {
+      fs.rmSync(to, { recursive: true, force: true });
+      if (old) fs.renameSync(old, to);
+    }
+    throw e;
+  }
+  // Only a confirmed start owns the record. On a counting/cleanup error retain the old files.
+  try {
+    log('session_copied', { profile_id: p.id, session_id: s.id });
+    tokenStats();
+    for (const { old } of moved) if (old) fs.rmSync(old, { recursive: true, force: true });
+    fs.rmSync(side, { recursive: true, force: true }); fs.rmSync(s.file, { force: true });
+  } catch {}
+  return result;
 }
 
 // delete ID: a conversation that isn't running goes to the Recycle Bin: its transcript in every account
@@ -2982,9 +3107,9 @@ async function usageState(reg = load(), { macFresh = false } = {}) {
   const api = reg.profiles.length && reg.profiles.every((p) => p.api) ? res.findIndex((r) => r.api && !r.err) : -1;
   // One column per window. Model windows get a column only once some account used them.
   const cols = WINDOWS.filter(([k]) => !k.startsWith('seven_day_') || ok.some((r) => r.u[k]?.utilization));
-  const json = { rec: api >= 0 ? api : rec?.i ?? null, open: open.length > 0 || api >= 0,
+  const json = { sqliteWarning: sqliteWarning(reg), rec: api >= 0 ? api : rec?.i ?? null, open: open.length > 0 || api >= 0,
     ready: !open.length && rec ? until(readyAt(rec.u)) : null,
-    accounts: reg.profiles.map((p, i) => ({ label: p.label, dir: p.configDir, err: res[i].err ?? null, api: !!res[i].api, ...(res[i].sdk !== undefined && { sdk: res[i].sdk }),
+    accounts: reg.profiles.map((p, i) => ({ id: p.id, label: p.label, dir: p.configDir, err: res[i].err ?? null, api: !!res[i].api, ...(res[i].sdk !== undefined && { sdk: res[i].sdk }),
       runway: res[i].u ? Math.round(runway(res[i].u) * 10) / 10 : null,
       windows: cols.filter(([k]) => res[i].u?.[k]).map(([k]) => ({ k, pct: Math.round(res[i].u[k].utilization),
         reset: res[i].u[k].resets_at ? until(res[i].u[k].resets_at) : '' })), sub: subscription(p, states[i]),
@@ -3046,7 +3171,9 @@ async function usage(args) {
   };
   const { res, ok, open, rec, cols, json } = await usageState(reg);
   // same numbers as the table below; and each GPT account's usage, as its records last said it (the island's GPT cards)
-  if (args.includes('--json')) return console.log(JSON.stringify({ ...json, gpt: gptAccounts(reg).map((g) => ({ label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })) }));
+  if (args.includes('--json')) return console.log(JSON.stringify({ ...json,
+    gpt: gptAccounts(reg).map((g) => ({ id: g.id, label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })),
+    gemini: geminiAccounts(reg).map((g) => ({ id: g.id, label: g.label })) }));
   const lw = Math.max(...reg.profiles.map((p) => width(p.label)));
   const pw = Math.max(...reg.profiles.map((p) => width(p.subscriptionType ?? '')));
   const cell = (w) => (w ? `${bar(w.utilization)} ${String(Math.round(w.utilization)).padStart(3)}%  `
@@ -3096,11 +3223,15 @@ const BUTLER = path.join(__dirname, 'butler'), BUTLER_MODELS = ['sonnet', 'opus'
 // 约束); the conversation doing it; what that one reported, and when its turns ended. Only the web service writes the
 // file. Where one stands is worked out from those facts (stageOf), never from words the 管家 wrote.
 const TICKETS = path.join(ROOT, 'tickets.json');
-function readTickets(f = TICKETS) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; } }
+function readTickets(f = TICKETS) {
+  const events = (ev) => Array.isArray(ev) && ev.every((e) => e && typeof e.k === 'string');
+  return readList(f, (t) => Number.isSafeInteger(t.id) && t.id > 0 && (t.ev === undefined || events(t.ev))
+    && (t.n === undefined || Number.isSafeInteger(t.n)) && (!t.sending || (t.sending.n === (t.n ?? 0) + 1 && events(t.sending.ev))));
+}
 // A folder here, as 新对话 and 浏览 take one: not a network one (\\host\share, //host/share: only looking there makes
 // Windows connect to that computer and offer it this login's hash), and there
 const netPath = (d) => /^[\\/]{2}/.test(String(d ?? ''));
-const isDir = (d) => !netPath(d) && fs.existsSync(d) && fs.statSync(d).isDirectory();
+const isDir = (d) => typeof d === 'string' && !netPath(d) && fs.existsSync(d) && fs.statSync(d).isDirectory();
 // 新对话's 浏览: the folders in p by name, dot ones last (no links, nor Windows' $Recycle.Bin and the like), its files'
 // names (shown dimmed, to know the folder by), and the one above ('' at a drive's top); no p: the places (the home
 // folder, its 桌面 文档 下载, the drives). Read without blocking the service: a slow or gone drive holds this answer only.
@@ -3122,7 +3253,9 @@ async function dirsIn(p) {
 // 项目: your own groups of conversations, from any folder, account or Mac (the page's 项目 view), [{id, name, at, ids}].
 // Only the web service writes the file. A conversation not in the list stays in its project (a look can miss one).
 const PROJECTS = path.join(ROOT, 'projects.json');
-function readProjects(f = PROJECTS) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; } }
+function readProjects(f = PROJECTS) {
+  return readList(f, (p) => Number.isSafeInteger(p.id) && p.id > 0 && Array.isArray(p.ids) && p.ids.every((id) => typeof id === 'string' && id));
+}
 // one change: new {name}, rename {id, name}, drop {id}, add / out {id, conv: [conversation ids]}
 function projectOp(all, b, now = Date.now()) {
   const p = b.op === 'new' ? null : all.find((x) => x.id === Number(b.id));
@@ -3150,7 +3283,10 @@ function ticketOp(all, b, now = Date.now()) {
   const [tid, gn] = String(b.id ?? '').split('-'), t = b.op === 'new' ? null : all.find((x) => x.id === Number(tid));
   if (b.op !== 'new' && !t) throw new Error(`没有工单 #${b.id}`);
   if (t?.end) throw new Error(`工单 #${t.id} 已经结束了`);
-  const add = (k, text) => { (t.ev ??= []).push({ at: now, k, text: String(text ?? '') }); t.ev.splice(0, Math.max(0, t.ev.length - 60)); };
+  const add = (k, text, at = now, ev = t.ev ??= []) => {
+    ev.push({ at, k, text: String(text ?? '') });
+    ev.splice(0, Math.max(0, ev.length - 60));
+  };
   if (b.op === 'new') {
     if (!b.name || !b.ask) throw new Error('工单要有名字（ticket new 后面那段）和用户的原话（--ask）');
     const n = { id: Math.max(0, ...all.map((x) => x.id)) + 1, name: String(b.name), at: now, ask: String(b.ask), done: String(b.done ?? ''),
@@ -3158,22 +3294,31 @@ function ticketOp(all, b, now = Date.now()) {
     all.push(n);
     return n;
   }
-  if (b.op === 'give') {
-    if (!b.conv) throw new Error('要派给哪个对话？');
-    const other = all.find((x) => x !== t && !x.end && x.conv === String(b.conv)); // its turns couldn't be told apart
+  if (['reserve', 'give', 'confirm'].includes(b.op)) {
+    const conv = b.conv ? String(b.conv) : null, pending = t.sending, n = (t.n ?? 0) + 1;
+    if (!conv && b.op !== 'reserve') throw new Error('要派给哪个对话？');
+    if (b.op === 'confirm' && !pending) throw new Error('没有需要核实的派发');
+    if (pending && (b.op === 'reserve' || (pending.conv && pending.conv !== conv))) throw new Error('工单派发中，先核实收件对话');
+    const other = conv && all.find((x) => x !== t && !x.end && (x.conv === conv || x.sending?.conv === conv));
     if (other) throw new Error(`这个对话已经在做工单 #${other.id}「${other.name}」，先结束它（ticket end），或者换一个对话`);
-    // already on it: the number stays (its worker's reports carry it); more to say goes by chat say
-    if (String(b.conv) === t.conv) throw new Error(`工单 #${t.id} 已经在这个对话上了，补充说明用 chat say`);
-    if (b.n != null && Number(b.n) !== (t.n ?? 0) + 1) throw new Error(`工单 #${t.id} 刚被改派过，再用 ticket 看一下`); // its brief has that number
-    t.conv = String(b.conv); t.n = (t.n ?? 0) + 1; add('give', b.title || b.conv);
+    if (conv && conv === t.conv) throw new Error(`工单 #${t.id} 已经在这个对话上了，补充说明用 chat say`);
+    if (b.n != null && Number(b.n) !== n) throw new Error(`工单 #${t.id} 刚被改派过，再用 ticket 看一下`);
+    if (b.op === 'reserve') {
+      t.sending = { n, at: now, conv, ev: [] }; // a new GPT or Gemini conversation has no id until the first message
+      return t;
+    }
+    t.conv = conv; t.n = n;
+    add('give', b.title || conv, pending?.at);
+    for (const e of pending?.ev ?? []) add(e.k, e.text, e.at);
+    delete t.sending;
     return t;
   }
   if (b.op === 'report') {
     if (b.k !== 'ask' && !REPORT_WORDS.includes(b.k)) throw new Error(`报告只能是：${REPORT_WORDS.join('、')}`);
     if (!String(b.text ?? '').trim()) throw new Error(b.k === 'ask' ? '要问什么？' : '写一句话说明');
     // from the conversation it's given to now: one it was taken from may still be running, and report late
-    if (Number(gn) !== t.n) throw new Error(`工单 #${t.id} 已经改派给别的对话了，你这边的结果不算数，停下就行`);
-    add(b.k, b.text);
+    if (Number(gn) !== (t.sending?.n ?? t.n)) throw new Error(`工单 #${t.id} 已经改派给别的对话了，你这边的结果不算数，停下就行`);
+    add(b.k, b.text, now, t.sending?.ev);
     return t;
   }
   if (b.op === 'end') { t.end = { at: now, how: b.how === 'stop' ? 'stop' : 'done', text: String(b.text ?? '') }; return t; }
@@ -3185,6 +3330,7 @@ function ticketOp(all, b, now = Date.now()) {
 const STAGE_ORDER = ['you', 'stuck', 'ask', 'idle', 'queue', 'work', 'end'];
 function stageOf(t, s) {
   if (t.end) return [t.end.how === 'stop' ? '已停' : '完成', 'end', t.end.text];
+  if (t.sending) return ['待核实', 'stuck', `先确认${t.sending.conv || '新对话'}是否收到交代，收到后用 ticket confirm ${t.id} <对话编号> 关联，别重复发`];
   if (!t.conv) return t.inferred ? ['建议', 'you', '管家自己提的，你同意了才开工'] : ['没派人', 'queue', ''];
   if (s?.busy) return ['在做', 'work', ''];
   if (s?.wait) return ['等确认', 'ask', '它停在一个确认或选择题上'];
@@ -3319,7 +3465,11 @@ const WEB_URL = TUNNEL?.url ?? `http://127.0.0.1:${WEB_PORT}`;
 const WEB_KEY = path.join(ROOT, 'web-key');
 
 function webKey(fresh = false) { // made on first use; in the user's own folder, as each account's login is
-  if (!fresh) try { const k = fs.readFileSync(WEB_KEY, 'utf8').trim(); if (k.length >= 32) return k; } catch {}
+  if (!fresh) try {
+    const k = fs.readFileSync(WEB_KEY, 'utf8').trim();
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(k)) throw new Error('网页钥匙文件不完整，请检查 web-key 或用 claude-multi web-link new 更换');
+    return k;
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const k = require('crypto').randomBytes(32).toString('base64url');
   writeWhole(WEB_KEY, k); // whole: a reader meanwhile never sees it empty (and makes its own)
   return k;
@@ -3406,15 +3556,50 @@ const W = Object.fromEntries(Object.entries({ user: '"type":"user"', assistant: 
 // A first look (no from) gets its last keep items or so, from the start of a message of yours: the page draws them at
 // once (all 16 MB of a long one froze it for a second), and asks for the ones before (end: start) as you scroll up.
 function history(file, { from, end, keep = 120 } = {}) {
-  const fd = fs.openSync(file, 'r'), size = fs.fstatSync(fd).size;
-  let a, b;
-  if (from != null) { a = Math.min(+from, size); b = size; }
-  else { b = end != null ? Math.min(+end, size) : size; a = Math.max(0, b - 16777216); }
-  const buf = Buffer.alloc(b - a);
-  fs.readSync(fd, buf, 0, b - a, a);
-  fs.closeSync(fd);
-  const skip = a === 0 || from != null ? 0 : buf.indexOf(10) + 1; // a piece cut mid-line starts at its next line
-  const last = buf.lastIndexOf(10); // a line still being written waits for the next read (from: end)
+  const fd = fs.openSync(file, 'r'), window = 16 << 20;
+  let a, buf, skip, last;
+  try {
+    const size = fs.fstatSync(fd).size;
+    const offset = (v) => {
+      if (!Number.isSafeInteger(+v) || +v < 0) throw new Error('历史位置无效');
+      return Math.min(+v, size);
+    };
+    const read = (lo, hi) => {
+      const bytes = Buffer.alloc(hi - lo);
+      if (fs.readSync(fd, bytes, 0, bytes.length, lo) !== bytes.length) throw new Error('记录刚有变化，请重试');
+      return bytes;
+    };
+    // Offset just after the preceding LF. A page must advance even if one record fills the whole window.
+    const previous = (p) => {
+      while (p > 0) {
+        const lo = Math.max(0, p - 65536), i = read(lo, p).lastIndexOf(10);
+        if (i >= 0) return lo + i + 1;
+        p = lo;
+      }
+      return 0;
+    };
+    let b = from == null ? offset(end ?? size) : size;
+    a = from == null ? Math.max(0, b - window - 1) : offset(from);
+    buf = read(a, Math.min(b, a + window + 1));
+    last = buf.lastIndexOf(10);
+    skip = a && from == null ? buf.indexOf(10) + 1 : 0;
+    if (from == null && a && last < skip) {
+      b = last < 0 ? previous(a) : a + last + 1; // exclude an unfinished tail
+      a = previous(b - 1);
+    } else if (from != null && last < 0 && a + buf.length < b) {
+      let p = a + buf.length; // a single large line appended since the last poll
+      while (p < b) {
+        const chunk = read(p, Math.min(b, p + 65536)), i = chunk.indexOf(10);
+        if (i >= 0) { b = p + i + 1; break; }
+        p += chunk.length;
+      }
+      if (p === b) b = a;
+    } else b = null;
+    if (b != null) {
+      if (b - a > 2 * window) return { items: [{ role: 'note', text: '这条记录超过 32 MiB，已跳过显示', at: 0 }], start: a, end: b };
+      buf = read(a, b); skip = 0; last = buf.length - 1;
+    }
+  } finally { fs.closeSync(fd); }
   const out = [];
   const add = (role, text, at) => { // whole, however long: the page folds a long one, and its 复制 copies all of it
     text = String(text ?? '').trim();
@@ -4087,7 +4272,7 @@ async function web() {
     joining = true;
     try { if (await checkJoins()) { usageAt = 0; pointJoins(deltaUp); } } finally { joining = false; }
   };
-  setInterval(() => { if (readJoins().some((j) => j.state === 'pending')) joinRound().catch(() => {}); }, 60000);
+  setInterval(() => joinRound().catch(() => {}), 60000);
   // 有新版本 (updateCheck): asked a minute after the start, then every hour. head: the code this service runs, for a page
   // that asked to update to see it's on the new one. updBusy, updErr: the page's 更新 running, how it ended if not restarted.
   // up: when this service started, for a page that asked to restart it to see it's a new one; rst: that restart running
@@ -4111,10 +4296,17 @@ async function web() {
   const slashCache = new Map(); // `${configDir}|${folder}` -> { at, list }: / in a conversation's box
   // the quota as the page last got it, kept on disk: after a restart the page shows it at once (read again behind it)
   let usageCache = (() => { try { return JSON.parse(fs.readFileSync(WEB_USAGE, 'utf8')); } catch { return null; } })();
+  if (!Array.isArray(usageCache?.accounts) || !usageCache.accounts.every((a) => a?.id)) usageCache = null; // a pre-upgrade cache has only list positions
   let usageAt = 0, usageNow = null, sessCache = null, sessAt = 0;
   // API 额度 (sdk.js): conversations the Agent SDK runs here on an API account; a turn over, the list read again (a new
   // one's record is there by then)
-  const SDK = require('./sdk'), sdk = SDK.createSdk({ lib: SDK.loader(ROOT), exe: claudeExe, envOf: childEnv, done: () => { sessCache = null; } });
+  // The first SDK load may take a minute. The account must still exist when the query starts.
+  function sdkEnv(dir, id) {
+    const p = accountById(load().profiles, id);
+    if (!p.api || p.configDir !== dir || !isDir(dir)) throw new Error('原 API 账号已变更，请重新选择账号');
+    return childEnv(dir);
+  }
+  const SDK = require('./sdk'), sdk = SDK.createSdk({ lib: SDK.loader(ROOT), exe: claudeExe, envOf: sdkEnv, done: () => { sessCache = null; } });
 
   const send = (t, ev, data) => { for (const res of t.clients) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); };
   const heads = new Map(), headCache = path.join(ROOT, 'session-heads-v1.json');
@@ -4212,7 +4404,7 @@ async function web() {
   // each GPT account and its usage as its records last said it (read again after 30 s)
   let gptUse = null, gptUseAt = 0;
   const gptState = () => {
-    if (!gptUse || Date.now() - gptUseAt > 30000) { gptUse = gptAccounts().map((g) => ({ label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })); gptUseAt = Date.now(); }
+    if (!gptUse || Date.now() - gptUseAt > 30000) { gptUse = gptAccounts().map((g) => ({ id: g.id, label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })); gptUseAt = Date.now(); }
     return gptUse;
   };
   // A Gemini conversation started or continued here: agy in a pseudo-terminal, its account switched on first (gemMove:
@@ -4237,6 +4429,7 @@ async function web() {
   function gemMove(g, move) {
     const p = gemMoveQ.then(async () => {
       const reg = load();
+      accountById(geminiAccounts(reg), g.id); // the queued switch may outlive the selected account
       if (reg.geminiOn === g.id) return [];
       const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive();
       if (ours.length && !move) throw gemBusy(g, ours.length);
@@ -4255,9 +4448,10 @@ async function web() {
     gemMoveQ = p.catch(() => {});
     return p;
   }
-  // the ones gemMove ended, started again on account n (from 1): their pages follow; none (or one that won't start): ended
-  const gemRestart = (list, n, why) => {
-    for (const x of list) (n ? startGem(n, x.cwd, x.gem.id, x.w, x.h) : Promise.reject(new Error(why)))
+  // Restart the displaced terminals on the selected account and move their pages with them.
+  const gemRestart = (list, id, why) => {
+    const n = geminiAccounts().findIndex((x) => x.id === id) + 1;
+    for (const x of list) (n ? startGem(id, x.cwd, x.gem.id, x.w, x.h) : Promise.reject(new Error(why)))
       .then((t) => send(x, 'switched', { key: t.key, acct: n }), (e) => { send(x, 'swapfail', { err: `没换成：${e.message}` }); send(x, 'gone', {}); });
   };
   // Every agy.exe running (tasklist, every 10 s) and what each one's log says (read every 2 s, only what it added):
@@ -4284,17 +4478,17 @@ async function web() {
   };
   setInterval(() => gemPcScan().catch(() => {}), 10000);
   setTimeout(() => gemPcScan().catch(() => {}), 2000);
-  async function startGem(acct, cwd, resume, cols = 100, rows = 30, move = false) { // move: the others may go along (gemMove)
-    const g = geminiAccounts()[acct - 1], agy = agyCmd();
-    if (!g) throw new Error('没有这个 Gemini 账号');
+  async function startGem(accountId, cwd, resume, cols = 100, rows = 30, move = false) {
+    const g = accountById(geminiAccounts(), accountId), agy = agyCmd();
     if (!agy) throw new Error(`没找到 agy，先装好 Antigravity 的命令行：${AGY_GET}`);
+    if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     if (sameDir(cwd, BUTLER)) throw new Error('管家的文件夹里不开 Gemini 对话');
     let moved;
     try { moved = await gemMove(g, move); } catch (e) {
-      if (e.moved?.length) gemRestart(e.moved, e.back && load().geminiOn === e.back.id ? geminiAccounts().findIndex((x) => x.id === e.back.id) + 1 : 0, e.message);
+      if (e.moved?.length) gemRestart(e.moved, e.back && load().geminiOn === e.back.id ? e.back.id : null, e.message);
       throw e;
     }
-    gemRestart(moved, acct);
+    if (moved.length) gemRestart(moved, g.id);
     const twice = resume && gemLive().find((x) => x.gem.id === resume); // opened again while this one's switch ran: the first's
     if (twice) return twice;
     try { gemTrust(cwd); } catch {} // its folder trusted first, as a GPT one's (agy's question there isn't one 对话 can show)
@@ -4367,7 +4561,7 @@ async function web() {
   let ptys = 0;
   // only till its Claude has written its session file (then it's listed with its pid): after a /clear or /resume there,
   // it runs another conversation, and this one, tapped, would open that
-  const resuming = (id) => [...terms.values()].find((t) => t.resume === id && !t.gone
+  const resuming = (id, mac) => [...terms.values()].find((t) => t.resume === id && (!mac || t.mac === mac) && !t.gone
     && !(t.pid && (t.mac ? macLive({ id: t.mac }).some((j) => -j.pid === t.pid) : fs.existsSync(path.join(t.dir, 'sessions', `${t.pid}.json`)))));
   // `claude-multi <cmd> <id> …` for a conversation, apart from this process: what it printed, or that as the error
   const command = (what, id, ...more) => {
@@ -4378,7 +4572,13 @@ async function web() {
     if (!sessions().some((x) => x.id === id)) throw new Error('找不到这个对话，可能已经删了'); // (rename's own words: its usage line)
     const free = hold(id, 'change');
     return new Promise((ok, no) => require('child_process').execFile(process.execPath, [__filename, what, id, ...more], { windowsHide: true },
-      (e, stdout) => { sessCache = null; const said = String(stdout ?? '').trim(); if (e) no(new Error(said || e.message)); else ok({ said }); })).finally(free);
+      (e, stdout) => {
+        sessCache = null;
+        const said = String(stdout ?? '').trim();
+        if (e) return no(new Error(said || e.message));
+        if (what === 'delete') sdk.forget(id);
+        ok({ said });
+      })).finally(free);
   };
   // 删除 for a GPT one: archived, Codex's own way (codex archive; codex unarchive brings it back), not while it runs here
   function archiveGpt(id) {
@@ -4418,6 +4618,20 @@ async function web() {
     log('web_session', { profile_id: p.id, cwd, args: args.join(' ') });
     return t;
   }
+  async function resumePty(s, p, cols, rows) {
+    if (!p || !load().profiles.some((a) => a.id === p.id && sameDir(a.configDir, p.configDir))) throw new Error('账号已移除，请刷新');
+    try {
+      return await copyTo(s, p, async () => {
+        const t = startPty(p, s.cwd, ['--resume', s.id], cols, rows);
+        for (let k = 0; k < 50 && !t.pid && !t.gone; k++) await sleep(100);
+        if (!t.pid || t.gone) {
+          if (!t.gone) t.proc.kill();
+          throw new Error('终端没有启动成功，原对话仍在原账号上');
+        }
+        return { key: t.key, kind: t.kind, pid: t.pid };
+      });
+    } finally { sessCache = null; }
+  }
   async function dozeIdle() {
     const live = (t) => { try { return t.dir ? JSON.parse(fs.readFileSync(path.join(t.dir, 'sessions', `${t.pid}.json`), 'utf8')) : null; } catch { return null; } };
     const now = Date.now(), maybe = [...terms.values()].filter((t) => !sameDir(t.cwd, BUTLER) && dozable(t, live(t), new Set(), now));
@@ -4434,16 +4648,16 @@ async function web() {
     saveDozed(); sessCache = null;
   }
   setInterval(() => dozeIdle().catch((e) => log('web_doze_fail', { err: e.message })), 60000).unref();
-  // a GPT conversation started or continued here: codex in a pseudo-terminal, in its account's CODEX_HOME (acct from 1),
+  // a GPT conversation started or continued here: codex in a pseudo-terminal, in its account's CODEX_HOME,
   // the folder trusted there first (Codex asks of a new one, and the page has no card for its question yet)
-  function startGpt(acct, cwd, resume, cols = 100, rows = 30) {
-    const g = gptAccounts()[acct - 1];
-    if (!g) throw new Error('没有这个 GPT 账号');
+  function startGpt(accountId, cwd, resume, cols = 100, rows = 30) {
+    const g = accountById(gptAccounts(), accountId);
     if (!codex) throw new Error('没找到 codex，先装好 Codex：npm i -g @openai/codex');
+    if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     gptTrust(g.home, cwd);
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
     const proc = pty.spawn(codex.file, [...codex.pre, ...gptNotifyArgs(g.home), ...(resume ? ['resume', resume] : [])], { name: 'xterm-256color', cols, rows, cwd, env: { ...codexEnv(codex, g.home), TERM: 'xterm-256color' } });
-    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { acct: acct - 1, home: g.home, id: resume ?? null, since: Date.now() } };
+    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { home: g.home, id: resume ?? null, since: Date.now() } };
     // its pid once the pseudo-terminal is ready (0 before): its marker, and the web-terms list the island reads
     proc.onData((d) => {
       if (!t.marked && proc.pid) { t.marked = proc.pid; markWeb(t); saveTerms(); }
@@ -4469,7 +4683,7 @@ async function web() {
     if (!pw) throw new Error(macNoPw(m));
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`, resume = o.resume ?? null;
     let into = `cd ${m.dir}`;
-    if (o.resume) { const pc = o.cwd && macPcOf(o.cwd, m); into = `cd ${sq(o.cwd)}${pc ? ` && ${macRules(pc)}` : ''}`; }
+    if (o.cwd) { const pc = o.cwd && macPcOf(o.cwd, m); into = `cd ${sq(o.cwd)}${pc ? ` && ${macRules(pc)}` : ''}`; }
     else if (o.pc) {
       const name = macName(o.pc), at = o.pc.replace(/\\/g, '/');
       const md = `# 项目：${name}\n\n这个项目在用户 Windows 电脑上的 \`${at}\`，不在这台 Mac 上；这个文件夹只是它在 Mac 上启动的地方（怎么连那台电脑，见上一层的 CLAUDE.md）。\n\n`
@@ -4630,7 +4844,7 @@ async function web() {
     terms.set(key, t);
     return t;
   }
-  const where = (s) => [...terms.values()].find((t) => !t.gone && t.pid === s.pid); // ours, or a window here
+  const where = (s) => [...terms.values()].find((t) => !t.gone && termPid(t) === termPid(s)); // ours, or a window here
   // what a page gets first: our terminal's output; for a window here, the record before what its reader kept,
   // the kept lines, then pushed off the screen (a newline per row) so the frame doesn't cover them, and the frame
   function replay(t) {
@@ -4644,7 +4858,7 @@ async function web() {
   // for the island and `claude-multi attach`: which running conversations are ours
   function saveTerms() {
     const up = [...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid); // a GPT one's too: the island opens it here
-    try { writeWhole(WEB_TERMS, JSON.stringify(up.map((t) => t.pid))); } catch {}
+    try { writeWhole(WEB_TERMS, JSON.stringify(up.map(termPid))); } catch {}
   }
   // and which conversations run here, by id (one just started has it once listed: looked at every 10 s too). A service
   // killed never writes again, so after a restart this says what ran, and each is continued.
@@ -4653,8 +4867,8 @@ async function web() {
   let ranHere = null;
   function saveRun() {
     try {
-      const pids = new Set([...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid).map((t) => t.pid));
-      const now = JSON.stringify([...sessions().filter((s) => s.pid && pids.has(s.pid)).map((s) => s.id), // (a Gemini one's: gem:<id>)
+      const pids = new Set([...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid).map(termPid));
+      const now = JSON.stringify([...sessions().filter((s) => s.pid && pids.has(termPid(s))).map((s) => s.id), // (a Gemini one's: gem:<id>)
         ...gemLive().filter((t) => t.gem.id).map((t) => `gem:${t.gem.id}`)]);
       if (now !== ranHere) { writeWhole(WEB_RUN, now); ranHere = now; }
     } catch {}
@@ -4674,9 +4888,9 @@ async function web() {
         for (const d of ls(path.join(t.dir, 'projects'))) if (fs.existsSync(path.join(t.dir, 'projects', d, `${id}.jsonl`))) t.file = path.join(t.dir, 'projects', d, `${id}.jsonl`);
       }
     } catch {} // caught mid-write: as it was
-    else if ((t?.kind === 'pc' || t?.mac) && t.pid) { const s = sessions().find((x) => x.pid === t.pid); if (s) t.file = s.file; } // a window's, a Mac's: by the list
+    else if ((t?.kind === 'pc' || t?.mac) && t.pid) { const s = sessions().find((x) => termPid(x) === termPid(t)); if (s) t.file = s.file; } // a window's, a Mac's: by the list
     // (a path gone since: a 换账号继续 moved the record to the other account; found again by its id)
-    return { t, file: t?.file === undefined || (t.file && !fs.existsSync(t.file)) ? sessions().find((x) => x.id === q.get('id'))?.file : t.file };
+    return { t, file: t?.file === undefined || (t.file && !fs.existsSync(t.file)) ? sessions().find((x) => x.id === q.get('id') && (!t || x.mac === t.mac))?.file : t.file };
   }
 
   // A new notification to the phones, but none for a conversation a page shows you right now: each page in front says
@@ -4801,7 +5015,7 @@ async function web() {
   const editTickets = (fn) => { const all = readTickets(), r = fn(all); writeWhole(TICKETS, JSON.stringify(all, null, 1)); return r; };
   const editProjects = (fn) => { const all = readProjects(), r = fn(all); writeWhole(PROJECTS, JSON.stringify(all, null, 1)); return r; };
   const ticketsNow = (list = [...sessions(), ...gptSessions(), ...gemSessions()]) => { // a ticket's conversation: Claude's, GPT's or Gemini's
-    const all = readTickets().map((t) => { const s = list.find((x) => x.id === t.conv); return { ...t, ev: undefined, stage: stageOf(t, s), convTitle: s?.title ?? null }; });
+    const all = readTickets().map((t) => { const s = list.find((x) => x.id === t.conv); return { ...t, ev: undefined, sending: !!t.sending, stage: stageOf(t, s), convTitle: s?.title ?? null }; });
     const open = all.filter((t) => !t.end).sort((a, b) => STAGE_ORDER.indexOf(a.stage[1]) - STAGE_ORDER.indexOf(b.stage[1]) || a.id - b.id);
     return [...open, ...all.filter((t) => t.end).sort((a, b) => b.end.at - a.end.at).slice(0, 5)];
   };
@@ -4909,8 +5123,10 @@ async function web() {
       for (const s of list) if (!s.pid && dozing()[s.id]) s.doze = true; // 休眠: ended for it, kept in 运行中 (greyed)
       // the Macs (the Mac mini, more): 新对话 offers them
       const reg = load(), macs = macList(reg).map((m) => ({ id: m.id, label: m.label, dir: m.dir, host: m.host, icon: m.icon ?? null }));
-      return { user: reg.user ?? null, usage: usageCache, sdkModels: SDK.MODELS, gpt: gptState(), gemini: geminiAccounts(reg).map((g) => ({ label: g.label, on: g.id === reg.geminiOn, ...gemUsage(g) })), oai: fs.existsSync(OAI_KEY), quota: quotaOn(reg), macs, sessions: list, notes: unreadNotes([...all, ...gemSessions()]).map((n) => ({ ...n, by: noteBy(n) })), me: os.hostname(), butler: BUTLER, butlerOn: butlerOn(), butlerModel: butlerSet('model'), butlerEffort: butlerSet('effortLevel'), pc: pcNow(),
-        tickets: ticketsNow([...all, ...gptSessions(), ...gemSessions()]), timeline: timeline(), waits: waitsNow(), projects: readProjects(), win: WIN,
+      const warnings = [sqliteWarning(reg)].filter(Boolean);
+      const shown = (read) => { try { return read(); } catch (e) { warnings.push(e.message); return []; } };
+      return { user: reg.user ?? null, usage: usageCache, sdkModels: SDK.MODELS, gpt: gptState(), gemini: geminiAccounts(reg).map((g) => ({ id: g.id, label: g.label, on: g.id === reg.geminiOn, ...gemUsage(g) })), oai: fs.existsSync(OAI_KEY), quota: quotaOn(reg), macs, sessions: list, notes: unreadNotes([...all, ...gemSessions()]).map((n) => ({ ...n, by: noteBy(n) })), me: os.hostname(), butler: BUTLER, butlerOn: butlerOn(), butlerModel: butlerSet('model'), butlerEffort: butlerSet('effortLevel'), pc: pcNow(),
+        warnings, tickets: shown(() => ticketsNow([...all, ...gptSessions(), ...gemSessions()])), timeline: timeline(), waits: waitsNow(), projects: shown(readProjects), win: WIN,
         head, update: upd || updBusy || updErr ? { ...upd, busy: updBusy, err: updErr } : null, up, restartErr: rst.err ?? null };
     },
     'POST /api/project': (q, b) => editProjects((all) => projectOp(all, b)),
@@ -4946,7 +5162,19 @@ async function web() {
     },
     // the tickets (claude-multi ticket), and a change to one: from the 管家 (new, give, end) or its worker (report)
     'GET /api/tickets': () => ticketsNow(),
-    'POST /api/ticket': (q, b) => editTickets((all) => ticketOp(all, b)),
+    'POST /api/ticket': (q, b) => {
+      let notify = false;
+      const t = editTickets((all) => {
+        const t = ticketOp(all, b);
+        if (b.op === 'give' || b.op === 'confirm') { // catch stops already processed before we knew the conversation id
+          const since = t.ev.findLast((e) => e.k === 'give')?.at;
+          if (since < seenTo) notify = notesInto([t], allNotes().filter((n) => n.at > since && n.at <= seenTo), (id) => wordsOf(anyChat(id), 300)).length > 0;
+        }
+        return t;
+      });
+      if (notify) { toTell.add(t.id); tries.delete(t.id); replies.delete(t.conv); }
+      return t;
+    },
     'GET /api/machines': () => machines(),
     'GET /api/tokens': async (q) => {
       // counted beside, one count at a time. Never here: it holds the whole service, every terminal with it, 0.3 s and more
@@ -5010,7 +5238,7 @@ async function web() {
     // started here has a record once Claude wrote the first message (its session file, named by its pid, says
     // which conversation it is), until then none.
     // a GPT conversation as the 管家's chat look asks: running here (its Codex is nowhere else), and at work
-    'GET /api/gpt': (q) => { const s = gptSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: !!s?.web, busy: !!s?.busy }; },
+    'GET /api/gpt': (q) => { const s = gptSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: !!s?.web, busy: !!s?.busy, wait: !!s?.wait }; },
     // a Gemini one as the 管家's chat look asks: running (here, or in a terminal window), at work, asking (its record)
     'GET /api/gem': (q) => { const s = gemSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: s?.web !== false, busy: !!s?.busy, wait: !!s?.wait }; },
     'GET /api/history': (q) => {
@@ -5114,39 +5342,39 @@ async function web() {
     'POST /api/oai/send': (q, b) => oaiSend(b),
     'POST /api/oai/stop': (q, b) => oaiStop(String(b.id ?? '')),
     // API 额度 (sdk.js): one as it stands here (answering, a question waiting, why its last turn failed; the models offered
-    // are /api/state's sdkModels); a message ({id} one to go on with, else {acct, dir} a new one on that API account), its
+    // are /api/state's sdkModels); a message ({id} one to go on with, else {accountId, dir} a new one on that API account), its
     // pictures and files as 附件：path lines Claude reads; 停止; an answer to its question. Its record is read as any Claude
     // one's (/api/history)
     'GET /api/sdk': (q) => sdk.view(q.get('id') ?? ''),
     'POST /api/sdk/send': (q, b) => {
       const reg = load(), paths = (Array.isArray(b.paths) ? b.paths : []).filter((p) => typeof p === 'string' && p);
-      const { images, files } = sdkParts(paths), text = [String(b.text ?? '').trim(), ...files.map((p) => `附件：${p}`)].filter(Boolean).join('\n');
-      let configDir, cwd, fresh = false;
+      const draft = { text: String(b.text ?? '').trim(), paths };
+      const { images, files } = sdkParts(paths), text = [draft.text, ...files.map((p) => `附件：${p}`)].filter(Boolean).join('\n');
+      let p, cwd, fresh = false;
       if (b.id) { // not while a Claude runs it elsewhere, nor while it's renamed, deleted or switched: one writer on a record
         sessCache = null;
         const s = sessions().find((x) => x.id === b.id), o = !s && sdk.origin(String(b.id));
-        if (o) ({ configDir, cwd } = o, fresh = true); // started here, no record yet: its first moments (into that turn), or its first message failed (anew)
-        else {
-          if (!s?.sdk) throw new Error('找不到这个对话');
-          if (resuming(s.id) || (s.pid && !sdk.busy(s.id))) throw new Error('它在终端里运行着：先在那里结束它');
-          if (doing.get(s.id)) throw new Error('这个对话正在改名、删除或换账号，稍等一下');
-          const p = reg.profiles[s.acct];
-          if (!p?.api) throw new Error('它被换到了订阅账号上：API 额度要用 API 账号，换回去再发'); // (the island, swap: they move any)
-          ({ configDir } = p); cwd = s.cwd;
-        }
+        if (!o && (!s?.sdk || s.mac)) throw new Error('找不到这个 API 对话，可能已经删除');
+        if (resuming(b.id) || (s?.pid && !sdk.busy(b.id))) throw new Error('它在终端里运行着：先在那里结束它');
+        if (doing.has(b.id)) throw new Error('这个对话正在改名、删除或换账号，稍等一下');
+        p = reg.profiles.find((x) => x.id === (s || o).accountId);
+        if (!p || (o && p.configDir !== o.configDir)) throw new Error('原账号已移除或变更，请重新选择账号');
+        fresh = !!o;
+        cwd = (s || o).cwd;
       } else {
-        const p = reg.profiles[Number(b.acct) - 1];
-        if (!p?.api) throw new Error('API 额度要用 API 账号（申请接入来的，或者连着网关的）');
-        if (!isDir(b.dir)) throw new Error('文件夹不存在');
-        ({ configDir } = p); cwd = path.resolve(String(b.dir).trim());
+        p = accountById(reg.profiles, b.accountId);
+        cwd = typeof b.dir === 'string' && b.dir.trim() && path.resolve(b.dir.trim());
       }
+      if (!p?.api) throw new Error('API 额度要用 API 账号（申请接入来的，或者连着网关的）');
+      const { configDir } = p;
+      if (!configDir || !cwd || !isDir(configDir) || !isDir(cwd)) throw new Error('账号或工作文件夹不存在');
       shareMemory([[configDir, projectFolder(cwd)]]); shareMcp(configDir); // as a Claude started here has them
-      return sdk.send({ id: b.id || null, fresh, configDir, cwd, text, images, model: b.model, effort: b.effort });
+      return sdk.send({ id: b.id || null, fresh, accountId: p.id, configDir, cwd, text, images, drafts: [draft], model: b.model, effort: b.effort });
     },
     'POST /api/sdk/stop': (q, b) => sdk.stop(String(b.id ?? '')),
     'POST /api/sdk/answer': (q, b) => sdk.answer({ id: String(b.id ?? ''), n: b.n, allow: !!b.allow, answers: b.answers, text: b.text }),
-    // open a conversation's terminal: {id, acct?} continues one (its window here if it runs in one),
-    // {dir, acct} starts one. acct is 1-based; the page proposes it like the island does. One started (or starting) here
+    // Continue by session ID. Only an explicit move supplies a target account ID.
+    // A new terminal takes {dir, accountId}. One started (or starting) here
     // comes back with its Claude's pid, once the pseudo-terminal knows it (a moment): the 管家's chat new and say find
     // its Claude by that, not by its folder (two started in one folder at once got each other's)
     'POST /api/open': async (q, b) => {
@@ -5157,24 +5385,24 @@ async function web() {
       };
       const reg = load(), cols = Math.max(40, Math.min(300, b.cols | 0 || 100)), rows = Math.max(10, Math.min(200, b.rows | 0 || 30));
       if (b.dir != null) b.dir = String(b.dir).trim().replace(/^"(.*)"$/, '$1'); // a typed path, maybe as Explorer's 复制为路径 quotes it
-      if (b.gpt) { // a GPT one: {id} its Codex here, or continued here on its own account (a GPT one changes none); {dir, acct}
+      if (b.gpt) { // a GPT conversation always stays on its own account
         if (!b.id) {
           if (!isDir(b.dir)) throw new Error('文件夹不存在');
-          return { key: startGpt(Number(b.acct) || 1, b.dir, null, cols, rows).key, kind: 'pty' };
+          return { key: startGpt(b.accountId, b.dir, null, cols, rows).key, kind: 'pty' };
         }
         const t = gptLive().find((x) => x.gpt.id === b.id);
         if (t) return { key: t.key, kind: 'pty' };
         const s = gptSessions().find((x) => x.id === b.id);
         if (!s) throw new Error('找不到这个对话');
-        if (s.pid && !s.web) { const t = mirror(s.pid); t.codex = true; return { key: t.key, kind: t.kind }; } // in a terminal window: shown from there, as a Claude is (not a second Codex on it)
+        if (s.pid && !s.web) { const t = mirror(s.pid); t.codex = s.id; return { key: t.key, kind: t.kind }; } // in a terminal window: shown from there, as a Claude is (not a second Codex on it)
         if (b.live) throw new Error('这个对话已经不在运行了');
         if (doing.get(s.id) === 'change') throw new Error('这个对话正在改名或删除，稍等一下');
-        return { key: startGpt(s.acct + 1, s.cwd, s.id, cols, rows).key, kind: 'pty' };
+        return { key: startGpt(s.accountId, s.cwd, s.id, cols, rows).key, kind: 'pty' };
       }
-      if (b.gem) { // a Gemini one: {id} its agy here, or continued here (acct: on that account, else the one on); {dir, acct} a new one
+      if (b.gem) { // the shared Gemini history follows the active account unless another was selected
         if (!b.id) {
           if (!isDir(b.dir)) throw new Error('文件夹不存在');
-          return opened(await startGem(Number(b.acct) || 1, b.dir, null, cols, rows, !!b.move));
+          return opened(await startGem(b.accountId, b.dir, null, cols, rows, !!b.move));
         }
         const t = gemLive().find((x) => x.gem.id === b.id), s = gemSessions().find((x) => x.id === b.id), cwd = t?.cwd ?? s?.cwd;
         if (!t && s?.pid && s.web === false) { // in a terminal window: shown from there, as a Claude is (not a second agy on it)
@@ -5182,11 +5410,10 @@ async function web() {
           const w = mirror(s.pid);
           return { key: w.key, kind: w.kind };
         }
-        // {id, acct, swap}: 换账号继续. Its record is every account's: its agy here ended (an answer on its way cut short),
+        // {id, accountId, swap}: 换账号继续. Its record is every account's: its agy here ended (an answer on its way cut short),
         // started again on that one, the others running here going with it (gemMove); that switch failing: back on its own
         if (t && b.swap) {
-          const g = geminiAccounts()[Number(b.acct) - 1];
-          if (!g) throw new Error('没有这个 Gemini 账号');
+          const g = accountById(geminiAccounts(), b.accountId);
           // an agy elsewhere (a terminal window's, the one that read the / menu): the switch would be refused once this one's ended
           if (g.id !== load().geminiOn && await gemForeign())
             throw new Error('电脑的终端窗口里还有 agy 在运行（或刚读过 / 命令的那个）：同一时间只能一个 Gemini 账号在线，等它们结束再换');
@@ -5197,11 +5424,11 @@ async function web() {
             require('child_process').execFile('taskkill', ['/pid', String(t.pid), '/t', '/f'], { windowsHide: true }, () => {});
             for (let k = 0; k < 50 && !t.gone; k++) await sleep(100);
             if (!t.gone) throw new Error('它的 agy 没能停下来，稍后再试');
-            try { return await opened(await startGem(Number(b.acct), cwd, b.id, cols, rows, !!b.move)); } catch (e) {
-              const back = geminiAccounts().findIndex((x) => x.id === load().geminiOn) + 1;
+            try { return await opened(await startGem(g.id, cwd, b.id, cols, rows, !!b.move)); } catch (e) {
+              const back = load().geminiOn;
               let on = false;
               if (back) try { await startGem(back, cwd, b.id, cols, rows); on = true; } catch {}
-              throw new Error(`没换成：${e.message}${on ? `（已在 A${back} 上接着开着）` : ''}`);
+              throw new Error(`没换成：${e.message}${on ? `（已用当前在线账号重新打开）` : ''}`);
             }
           } finally { free(); }
         }
@@ -5209,9 +5436,14 @@ async function web() {
         if (!s) throw new Error('找不到这个对话');
         if (b.live) throw new Error('这个对话已经不在运行了');
         if (doing.get(s.id) === 'change') throw new Error('这个对话正在改名或删除，稍等一下');
-        return opened(await startGem(Number(b.acct) || s.acct + 1, s.cwd, s.id, cols, rows, !!b.move));
+        return opened(await startGem(b.swap ? b.accountId : b.accountId ?? s.accountId, s.cwd, s.id, cols, rows, !!b.move));
       }
       if (b.mac && !b.id) { // {mac: its id (true: the Mac mini), dir?}: one started on that Mac, for that folder here (its project folder there), or in the Mac's folder
+        if (b.from) {
+          const source = sessions().find((s) => s.id === b.from && s.mac === b.mac);
+          if (!source?.macCwd) throw new Error('找不到这台 Mac 上的原文件夹');
+          return opened(startMac(source.mac, { cwd: source.macCwd }, cols, rows));
+        }
         if (b.dir && !isDir(b.dir)) throw new Error('文件夹不存在');
         return opened(startMac(b.mac === true ? 'mac' : String(b.mac), b.dir ? { pc: path.resolve(b.dir) } : {}, cols, rows));
       }
@@ -5219,11 +5451,11 @@ async function web() {
         sessCache = null;
         const s = sessions().find((x) => x.id === b.id);
         if (!s) throw new Error('找不到这个对话');
-        if (sdk.busy(s.id)) throw new Error('它正在网页上用 API 额度回答，答完再开'); // (idle: continued in a terminal as any Claude one)
+        if (s.sdk || sdk.busy(s.id)) throw new Error('API 额度对话请在网页上打开');
         // the Mac's: ours if it runs here; else joined in its tmux there (this service restarted meanwhile) or continued
         // (one in a terminal on the Mac is refused there: it can't be shown)
         if (s.mac) {
-          const t = s.pid && where(s), r = resuming(s.id);
+          const t = s.pid && where(s), r = resuming(s.id, s.mac);
           if (t || r) return t ? { key: t.key, kind: t.kind } : opened(r);
           if (b.live && !s.pid) throw new Error('这个对话已经不在运行了');
           return opened(startMac(s.mac, { resume: s.id, cwd: s.macCwd }, cols, rows));
@@ -5236,13 +5468,17 @@ async function web() {
         // between a switch's old Claude ending and its new one starting (~0.1 s): not started here too (F1)
         if (doing.get(s.id) === 'switch') throw new Error('这个对话正在换账号，过一两秒再点开');
         if (sameDir(s.cwd, BUTLER) && !butlerOn()) throw new Error(BUTLER_SHUT);
-        const p = reg.profiles[b.acct - 1] ?? reg.profiles[s.acct];
-        copyTo(s, p); sessCache = null; // listed a moment ago at the old copy, gone now
-        return opened(startPty(p, s.cwd, ['--resume', s.id], cols, rows));
+        // Only an explicit move selects a different account. A stale numeric index cannot move a record.
+        const p = accountById(reg.profiles, b.accountId ?? s.accountId);
+        if (p.id === s.accountId) return resumePty(s, p, cols, rows);
+        const free = hold(s.id, 'switch');
+        try {
+          await checkLaunch(p);
+          return await resumePty(s, p, cols, rows);
+        } finally { free(); }
       }
       if (b.dir && sameDir(b.dir, BUTLER) && !butlerOn()) throw new Error(BUTLER_SHUT);
-      const p = reg.profiles[b.acct - 1];
-      if (!p) throw new Error('没有这个账号');
+      const p = accountById(reg.profiles, b.accountId);
       if (!isDir(b.dir)) throw new Error('文件夹不存在');
       // the 管家 is one: two screens starting it at once (it isn't listed before its first message) get the same
       const one = sameDir(b.dir, BUTLER) && [...terms.values()].find((t) => t.kind === 'pty' && !t.gone && sameDir(t.cwd, BUTLER));
@@ -5251,36 +5487,39 @@ async function web() {
       sessCache = null;
       return opened(startPty(p, b.dir, [], cols, rows));
     },
-    // 换账号继续 {id, acct, now}: the conversation goes on with account acct (nothing sent: it waits for you).
+    // 换账号继续 {id, accountId, now} continues the conversation (nothing sent: it waits for you).
     // Not running: started here like a continued one. Running here: ended once its answer is over (now: at once; at a
-    // usage limit: at once), started again on acct, and its pages moved to it (event switched). In a window: switchWindow.
+    // usage limit: at once), started again on the chosen account, and its pages moved to it (event switched). In a window: switchWindow.
     // Answers at once; the switch itself happens when it can.
-    'POST /api/switch': (q, b) => {
+    'POST /api/switch': async (q, b) => {
       sessCache = null;
-      const reg = load(), s = sessions().find((x) => x.id === b.id), p = reg.profiles[b.acct - 1];
+      const reg = load(), s = sessions().find((x) => x.id === b.id);
       if (!s) throw new Error('找不到这个对话');
       if (s.mac) throw new Error('Mac 上的对话用的是 Mac 自己的账号，换不了');
-      if (sdk.busy(s.id)) throw new Error('它正在网页上用 API 额度回答，答完再换');
-      if (!p) throw new Error('没有这个账号');
-      const args = ['--resume', s.id];
+      if (s.sdk || sdk.busy(s.id)) throw new Error('API 额度对话不能换账号');
+      const p = accountById(reg.profiles, b.accountId);
       if (!s.pid && resuming(s.id)) throw new Error('这个对话还在启动，等它起来再换'); // a second Claude on the record, or the page told it switched
       if (!s.pid && doing.get(s.id) === 'switch') throw new Error('这个对话正在换账号，换好了再换'); // another's gap (F1): not started here too
       const free = hold(s.id, 'switch');
       let later = null; // a switch still to happen: held till it has
       try {
-        if (!s.pid) { copyTo(s, p); sessCache = null; return { key: startPty(p, s.cwd, args, b.cols | 0 || 100, b.rows | 0 || 30).key, kind: 'pty' }; }
+        if (!s.pid) {
+          if (p.id !== s.accountId) await checkLaunch(p);
+          return await resumePty(s, p, b.cols | 0 || 100, b.rows | 0 || 30);
+        }
         const t = where(s);
-        if (t?.kind !== 'pty') { later = switchWindow(s, b.acct, !!b.now).catch((e) => t && send(t, 'swapfail', { err: `没换成：${e.message}` })); return { window: true }; }
+        if (t?.kind !== 'pty') { later = switchWindow(s, p.id, !!b.now).catch((e) => t && send(t, 'swapfail', { err: `没换成：${e.message}` })); return { window: true }; }
         later = (async () => {
           await untilFree(t.dir, t.pid, b.now || atLimit(reg.profiles[s.acct]));
-          if (t.gone || t.switching) return; // a second request (the island and the page both): one new Claude, not two
-          // removed while it answered: not started there (its folder gone, no login), the old one left running
+          if (t.gone || t.switching) return;
+          await checkLaunch(p);
+          if (t.gone || t.switching) return; // another request can have switched while checking
           if (!load().profiles.some((x) => x.id === p.id)) throw new Error('要换去的账号已经移除了');
           t.switching = true;
           t.proc.kill();
           while (!t.gone) await sleep(100); // it has stopped writing its record: the copy is whole
-          copyTo(s, p); sessCache = null;
-          send(t, 'switched', { key: startPty(p, s.cwd, args, t.w, t.h).key });
+          const next = await resumePty(s, p, t.w, t.h);
+          send(t, 'switched', { key: next.key });
         })().catch((e) => send(t, 'swapfail', { err: `没换成：${e.message}` })); // its pages stop waiting
         return { pty: true };
       } finally { if (later) later.finally(free); else free(); }
@@ -5290,13 +5529,33 @@ async function web() {
       if (!t || t.gone) throw new Error('这个终端已经结束');
       // the 管家 (chat say, pick) doesn't type where you typed words in the last 2 minutes: yours and its would mix.
       // Keys a page sends by itself (focus reports, arrows, Enter) aren't words.
-      if (b.by === 'butler') { if (Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户两分钟内在这个对话里打过字，先别发，过一会儿再试'); }
+      const checkTyped = () => { if (Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户两分钟内在这个对话里打过字，先别发，过一会儿再试'); };
+      if (b.by === 'butler') {
+        checkTyped();
+        if (b.id && t.dir) {
+          const live = JSON.parse(fs.readFileSync(path.join(t.dir, 'sessions', `${t.pid}.json`), 'utf8'));
+          if (live.sessionId !== b.id || live.status !== 'idle') throw new Error('Claude 对话已变化或不空闲，已暂停输入');
+        } else if (b.id && (t.gem || (t.kind === 'pc' && !t.codex))) {
+          gemCache = null;
+          const s = gemSessions().find((x) => x.id === b.id);
+          if (!s?.pid || s.pid !== t.pid || s.wait || s.busy) throw new Error('Gemini 对话已变化或不空闲，已暂停输入');
+        }
+      }
       else if (/[^\x00-\x1f\x7f]/.test(String(b.data).replace(/\x1b(\[[0-9;?]*[A-Za-z~]|O.)/g, ''))) t.typed = Date.now();
       if (t.gem && !t.gem.id && String(b.data).includes('\r')) t.gem.enters = [...t.gem.enters.slice(-20), Date.now()];
       if (t.gem && b.data === '\x1b') setTimeout(() => gemPcScan().catch(() => {}), 800); // Esc: a turn it cut short, in its log by then
 
-      const write = (d) => t.kind === 'pty' ? t.proc.write(d)
-        : new Promise((resolve, reject) => t.proc.stdin.write(JSON.stringify({ k: d }) + '\n', (e) => e ? reject(e) : resolve()));
+      const write = (d) => {
+        // Reserve only after all input checks. A failed second write leaves a visible, recoverable handoff.
+        const reserved = b.give && editTickets((all) => ticketOp(all, { ...b.give, op: 'reserve', conv: b.id }));
+        try {
+          return t.kind === 'pty' ? t.proc.write(d)
+            : new Promise((resolve, reject) => t.proc.stdin.write(JSON.stringify({ k: d }) + '\n', (e) => e ? reject(e) : resolve()));
+        } catch (e) { // synchronous refusal, before the terminal accepted the paste
+          if (reserved) editTickets((all) => { delete all.find((x) => x.id === reserved.id).sending; });
+          throw e;
+        }
+      };
       if (!t.gpt && !t.codex) { await write(t.gem && t.kind === 'pty' ? gemKeys(b.data) : String(b.data)); return {}; } // (a terminal window's: each character a key already)
       // a Codex: in turn, an Enter alone waits until 600 ms after the last words (sooner, it's a new line in them). Answered
       // once written: one that didn't get there (its Codex gone meanwhile) says so, for the page to put the message back
@@ -5305,6 +5564,21 @@ async function web() {
       const { data, words } = codexKeys(b.data);
       await (t.q = (t.q ?? Promise.resolve()).catch(() => {}).then(async () => {
         if (data === '\r') { const w = (t.wordsAt ?? 0) + 600 - Date.now(); if (w > 0) await sleep(w); }
+        if (b.by === 'butler' && data !== '\x03') { // the prompt can change between a paste and its queued Enter
+          const stamp = t.gpt?.outs ?? t.frame, rows = await codexRows(replay(t), t.w, t.h);
+          const sc = require('./screen.js').parseCodexScreen(rows);
+          if (sc.menu || t.gpt?.ask || codexBlocked(rows) != null) {
+            t.wordsUnsent = false; // the user's next Enter belongs to this menu
+            throw new Error('GPT 在等人确认，已暂停输入，请用户在网页上回答');
+          }
+          if (!rows.some((r) => r.trim()) || sc.busy || sc.starting || stamp !== (t.gpt?.outs ?? t.frame)) throw new Error('GPT 的输入框还没准备好，已暂停输入');
+          if (b.id) {
+            gptCache = null;
+            const s = gptSessions().find((x) => x.id === b.id);
+            if (!s?.pid || s.pid !== t.pid || (t.gpt?.id ?? t.codex) !== b.id || s.wait || s.busy) throw new Error('GPT 对话已变、在忙或在等人确认，已暂停输入');
+          }
+          checkTyped();
+        }
         if (t.gone) throw new Error('这个终端已经结束');
         await write(data === '\r' && t.wordsUnsent ? CODEX_END + data : data);
         if (words) { t.wordsAt = Date.now(); t.wordsUnsent = true; } else if (data.includes('\r')) t.wordsUnsent = false;
@@ -5344,7 +5618,8 @@ async function web() {
       if (req.method === 'GET' && own) return out(200, own[0], own[1]);
       if (req.method === 'GET' && url.pathname === '/' && url.searchParams.has('key')) { // the link: kept as a cookie, a year
         if (!keyMatch(url.searchParams.get('key'), webKey())) return out(403, '这个链接的钥匙不对，或者已经换了新的。在电脑上运行 claude-multi web-link 拿新链接。', text);
-        res.writeHead(303, { location: '/', 'cache-control': 'no-store', 'set-cookie': `cm=${webKey()}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax` });
+        const id = url.searchParams.get('open');
+        res.writeHead(303, { location: /^[\w-]{1,80}$/.test(id ?? '') ? `/?open=${id}` : '/', 'cache-control': 'no-store', 'set-cookie': `cm=${webKey()}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax` });
         return res.end();
       }
       if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return out(403, '要用链接打开：在电脑上运行 claude-multi web-link。', text);
@@ -5378,7 +5653,10 @@ async function web() {
         if (t.kind === 'pc' && !t.frame && !t.gone) t.waiting.push(begin); else begin();
         // a named event: the page sees it and knows the stream lives. The key asked again each time: a stream opened with
         // one since replaced (web-link new) is cut (the key is only asked as a request comes in, and this one stays open)
-        const beat = setInterval(() => { if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return res.destroy(); sse.write('event: ping\ndata: {}\n\n'); }, 15000);
+        const beat = setInterval(() => {
+          try { if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return res.destroy(); } catch { return res.destroy(); }
+          sse.write('event: ping\ndata: {}\n\n');
+        }, 15000);
         req.on('close', () => {
           closed = true; clearInterval(beat); t.clients.delete(sse); z?.destroy();
           // nobody watching: the reader stays 20 min, still keeping what scrolls by, for when you come back
@@ -5506,8 +5784,10 @@ async function web() {
     const t = (toTell.size || replies.size) && !telling && [...terms.values()].find((x) => x.kind === 'pty' && !x.gone && x.pid && sameDir(x.cwd, BUTLER));
     if (!t || Date.now() - (t.typed ?? 0) < 10000 || ptyStatus(t) !== 'idle') return; // not running: kept till it is
     const ids = [...toTell], list = [...sessions(), ...gptSessions(), ...gemSessions()], rs = [...replies];
+    let tickets;
+    try { tickets = ids.length ? readTickets() : []; } catch { return; } // keep the notices to retry
+    const { items, keep } = tellSplit(ids, tickets, list);
     toTell.clear(); replies.clear();
-    const { items, keep } = tellSplit(ids, readTickets(), list);
     keep.forEach((i) => toTell.add(i));
     if (!items.length && !rs.length) return;
     const keys = [...items.map((o) => o.t.id), ...rs.map(([id]) => `c:${id}`)];
@@ -5529,10 +5809,10 @@ async function web() {
     for (const id of ranBefore) {
       // a Mac's still running in its tmux there is joined again (startMac finds it)
       const s = all.find((x) => x.id === id), p = s && s !== me && (s.mac || (!s.pid && reg.profiles[s.acct]));
-      if (p && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
+      if (p && !s.sdk && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
     }
     // a Gemini one (gem:<id>): on the account on (its record is every account's: nothing to switch)
-    const on = geminiAccounts(reg).findIndex((g) => g.id === reg.geminiOn) + 1, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
+    const on = reg.geminiOn, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
     if (gl.length) await gemPcScan().catch(() => {}); // one opened in a terminal window meanwhile: not a second agy on it
     for (const x of ranBefore.filter((y) => String(y).startsWith('gem:'))) {
       const s = gl.find((g) => g.id === x.slice(4));
@@ -5593,7 +5873,8 @@ function tokenRoots(reg = load()) {
     // beside its own (those last: tokenStats takes them out of the rows)
     .concat(macList(reg).map((m) => ({ id: m.id, label: m.label, dir: path.join(macHome(m), 'projects'), mac: m.id, icon: m.icon ?? null })),
       // each Gemini account (gem: its A number): all of theirs in agy's one folder of records (brain), told apart in tokenStats
-      geminiAccounts(reg).map((g, i) => ({ id: g.id, label: g.label, gem: i + 1, brain: path.join(GEMINI_HOME, 'antigravity-cli', 'brain') })),
+      [...geminiAccounts(reg), ...(reg.removedGemini ?? []).map((g) => ({ ...g, label: `${g.label}（已移除）` }))]
+        .map((g, i) => ({ id: g.id, label: g.label, gem: i + 1, brain: path.join(GEMINI_HOME, 'antigravity-cli', 'brain') })),
       // each GPT account (gpt: its G number; a removed one's after them, as a removed Claude account's): its Codex's
       // records, the archived ones too (删除 archives one)
       [...gptAccounts(reg), ...(reg.removedGpt ?? []).map((g) => ({ ...g, label: `${g.label}（已移除）` }))]
@@ -5637,10 +5918,11 @@ const tokensBeside = () => new Promise((ok, no) => require('child_process').exec
     if (e) return no(new Error(String(err ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => /^(?:[A-Za-z]*Error: |FATAL ERROR)/.test(l))?.replace(/^[A-Za-z]*Error: /, '') ?? e.message.split('\n')[0]));
     try { ok(JSON.parse(out)); } catch (x) { no(x); }
   }));
-function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-cache.json'), logFile = LOG) {
+function tokenStats(roots = tokenRoots(), cacheFile = TOKEN_CACHE, logFile = LOG, deletingGem) {
   let cache = { v: 4, files: {} }, dirty = false; // dirty: something read further, or dropped: the cache is written
   try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch (e) {
-    if (e.code !== 'ENOENT') try { fs.copyFileSync(cacheFile, `${cacheFile}.bad`); } catch {} // unreadable: keep it for a hand rescue
+    if (e instanceof SyntaxError) fs.copyFileSync(cacheFile, `${cacheFile}.bad`);
+    else if (e.code !== 'ENOENT') throw e;
   }
   // replies now carry their time (who made one goes by it), then the advisor's calls (v4): the records read again;
   // deleted ones keep theirs, without
@@ -5661,13 +5943,21 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   const gemOnAt = []; // [[ms, profile id]]: a Gemini account on from then (registered, switched to, signed in again), oldest first
   try {
     for (const l of fs.readFileSync(logFile, 'utf8').split('\n')) {
-      if (/"event":"gemini_(on|registered|relogin)"/.test(l)) { const j = JSON.parse(l); gemOnAt.push([Date.parse(j.timestamp), j.profile_id]); continue; }
-      if (!l.includes('"session_copied"')) continue;
-      const j = JSON.parse(l);
-      if (!moves.has(j.session_id)) moves.set(j.session_id, []);
-      moves.get(j.session_id).push([Date.parse(j.timestamp), j.profile_id]);
+      if (!/"event":"(gemini_(on|registered|relogin|removed)|session_copied)"/.test(l)) continue;
+      let j; try { j = JSON.parse(l); } catch { continue; }
+      const at = Date.parse(j.timestamp);
+      if (!j.profile_id || !Number.isFinite(at)) continue;
+      if (j.event === 'session_copied') {
+        if (!moves.has(j.session_id)) moves.set(j.session_id, []);
+        moves.get(j.session_id).push([at, j.profile_id]);
+      } else if (j.event !== 'gemini_removed') gemOnAt.push([at, j.profile_id]);
+      else if (gemOnAt.at(-1)?.[1] === j.profile_id) gemOnAt.push([at, null]);
     }
-  } catch {}
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // Older registries forgot removed Gemini accounts. Recover their IDs even if none is left.
+  const knownGem = new Set(roots.filter((r) => r.gem).map((r) => r.id));
+  const missing = [...new Set(gemOnAt.map(([, id]) => id))].filter((id) => id && !knownGem.has(id));
+  if (missing.length) roots = [...roots, ...missing.map((id, i) => ({ id, label: `${id}（已移除）`, gem: knownGem.size + i + 1 }))];
   const ranBy = (sid, ts) => { let o = null; for (const [t, id] of moves.get(sid) ?? []) if (t <= ts) o = id; return o; };
   // A reply found in several files counts at its largest; on a tie, in the file of the account it was made on, and
   // before any copy (or with no time) in the oldest file: the first account's, a copy being newer.
@@ -5680,6 +5970,7 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   // its conversation, under projects\<folder>\: <id>.jsonl, or a subagent's record in the side folder <id>\
   const sidOf = (ri, f) => path.relative(roots[ri].dir, f).split(path.sep)[1]?.replace(/\.jsonl$/, '');
   roots.forEach((r, ri) => {
+    if (r.gem) return; // every Gemini account shares the same brain, read once below
     for (const f of r.arch ? walk(r.arch, walk(r.dir)) : walk(r.dir)) {
       let st; try { st = fs.statSync(f); } catch { continue; } // gone since the walk (Claude's cleanup, a delete): its cached replies stay, below
       const size = st.size;
@@ -5738,22 +6029,38 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
     }
   });
   // The Gemini ones (agy's records, every account's in one folder): a model step's usage (input not cached, output with
-  // its thinking, cache reads), each the account's that was on when it was made (before any switch logged, or one
-  // removed since: the first's). A step once, by its index and time (a /rewind writes over an index: both counted).
+  // its thinking, cache reads). Steps without a logged owner stay separate. A /rewind can reuse an index at a new time.
   // shortcut: a record read whole the first time (agy's are a few MB at most); read in pieces as Claude's if one grows to hundreds
   const gems = roots.map((r, ri) => [r, ri]).filter(([r]) => r.gem);
-  const gemCount = (c) => { for (const x of c.recs) { let id = null; for (const [t, p] of gemOnAt) if (t <= x[9]) id = p; best.set(x[0], { x, ri: (gems.find(([r]) => r.id === id) ?? gems[0])[1], born: 0, rank: 0 }); } };
-  if (gems.length) {
-    let ids = []; try { ids = fs.readdirSync(gems[0][0].brain); } catch {}
+  const byGemId = new Map(gems.map(([g, i]) => [g.id, i]));
+  const unknown = roots.length;
+  const gemCount = (c) => {
+    for (const x of c.recs) {
+      let id = null;
+      for (const [t, p] of gemOnAt) if (t <= x[9]) id = p;
+      const ri = byGemId.get(id) ?? unknown;
+      if (ri === roots.length) roots = [...roots, { label: '无法确定当时的账号', gem: '?' }];
+      best.set(x[0], { x, ri, born: 0, rank: 0 });
+    }
+  };
+  if (gems.length || deletingGem) {
+    const brain = gems[0]?.[0].brain ?? path.join(GEMINI_HOME, 'antigravity-cli', 'brain');
+    let ids = [];
+    if (deletingGem) ids = [deletingGem];
+    else try { ids = fs.readdirSync(brain); } catch {}
     for (const id of ids) {
-      const f = path.join(gems[0][0].brain, id, '.system_generated', 'logs', 'transcript.jsonl');
-      let size; try { size = fs.statSync(f).size; } catch { continue; }
+      const f = path.join(brain, id, '.system_generated', 'logs', 'transcript.jsonl');
+      let size;
+      try { size = fs.statSync(f).size; } catch (e) { if (deletingGem && e.code !== 'ENOENT') throw e; continue; }
       const c = cache.files[f] ?? { size: 0, recs: [], gem: true }, was = c.size;
       if (size < c.size) c.size = 0; // written anew (a /rewind): read again, what was counted stays
       if (size > c.size) try {
-        const fd = fs.openSync(f, 'r'), buf = Buffer.alloc(size - c.size);
-        try { fs.readSync(fd, buf, 0, buf.length, c.size); } finally { fs.closeSync(fd); }
-        const end = buf.lastIndexOf(10) + 1, at = new Map(c.recs.map((x, i) => [x[0], i])); // (a line still being written: next time)
+        const buf = Buffer.alloc(size - c.size), fd = fs.openSync(f, 'r');
+        try {
+          if (fs.readSync(fd, buf, 0, buf.length, c.size) !== buf.length) throw new Error('记录还在变化，请稍后再试');
+        } finally { fs.closeSync(fd); }
+        // On deletion there's no next read. Keep a complete final JSON object even without its newline.
+        const end = deletingGem ? buf.length : buf.lastIndexOf(10) + 1, at = new Map(c.recs.map((x, i) => [x[0], i]));
         for (const l of buf.toString('utf8', 0, end).split('\n')) {
           if (!l.includes('"output_tokens"')) continue;
           let s; try { s = JSON.parse(l); } catch { continue; }
@@ -5764,17 +6071,16 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
           if (i === undefined) { at.set(x[0], c.recs.length); c.recs.push(x); } else c.recs[i] = x;
         }
         c.size += end;
-      } catch {} // (unreadable now: as it was, read again next time)
+      } catch (e) { if (deletingGem) throw e; } // a normal refresh can retry later
       next[f] = c;
       if (c.size !== was) dirty = true;
       gemCount(c);
     }
   }
-  // Claude Code deletes records older than 30 days (cleanupPeriodDays): their replies stay counted from here (a Gemini
-  // one deleted: its too, while there's a Gemini account; kept in the cache all the same).
+  // A deleted transcript's cached replies stay counted.
   // ponytail: the cache keeps every reply forever (~2 MB per busy fortnight); fold old files into day totals if it gets slow
   for (const [f, c] of Object.entries(cache.files)) {
-    if (c.gem) { if (!next[f]) { next[f] = c; if (gems.length) gemCount(c); } continue; }
+    if (c.gem) { if (!next[f]) { next[f] = c; gemCount(c); } continue; }
     const ri = roots.findIndex((r) => f.startsWith(r.dir + path.sep) || (r.arch && f.startsWith(r.arch + path.sep)));
     if (next[f]) continue;
     next[f] = c; // a removed root can return, and this may be its only usage history
@@ -5784,7 +6090,7 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   // never replace it (two runs at once: the later rename wins, each file whole)
   // nothing new since the last run: not written again (13 MB each time, for nothing)
   if (dirty || Object.keys(next).length !== Object.keys(cache.files).length) {
-    try { writeWhole(cacheFile, JSON.stringify({ v: 4, files: next })); } catch (e) { if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e; } // held open by another run: it saves
+    writeWhole(cacheFile, JSON.stringify({ v: 4, files: next }));
   }
   // per day, and inside each day per account (by[n]); usd is the API price of the same tokens
   const zero = () => ({ i: 0, o: 0, cw: 0, cr: 0, usd: 0, n: 0 });
@@ -5799,9 +6105,13 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
     accounts[ri].total += sum(x); accounts[ri].usd += usd;
   }
   roots.forEach((r, i) => { if (r.of) { const m = accounts[roots.findIndex((q) => q.id === r.of)]; if (m) m.plus = plus[r.of] ?? 0; } });
-  // (the other folders' roots come last: the rows left keep their places in each day's by)
+  // Mac extras are contiguous, before any accounts recovered from the log.
   const firstOther = roots.findIndex((r) => r.other);
-  if (firstOther >= 0) accounts.length = firstOther;
+  if (firstOther >= 0) {
+    const n = roots.filter((r) => r.other).length;
+    accounts.splice(firstOther, n);
+    for (const d of Object.values(days)) d.by.splice(firstOther, n);
+  }
   return { days: Object.values(days).sort((a, b) => (a.d < b.d ? -1 : 1)), accounts, total: accounts.reduce((s, a) => s + a.total, 0),
     usd: accounts.reduce((s, a) => s + a.usd, 0), today: day(Date.now()) };
 }
@@ -5988,6 +6298,9 @@ function upgrade(dir = __dirname) {
   // run by the new code (this process is the old)
   process.exitCode = spawnSync(process.execPath, [path.join(dir, 'claude-multi.js'), 'setup', '--no-open'], { stdio: 'inherit', windowsHide: true }).status ?? 1;
 }
+function openBrowser(link) {
+  require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => console.error('无法打开浏览器，请手动打开网页')).unref();
+}
 async function setup() {
   // only the copy in ~/.claude-multi: your settings never point at another checkout
   if (path.relative(fs.realpathSync(ROOT), __filename) !== 'claude-multi.js') { console.log(`setup 只用 ${ROOT} 里的代码运行`); process.exit(1); }
@@ -6044,13 +6357,14 @@ async function setup() {
   } else if (!was) start();
   for (let i = 0; i < 40 && !(await up()); i++) await sleep(500);
   if (!(await up())) { console.log(`网页服务没起来${process.platform === 'darwin' ? `，看 ${path.join(ROOT, 'web.log')}` : ''}`); process.exit(1); }
+  if (process.argv.includes('--no-open')) return console.log('更新完成，网页服务已启动'); // stdout goes to update.log
   const link = `http://127.0.0.1:${WEB_PORT}/?key=${webKey()}`;
   console.log(`装好了。网页：${link}`);
-  // over ssh nobody sits at this screen, and an update's page is open already: the link only
-  if (!process.env.SSH_CONNECTION && !process.argv.includes('--no-open')) require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  // Over ssh nobody sits at this screen.
+  if (!process.env.SSH_CONNECTION) openBrowser(link);
 }
 
-module.exports = { CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);
@@ -6091,9 +6405,10 @@ if (require.main === module) {
   else if (cmd === 'sessions') { // --all: the GPT ones too (gpt: true, acct its G number from 0) and the GPT 聊天 ones (oai: true), for the 管家; the island's reads Claude's only
     // (a Gemini one: running, at work, asking, as agy's log and its record say, as the web service works it out)
     const reg = load(), gl = process.argv.includes('--all') ? listGemini(reg) : [], on = gl.length ? gemAgyConvs(agyPids()) : new Map(); // (its list first: a helper's told apart by it)
+    const web = on.size ? readJson(WEB_TERMS) : null;
     const gem = ({ made, going, lastAt, said, ...s }) => {
       const m = on.get(s.id), now = !!m && lastAt >= m.since - 1000 && !(m.cut >= lastAt), wait = !!m && !!m.ask && !(lastAt > m.ask.at + 2000);
-      return { ...s, pid: m?.pid ?? null, wait, busy: !wait && now && going === 'busy', who: `A${s.acct + 1}` };
+      return { ...s, pid: m?.pid ?? null, web: !!m && Array.isArray(web) && web.includes(m.pid), wait, busy: !wait && now && going === 'busy', who: `A${s.acct + 1}` };
     };
     const all = process.argv.includes('--all') ? [...listSessions(reg), ...listGpt(reg).map(({ home, ...s }) => ({ ...s, who: `G${s.acct + 1}` })),
       ...gl.map(gem), ...oaiList()].sort((a, b) => b.at - a.at) : listSessions(reg);
@@ -6102,11 +6417,11 @@ if (require.main === module) {
   }
   else if (cmd === 'start') { // start N [claude args]: no menu, used by the island; start Gn: Codex on GPT account n
     // start <a Mac's id> (mac: the Mac mini): one on that Mac for this folder (start mac -: in the Mac's own folder), in the web service, this tab joined to it
-    if (macOf(process.argv[3], load())) return attach(null, { mac: process.argv[3], ...(process.argv[4] !== '-' && { dir: process.cwd() }) });
-    const g = gptByName(process.argv[3]);
-    if (/^g/i.test(process.argv[3] ?? '')) { if (!g) { console.log('没有这个 GPT 账号：用 claude-multi list 看编号（G1、G2…）'); process.exit(1); } return runGpt(g, process.argv.slice(4)); }
-    if (/^a\d+$/i.test(process.argv[3] ?? '')) { const a = gemByName(process.argv[3]); if (!a) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); } return runGem(a, process.argv.slice(4)); }
-    const p = load().profiles[Number(process.argv[3]) - 1];
+    const which = process.argv[3], reg = load();
+    if (macOf(which, reg)) return attach(null, { mac: which, ...(process.argv[4] !== '-' && { dir: process.cwd() }) });
+    if (/^a\d+$|^gemini-/i.test(which ?? '')) { const a = gemByName(which, reg); if (!a) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); } return runGem(a, process.argv.slice(4)); }
+    if (/^g/i.test(which ?? '')) { const g = gptByName(which, reg); if (!g) { console.log('没有这个 GPT 账号：用 claude-multi list 看编号（G1、G2…）'); process.exit(1); } return runGpt(g, process.argv.slice(4)); }
+    const p = reg.profiles.find((a) => a.id === which) ?? reg.profiles[Number(which) - 1];
     if (!p) { console.log('没有这个账号编号。'); process.exit(1); }
     start(p, process.argv.slice(4), 'island');
   }
