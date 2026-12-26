@@ -2063,6 +2063,8 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
     globalThis.fetch = async (u, opts) => {
       if (!String(u).startsWith('https://api.openai.com/')) return real(u, opts);
       if (opts.method === 'GET' && hold) await hold;
+      if (result === 'offline') throw Error('offline');
+      if (result === 'truncated') return new Response('{', { status: 200 });
       return { ok: status === 200, status, json: async () => result };
     };
     await oaiPoll();
@@ -2070,12 +2072,30 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
     for (const code of [200, 404]) {
       result = { id: 'resp_2' }; status = 200; await oaiSend({ ...mode, text: '继续' });
       status = 503; await oaiPoll(); assert.equal(oaiRead(id).pending, 'resp_2');
-      result = { status: 'incomplete', incomplete_details: { reason: 'limit' } }; status = code;
+      result = { id: 'resp_2', status: 'incomplete', incomplete_details: { reason: 'limit' } }; status = code;
       await oaiPoll();
       const chat = oaiRead(id); assert.equal(chat.pending, null); assert.equal(chat.resp, 'resp_1');
       assert.match(chat.msgs.at(-1).text, code === 404 ? /404/ : /limit/);
     }
+    status = 200;
+    for (const invalid of ['truncated', {}]) {
+      result = invalid;
+      const old = oaiRead(id);
+      await assert.rejects(oaiSend({ ...mode, text: '待确认' }), /不完整|任务编号/);
+      assert.deepEqual(oaiRead(id), old);
+    }
+    result = { id: 'resp_done' }; await oaiSend({ ...mode, text: '恰好完成' });
+    result = { id: 'resp_done', status: 'completed', output: [{ type: 'message', content: [{ text: '刚完成的回复' }] }] };
+    await oaiStop(id); assert.equal(oaiRead(id).msgs.at(-1).text, '刚完成的回复');
     status = 200; result = { id: 'resp_3' }; await oaiSend({ ...mode, text: '停止测试' });
+    for (const bad of ['offline', 'truncated', {}, { status: 'cancelled' }, { id: 'resp_3', status: 'in_progress' }, { id: 'wrong', status: 'cancelled' }]) {
+      result = bad;
+      await assert.rejects(oaiStop(id), /还不能确认/);
+      await assert.rejects(require('./claude-multi').oaiDelete(id, () => assert.fail('uncertain cancellation must not delete')), /还不能确认/);
+      await oaiPoll();
+      assert.equal(oaiRead(id).pending, 'resp_3');
+    }
+    result = { id: 'resp_3', status: 'cancelled' };
     let release; hold = new Promise((ok) => { release = ok; });
     const poll = oaiPoll(); await oaiStop(id); release(); await poll;
     assert.equal(oaiRead(id).msgs.at(-1).role, 'note'); assert.match(oaiRead(id).msgs.at(-1).text, /已停止/);

@@ -1973,8 +1973,9 @@ async function oaiApi(p, body) {
   if (!key) throw new Error('还没有 OpenAI 的 key：存进 .claude-multi\\openai-key.txt');
   const r = await fetch(`https://api.openai.com/v1/${p}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(`OpenAI：${j.error?.message ?? r.status}`), { status: r.status });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw Object.assign(new Error(`OpenAI：${j?.error?.message ?? r.status}`), { status: r.status });
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('OpenAI 返回的结果不完整，暂时无法确认请求是否成功');
   return j;
 }
 // a message as OpenAI takes it: your words, then each picture and file
@@ -2039,6 +2040,7 @@ async function oaiSend(b) {
     // ponytail: a chat whose last answer OpenAI no longer keeps (30 days) can't go on; sending its messages again would
     const r = await oaiApi('responses', { model: OAI_MODEL, reasoning: opts, tools: [{ type: 'web_search' }], input: [{ role: 'user', content: oaiInput(text, ups) }],
       previous_response_id: old?.resp ?? undefined, background: true, store: true, truncation: 'auto' }); // a chat grown past its window: its oldest dropped there, not this message refused
+    if (typeof r.id !== 'string' || !r.id.trim()) throw new Error('没有收到 GPT 的任务编号，暂时无法确认是否发出');
     const c = old ? oaiRead(id) : { id, title: (text.split('\n')[0] || oaiName(ups[0])).slice(0, 40), msgs: [], resp: null }, now = Date.now();
     // its files into the chat's folder; one that won't go (sent twice in one message, held open) stays where it was: the
     // answer is under way at OpenAI, paid for, and must be kept
@@ -2053,6 +2055,29 @@ async function oaiSend(b) {
 }
 // the web service, every few seconds: each answer pending asked after; one done goes into its chat, and a note out (the
 // page's dot, the island, the phones). A failed one is said there, the chat going on from the answer before it.
+const oaiFinished = (r) => ['completed', 'incomplete', 'cancelled', 'failed'].includes(r?.status);
+function oaiFinish(c, r) {
+  const now = Date.now(), text = oaiText(r), ok = r.status === 'completed' && !!text;
+  if (r.status === 'cancelled') c.msgs.push({ role: 'note', text: '已停止，这一条不算进对话', at: now });
+  else {
+    if (text) c.msgs.push({ role: 'claude', text, at: now, ...(ok && { took: now - c.since }) });
+    if (!ok) c.msgs.push({ role: 'note', text: `没有答完（${r.error?.message ?? r.incomplete_details?.reason ?? r.status}），这一条不算进对话，可以再发一次`, at: now });
+    if (ok) c.resp = c.pending;
+  }
+  Object.assign(c, { pending: null, at: now });
+  oaiSave(c);
+  return { ok, text };
+}
+async function oaiCancel(pending) {
+  let r;
+  try { r = await oaiApi(`responses/${pending}/cancel`, {}); }
+  catch (e) {
+    // The answer may have finished while the button was pressed. Let polling settle an uncertain outcome.
+    if (e.status === 400 || e.status === 409) r = await oaiApi(`responses/${pending}`).catch(() => null);
+  }
+  if (!oaiFinished(r) || r.id !== pending) throw new Error('还不能确认 GPT 已停止，任务仍在跟踪中，请稍后重试');
+  return r;
+}
 let oaiPolling = false;
 async function oaiPoll() {
   if (oaiPolling) return;
@@ -2062,18 +2087,13 @@ async function oaiPoll() {
       let r;
       try { r = await oaiApi(`responses/${pending}`); } catch (e) {
         if (e.status !== 404) continue;
-        r = { status: 'failed', error: { message: e.message } };
+        r = { id: pending, status: 'failed', error: { message: e.message } };
       }
-      if (['queued', 'in_progress'].includes(r.status)) continue;
+      if (!oaiFinished(r) || r.id !== pending) continue;
       let c;
       try { c = oaiRead(id); } catch { continue; } // deleted meanwhile
       if (c.pending !== pending) continue; // stopped meanwhile
-      const now = Date.now(), text = oaiText(r), ok = r.status === 'completed' && !!text;
-      if (text) c.msgs.push({ role: 'claude', text, at: now, ...(ok && { took: now - c.since }) });
-      if (!ok) c.msgs.push({ role: 'note', text: `没有答完（${r.error?.message ?? r.incomplete_details?.reason ?? r.status}），这一条不算进对话，可以再发一次`, at: now });
-      if (ok) c.resp = r.id;
-      Object.assign(c, { pending: null, at: now });
-      oaiSave(c);
+      const { ok, text } = oaiFinish(c, r);
       dropNote({ kind: 'done', project: 'GPT 聊天', msg: ok ? '回答好了' : '没有答完', title: c.title, id, gpt: true, gist: ok ? gistText(text, 150) : null }); // its start, for the phones
     }
   } finally { oaiPolling = false; }
@@ -2081,9 +2101,8 @@ async function oaiPoll() {
 async function oaiStop(id) {
   const c = oaiRead(id);
   if (!c.pending) return {};
-  await oaiApi(`responses/${c.pending}/cancel`, {}).catch(() => {}); // done just now: stopped all the same, not kept
-  const now = oaiRead(id);
-  if (now.pending === c.pending) { now.msgs.push({ role: 'note', text: '已停止，这一条不算进对话', at: Date.now() }); now.pending = null; oaiSave(now); }
+  const r = await oaiCancel(c.pending), now = oaiRead(id);
+  if (now.pending === c.pending) oaiFinish(now, r);
   return {};
 }
 
@@ -2092,7 +2111,7 @@ async function oaiDelete(id, bin = recycleA) {
   if (oaiSending.has(id)) throw new Error('消息正在发送，稍后再删');
   oaiDeleting.add(id);
   try {
-    if (c.pending) await oaiApi(`responses/${c.pending}/cancel`, {}).catch(() => {});
+    if (c.pending) oaiFinish(c, await oaiCancel(c.pending)); // a failed delete still keeps the final state
     const files = [path.join(OAI, id), path.join(OAI, id + '.json')].filter((f) => fs.existsSync(f));
     const r = await bin(files);
     if (r.status !== 0 || files.some((f) => fs.existsSync(f))) throw new Error(`删除失败：${(r.stderr || '').trim().split('\n')[0]}`);
