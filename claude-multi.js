@@ -302,8 +302,7 @@ function pointJoins(via) {
 }
 // 代理额度 (quota-panel.js): the quotas behind a proxy. Yours, when profiles.json's localQuota.source names an adapter (a
 // file of your own, outside the repo: { read, refresh(target) }); else what each gateway 申请接入 joined lets its key see
-// (<its address>/_quota). A gateway that says no (none there, 401, 403) adds nothing; all of them unreachable is an
-// error, as an adapter's is.
+// (<its address>/_quota). A gateway that says no adds nothing. A failed read makes the list incomplete.
 const quotaOn = (reg = load()) => !!reg.localQuota?.source || reg.profiles.some((p) => p.api?.join); // its view shown
 function quotaSource() {
   const f = load().localQuota?.source;
@@ -313,10 +312,13 @@ function quotaSource() {
       const key = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8')).env?.ANTHROPIC_AUTH_TOKEN;
       const r = await fetch(`${p.api.baseURL}/_quota`, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000) });
       if (!r.ok) { await r.body?.cancel(); if ([401, 403, 404].includes(r.status)) return []; throw Error(`_quota ${r.status}`); }
-      return jsonBody(r.body, 1 << 20);
+      const rows = await jsonBody(r.body, 1 << 20);
+      if (!Array.isArray(rows)) throw Error('_quota 数据不完整');
+      return rows;
     }));
-    if (got.length && got.every((g) => g.status === 'rejected')) throw got[0].reason;
-    return { quotas: got.flatMap((g) => (g.status === 'fulfilled' && Array.isArray(g.value) ? g.value : [])) };
+    const ok = got.filter((g) => g.status === 'fulfilled');
+    if (!ok.length && got.length) throw got[0].reason;
+    return { quotas: ok.flatMap((g) => g.value), partial: ok.length < got.length };
   };
   return { read, refresh: read }; // a gateway's reading is its own: asked again, not refreshed
 }

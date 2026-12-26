@@ -86,6 +86,19 @@ test('authentication error is sanitized; source throw can recover (not stuck on 
   assert.match((await panel.get()).error, /认证/); fail = false; now += 60000;
   assert.equal((await panel.get()).error, '');
 });
+test('partial gateways warn without aging a fresh reading, revoked access drops cached rows and targets', async () => {
+  const f = fixture();
+  f.source.read = async () => ({ quotas: [row()], partial: true });
+  const a = await f.panel.get();
+  assert.match(a.error, /不完整/);
+  assert.equal(a.accounts[0].stale, false);
+  f.source.read = async () => { throw Object.assign(Error('SECRET'), { code: 'QUOTA_AUTH' }); };
+  f.tick(60000);
+  const revoked = await f.panel.get();
+  assert.deepEqual(revoked.accounts, []);
+  assert.doesNotMatch(JSON.stringify(revoked), /SECRET/);
+  await assert.rejects(f.panel.refresh(a.accounts[0].id), /没有这个/);
+});
 test('removed account cannot be refreshed; disabled source is never called or exposed', async () => {
   const f = fixture(), a = await f.panel.get(); f.rows([]); f.tick(60000); assert.deepEqual((await f.panel.get()).accounts, []);
   await assert.rejects(f.panel.refresh(a.accounts[0].id), /没有这个/);

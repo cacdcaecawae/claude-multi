@@ -2498,6 +2498,24 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   // 代理额度 from the gateway joined, with the account's key; one that won't tell (403: Magpie's key not let see) adds nothing
   assert.deepEqual((await quotaSource().read()).quotas.map((q) => [q.name, q.plan, q.user]), [['Claude Code', 'pro', 's***@example.com']]);
   quotas = 403; assert.deepEqual((await quotaSource().read()).quotas, []); quotas = 200;
+  // Same gateway adapter, two distinct sources. Only the failed one drops out of a partial result.
+  {
+    const other = { ...p, api: { ...p.api, baseURL: url + '/other' } };
+    let status = 200;
+    const source = require('vm').runInNewContext('(' + quotaSource.toString() + ')', {
+      load: () => ({ profiles: [p, other] }), fs, path, AbortSignal, jsonBody: require('./claude-multi').jsonBody,
+      fetch: (u, opts) => u.includes('/other/') ? Promise.resolve(Response.json(status === 200 ? [{ provider: 'second' }] : { err: 'SECRET' }, { status })) : fetch(u, opts)
+    });
+    const panel = require('./quota-panel').createQuotaPanel({ source, ttl: 0 });
+    const full = await panel.get(); assert.equal(full.accounts.length, 2); assert.equal(full.error, '');
+    for (status of [502, 403, 404, 401]) {
+      const r = await panel.get();
+      assert.equal(r.accounts.length, 1);
+      if (status === 502) assert.match(r.error, /列表可能不完整/); else assert.equal(r.error, '');
+      assert.doesNotMatch(JSON.stringify(r), /SECRET|sk-cm-test/);
+      await assert.rejects(panel.refresh(full.accounts[1].id), /没有这个/);
+    }
+  }
   models = 401;
   assert.match((await fetchUsage(p)).err, /接入已失效/);
   await joinApply({ url, name: 'no' }); // a new one at the same address replaces the last

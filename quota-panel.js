@@ -35,10 +35,10 @@ function normalize(rows) {
 }
 function createQuotaPanel({ source, configured = () => true, clock = Date.now, ttl = 60000, cooldown = 30000 }) {
   let accounts = [], targets = new Map(), fetchedAt = null, checkedAt = -Infinity, manualAt = -Infinity;
-  let pending = null, reading = false, error = '';
+  let pending = null, reading = false, partial = false, error = '';
   const view = () => ({ configured: !!configured(), accounts: accounts.map((a) => ({ ...a,
     stale: !!error || !!a.error || a.cached || !a.observedAt || clock() - Date.parse(a.observedAt) > 15 * 60000 })), fetchedAt,
-    refreshing: !!pending || reading, error, retryAt: Number.isFinite(manualAt) ? manualAt + cooldown : 0 });
+    refreshing: !!pending || reading, error: error || (partial ? '部分网关的额度暂时读不到，列表可能不完整。' : ''), retryAt: Number.isFinite(manualAt) ? manualAt + cooldown : 0 });
   function run(target, force = false) {
     checkedAt = clock();
     pending = (async () => {
@@ -47,9 +47,10 @@ function createQuotaPanel({ source, configured = () => true, clock = Date.now, t
         const result = force ? await adapter.refresh(target) : await adapter.read();
         const normalized = normalize(result.quotas);
         accounts = normalized.accounts; targets = normalized.targets;
-        reading = result.reading === true; error = ''; fetchedAt = new Date(clock()).toISOString();
+        reading = result.reading === true; partial = result.partial === true; error = ''; fetchedAt = new Date(clock()).toISOString();
       } catch (e) {
         reading = false;
+        if (e?.code === 'QUOTA_AUTH') { accounts = []; targets.clear(); }
         error = e?.code === 'QUOTA_AUTH' ? '代理管理认证失效，请在本机检查连接配置。'
           : '暂时连不上代理额度服务。';
       } finally { pending = null; }
