@@ -4297,7 +4297,13 @@ async function web() {
   let usageAt = 0, usageNow = null, sessCache = null, sessAt = 0;
   // API 额度 (sdk.js): conversations the Agent SDK runs here on an API account; a turn over, the list read again (a new
   // one's record is there by then)
-  const SDK = require('./sdk'), sdk = SDK.createSdk({ lib: SDK.loader(ROOT), exe: claudeExe, envOf: childEnv, done: () => { sessCache = null; } });
+  // The first SDK load may take a minute. The account must still exist when the query starts.
+  function sdkEnv(dir, id) {
+    const p = accountById(load().profiles, id);
+    if (!p.api || p.configDir !== dir || !isDir(dir)) throw new Error('原 API 账号已变更，请重新选择账号');
+    return childEnv(dir);
+  }
+  const SDK = require('./sdk'), sdk = SDK.createSdk({ lib: SDK.loader(ROOT), exe: claudeExe, envOf: sdkEnv, done: () => { sessCache = null; } });
 
   const send = (t, ev, data) => { for (const res of t.clients) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); };
   const heads = new Map(), headCache = path.join(ROOT, 'session-heads-v1.json');

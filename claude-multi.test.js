@@ -1612,6 +1612,21 @@ if (SESSION0) {
     records.pop();
     assert.throws(retry, /已经删除/);
     assert.equal(shared, 3);
+    let resolve, started = false;
+    const envOf = vm.runInNewContext([fn(js, 'accountById'), fn(js, 'sdkEnv', '  '), 'sdkEnv;'].join('\n'), {
+      load: () => reg, isDir: () => true, childEnv: () => ({})
+    });
+    const slow = require('./sdk').createSdk({ lib: () => new Promise((ok) => { resolve = ok; }), exe: 'stub', envOf });
+    const call = { accountId: profile.id, configDir: profile.configDir, cwd: 'work', text: 'draft' };
+    const pending = slow.send(call).id;
+    assert.throws(() => slow.send({ ...call, id: pending, accountId: 'other' }), /账号已变化/);
+    slow.send({ ...call, id: pending, fresh: false });
+    assert.equal(slow.origin(pending), null);
+    reg.profiles = [];
+    resolve({ query: () => { started = true; return []; } });
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(started, false);
+    assert.match(slow.view(pending).err, /账号已移除/);
   }
 
   const opened = vm.runInNewContext(part(js, 'const opened = async', '\n      const reg') + '\nopened;', { sleep: async () => {} });

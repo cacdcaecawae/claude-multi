@@ -110,6 +110,8 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
     const was = id && runs.get(id);
     if (was?.busy) { // 插入
       if (was.stopping) throw new Error('正在停止，停下来再发');
+      if (accountId && (was.accountId !== accountId || was.configDir !== configDir)) throw new Error('会话账号已变化，请刷新');
+      if (!fresh) was.fresh = false; // the service has already seen its transcript
       if (was.input.over()) was.later.push({ text, images, drafts }); else was.input.push(said(text, 'next', images), drafts);
       return { id };
     }
@@ -123,7 +125,7 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
       // for the next one
       const { query } = await Promise.race([lib(), new Promise((_, no) => run.ac.signal.addEventListener('abort', () => no(new Error('stopped')), { once: true }))]);
       for await (const msg of query({ prompt: run.input, options: {
-        pathToClaudeCodeExecutable: exe, env: envOf(configDir), cwd, abortController: run.ac, spawnClaudeCodeProcess: (o) => (run.proc = spawn(o)),
+        pathToClaudeCodeExecutable: exe, env: envOf(configDir, accountId), cwd, abortController: run.ac, spawnClaudeCodeProcess: (o) => (run.proc = spawn(o)),
         model: `${API}/${m}`, effort: e, settings: { env: tierEnv() }, ...(fresh ? { sessionId: id } : { resume: id }),
         canUseTool: (tool, input, o) => asked(run, tool, input, o?.signal) } })) {
         if (msg.type === 'system' && msg.subtype === 'init') { run.note = ''; run.fresh = false; }
@@ -133,7 +135,7 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
       }
     })().catch((e) => { if (!run.stopping) run.err = String(e?.message ?? e).slice(0, 500); }) // (停止's: no error)
       .finally(() => {
-        run.input.end(); for (const a of [...run.asks]) a.answer({ behavior: 'deny', message: 'The conversation stopped.' }); Object.assign(run, { busy: false, note: '', at: Date.now() }); done(run);
+        run.input.end(); for (const a of [...run.asks]) a.answer({ behavior: 'deny', message: 'The conversation stopped.' }); Object.assign(run, { busy: false, input: null, proc: null, note: '', at: Date.now() }); done(run);
         if (run.later.length && !run.stopping) try {
           send({ id, accountId, configDir, cwd, text: run.later.map((x) => x.text).filter(Boolean).join('\n\n'),
             images: run.later.flatMap((x) => x.images), drafts: run.later.flatMap((x) => x.drafts), model: m, effort: e });
