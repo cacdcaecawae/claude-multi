@@ -2526,7 +2526,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   const reg = () => JSON.parse(fs.readFileSync(path.join(TEST_HOME, '.claude-multi', 'profiles.json'), 'utf8'));
   fs.mkdirSync(path.join(TEST_HOME, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(TEST_HOME, '.claude', 'settings.json'), JSON.stringify({ apiKeyHelper: 'x', env: { KEEP: '1', ANTHROPIC_API_KEY: 'mine' }, hooks: { Stop: [] } }));
-  let st = 'pending', models = 200, done = 0, quotas = 200, sdkOn = null;
+  let st = 'pending', models = 200, done = 0, quotas = 200, sdkOn = null, applications = 0;
   const srv = http.createServer((req, res) => {
     let s = '';
     req.on('data', (d) => (s += d)).on('end', () => {
@@ -2535,7 +2535,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
       if (req.url === '/m/v1/models') return send(req.headers.authorization === 'Bearer sk-cm-test' ? models : 401, {});
       if (req.url === '/m/_quota') return send(req.headers.authorization === 'Bearer sk-cm-test' ? quotas : 401, [{ provider: 'claude', name: 'Claude Code', plan: 'pro', user: 's***@example.com', windows: [{ name: '5 hours', used: 14 }] }]);
       if (req.url === '/m/_sdk' && sdkOn) return send(req.headers.authorization === 'Bearer sk-cm-test' ? 200 : 401, sdkOn);
-      if (req.url === '/m/apply') return send(200, { ticket: 'T-' + b.name });
+      if (req.url === '/m/apply') { applications++; return send(200, { ticket: 'T-' + b.name }); }
       if (b.ticket === 'T-gone') { res.writeHead(404, { 'content-type': 'text/html' }); return res.end('<html>Gone</html>'); }
       if (b.ticket !== 'T-me' && b.ticket !== 'T-no') return send(404, { err: '没有这个申请' });
       if (req.url === '/m/apply/done') { done++; return send(200, { ok: true }); }
@@ -2545,6 +2545,12 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   await new Promise((r) => srv.once('listening', r));
   const url = `http://127.0.0.1:${srv.address().port}/m`, mine = () => reg().profiles.filter((p) => p.api?.baseURL === url);
   await assert.rejects(joinApply({ url: 'ftp://x', name: 'me' }), /https/);
+  const joinFile = path.join(TEST_HOME, '.claude-multi', 'join.json');
+  fs.writeFileSync(joinFile, '[');
+  await assert.rejects(joinApply({ url, name: 'me' }), /join.json/);
+  assert.equal(fs.readFileSync(joinFile, 'utf8'), '[');
+  assert.equal(applications, 0);
+  fs.unlinkSync(joinFile);
   const shown = await joinApply({ url: url + '/', name: 'me', note: 'n' });
   assert.deepEqual(shown.map((j) => [j.url, j.state, 'ticket' in j]), [[url, 'pending', false]]);
   await checkJoins();

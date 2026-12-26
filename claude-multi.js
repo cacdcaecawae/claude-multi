@@ -382,6 +382,7 @@ function joinAccount(j, key) {
 async function joinApply(b) {
   const url = String(b.url ?? '').trim().replace(/\/+$/, '');
   if (!/^https?:\/\/[^\s/]+/.test(url)) throw Error('地址要以 https:// 或 http:// 开头');
+  readJoins(); // fail before creating a remote application, then read again after the network round trip
   const r = await askApply(url, 'apply', { name: b.name, note: b.note });
   if (!r.ticket) throw Error(r.status === 404 ? '这个地址不收申请' : '接入地址没给回执');
   saveJoins([...readJoins().filter((j) => j.url !== url), // one per address: a new one replaces the last

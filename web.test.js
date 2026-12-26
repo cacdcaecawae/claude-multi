@@ -478,7 +478,12 @@ const press = async (key, shift = false) => {
   // 设置 as your avatar: your name's first character (none: the gear); the name in 设置
   state.user = '刘洋'; await evaluate('load()');
   assert.deepEqual(await evaluate("[document.querySelector('#gear .av')?.textContent, document.querySelector('#gear').title]"), ['刘', '刘洋 · 设置']);
-  await evaluate("document.querySelector('#gear').click()");
+  await evaluate(`(() => {
+    const real = window.fetch;
+    window.fetch = (u, o) => u === '/api/join' ? Promise.resolve(Response.json({ err: 'join.json 格式不正确' }, { status: 500 })) : real(u, o);
+    try { document.querySelector('#gear').click(); } finally { window.fetch = real; }
+  })()`);
+  await until("document.querySelector('#toast').textContent.includes('join.json')");
   assert.equal(await evaluate("document.querySelector('#meIn').value"), '刘洋');
   await evaluate('sheetOff()'); delete state.user; await evaluate('load()');
   assert.equal(await evaluate("!!document.querySelector('#gear svg') && !document.querySelector('#gear .av')"), true);

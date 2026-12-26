@@ -2070,7 +2070,10 @@ function openSettings() {
     for (const [k, v] of Object.entries(typed)) { const x = document.getElementById(k); if (x) x.value = v; }
   };
   fetch('/api/island').then((r) => r.json()).then((j) => { island = j.on; draw(); }).catch(() => {});
-  fetch('/api/join').then((r) => r.json()).then((j) => { if (Array.isArray(j)) { joins = j; draw(); } }).catch(() => {}); // asks the gateways first: a moment
+  fetch('/api/join').then((r) => r.json()).then((j) => {
+    if (Array.isArray(j)) { joins = j; draw(); }
+    else if (j?.err) toast(j.err, 8000);
+  }).catch(() => toast('暂时读不到接入申请，请稍后重试'));
   // the name: saved once you leave the box (or Enter), the avatar at once
   $('#sheetIn').onchange = (e) => {
     if (e.target.id !== 'meIn') return;
