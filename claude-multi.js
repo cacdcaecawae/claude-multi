@@ -5256,7 +5256,8 @@ async function web() {
     'GET /api/sdk': (q) => sdk.view(q.get('id') ?? ''),
     'POST /api/sdk/send': (q, b) => {
       const reg = load(), paths = (Array.isArray(b.paths) ? b.paths : []).filter((p) => typeof p === 'string' && p);
-      const { images, files } = sdkParts(paths), text = [String(b.text ?? '').trim(), ...files.map((p) => `附件：${p}`)].filter(Boolean).join('\n');
+      const draft = { text: String(b.text ?? '').trim(), paths };
+      const { images, files } = sdkParts(paths), text = [draft.text, ...files.map((p) => `附件：${p}`)].filter(Boolean).join('\n');
       let p, cwd, fresh = false;
       if (b.id) { // not while a Claude runs it elsewhere, nor while it's renamed, deleted or switched: one writer on a record
         sessCache = null;
@@ -5276,7 +5277,7 @@ async function web() {
       const { configDir } = p;
       if (!configDir || !cwd || !isDir(configDir) || !isDir(cwd)) throw new Error('账号或工作文件夹不存在');
       shareMemory([[configDir, projectFolder(cwd)]]); shareMcp(configDir); // as a Claude started here has them
-      return sdk.send({ id: b.id || null, fresh, accountId: p.id, configDir, cwd, text, images, model: b.model, effort: b.effort });
+      return sdk.send({ id: b.id || null, fresh, accountId: p.id, configDir, cwd, text, images, drafts: [draft], model: b.model, effort: b.effort });
     },
     'POST /api/sdk/stop': (q, b) => sdk.stop(String(b.id ?? '')),
     'POST /api/sdk/answer': (q, b) => sdk.answer({ id: String(b.id ?? ''), n: b.n, allow: !!b.allow, answers: b.answers, text: b.text }),

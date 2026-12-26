@@ -32,7 +32,7 @@ let oaiHold = null; // a promise: GPT 聊天's send answered only once it settle
 let oaiSame = 0; // GPT 聊天 asked with the version it has (oai.v): answered "unchanged", counted
 let stateHold = null, stateHeld = false; // a promise: the next /api/state answered once it settles, with the state as it was when asked (held: it came)
 // an API 额度 one as the service has it (/api/sdk), and what the page sent it: messages, answers, 停止
-let rejectAnswer = false, sdkState = { busy: false }; const sdkPosts = [];
+let stopResult, rejectAnswer = false, sdkState = { busy: false }; const sdkPosts = [];
 const cmdAsks = []; // whose commands / asked for, in turn
 const CMDS = [{ name: 'usage', desc: 'Show usage', hint: '' }, { name: 'usage-credits', desc: 'Credits', hint: '' }, { name: 'clear', desc: 'Start anew', hint: '[name]' }, { name: 'status', desc: 'Status', hint: '' }];
 dirs['D:\\figs'] = { path: 'D:\\figs', up: 'D:\\', dirs: ['D:\\figs\\old'], files: ['图7.pptx', 'a.png', 'x.exe'] };
@@ -68,7 +68,7 @@ const server = http.createServer((req, res) => {
         res.writeHead(409, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ err: '它问的已经变了' }));
       }
       if (url.pathname === '/api/sdk/send') sdkState = { busy: true, since: Date.now(), note: '正在启动', model: JSON.parse(b).model };
-      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(url.pathname === '/api/sdk/send' ? { id: 'S1' } : {}));
+      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(url.pathname === '/api/sdk/send' ? { id: 'S1' } : url.pathname === '/api/sdk/stop' ? stopResult ?? {} : {}));
     });
   }
   if (url.pathname === '/api/term') {
@@ -401,6 +401,31 @@ const press = async (key, shift = false) => {
   assert.deepEqual(sdkPosts.shift(), ['stop', { id: 'S1' }]);
   sdkState = { busy: false };
   await until("document.querySelector('.pane.on .send textarea').value === '再试一次' && !document.querySelector('.pane.on .live .hm.user')");
+  // Three sends before the SDK is ready. Only stop's drained messages should be restored.
+  const drafts = [];
+  for (const word of ['first', 'again', 'again']) {
+    await evaluate("(() => { const t=document.querySelector('.pane.on .send textarea');t.value=" + JSON.stringify(word) + ";t.dispatchEvent(new Event('input')); })()");
+    if (drafts.length === 1) await evaluate("focusG.active.attach([new File(['abc'], 'one.txt'), new File(['abc'], 'two.txt')])");
+    await evaluate("document.querySelector('.pane.on .go').click()");
+    await until("document.querySelector('.pane.on .go').dataset.m === 'stop' && document.querySelector('.pane.on .send textarea').value === ''");
+    const [op, { text, paths }] = sdkPosts.shift();
+    assert.equal(op, 'send');
+    drafts.push({ text, paths });
+  }
+  assert.deepEqual(drafts[1].paths, ['C:/uploads/one.txt', 'C:/uploads/two.txt']);
+  stopResult = { unsent: drafts };
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  await until("document.querySelector('.pane.on .send textarea').value === 'first\\nagain\\nagain' && document.querySelectorAll('.pane.on .send .att').length === 2");
+  assert.equal(sdkPosts.shift()[0], 'stop');
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  await until("document.querySelector('.pane.on .go').dataset.m === 'stop'");
+  assert.deepEqual(sdkPosts.shift()[1].paths, drafts[1].paths);
+  stopResult = { unsent: [] };
+  await evaluate("document.querySelector('.pane.on .go').click()");
+  for (let i = 0; i < 100 && !sdkPosts.length; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(sdkPosts.shift()[0], 'stop');
+  assert.equal(await evaluate("document.querySelector('.pane.on .send textarea').value"), '');
+  stopResult = undefined;
   await evaluate('closeConv(focusG.active)'); histFeed = null; historyId = 'A'; sdkState = { busy: false }; delete state.usage.accounts[0].api;
   console.log('browser API 额度 ok');
   // a folder's ＋ and a conversation's ⋯ 新对话 on an API account: Claude, then Claude Code or API 额度 (a second sheet);

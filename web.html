@@ -3859,16 +3859,30 @@ function makeSdk(body, title) {
       return false;
     } finally { sending = false; if (going) { going = ''; grow(); } goMode(); drawLive(); }
   }
-  // 停止: what it hasn't taken in yet goes with it, so it comes back to the box (its words: a picture with it is gone), as
-  // a Claude one's does: one sent into its answer, and the one that started it while it's still starting (the SDK being
-  // installed, claude not up: it never had it)
+  // The transcript queue and the SDK's unread input are disjoint. Two identical sends are two drafts.
   async function stop() {
-    const words = sent && (sentQ || st.note === '正在启动') ? sent.replace(/^附件：.*$/gm, '').trim() : '', flat = (s) => s.replace(/\s+/g, '');
-    const back = [...queued.map((x) => x.text), ...(st.later ?? [])];
-    if (words && !back.some((t) => flat(t.replace(/^附件：.*$/gm, '')) === flat(words))) back.unshift(words);
-    try { await post('/api/sdk/stop', { id: c.id }); } catch (e) { toast(e.message, 4000); return readState(); }
-    if (back.length) {
-      line.value = [...back, line.value.trim()].filter(Boolean).join('\n'); queued = []; sent = ''; grow(); goMode();
+    if (sending) return;
+    sending = true;
+    const back = queued.map((x) => x.text);
+    let r;
+    try { r = await post('/api/sdk/stop', { id: c.id }); }
+    catch (e) { toast(e.message, 4000); return readState(); }
+    finally { sending = false; }
+    const files = [];
+    if (Array.isArray(r.unsent)) {
+      for (const d of r.unsent) {
+        if (d.text) back.push(d.text);
+        for (const p of d.paths) files.push({ file: true, name: base(p).replace(/^\d{8}T\d{6}-[0-9a-f]{6}-/, ''), up: Promise.resolve(p) });
+      }
+    } else { // an older service
+      const words = sent && (sentQ || st.note === '正在启动') ? sent.replace(/^附件：.*$/gm, '').trim() : '', flat = (s) => s.replace(/\s+/g, '');
+      back.push(...(st.later ?? []));
+      if (words && !back.some((t) => flat(t.replace(/^附件：.*$/gm, '')) === flat(words))) back.unshift(words);
+    }
+    queued = []; sent = '';
+    if (back.length || files.length) {
+      line.value = [...back, line.value.trim()].filter(Boolean).join('\n');
+      atts = [...files, ...atts]; grow(); drawAtts();
       toast('已停止，消息放回了输入框', 2000);
     }
     await readState(); load();

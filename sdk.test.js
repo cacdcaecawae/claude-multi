@@ -77,7 +77,8 @@ test('插入: one sent while it answers goes into its input (priority next, your
   // 停止 with one waiting here: it doesn't go; one sent while it stops is refused
   gates[2]();
   await until(() => gates.length === 4);
-  s.send({ id, text: '不要了' }); s.stop(id);
+  s.send({ id, text: '不要了' });
+  assert.deepEqual(s.stop(id), { unsent: [{ text: '不要了', paths: [] }] });
   assert.throws(() => s.send({ id, text: '还要' }), /正在停止/);
   gates[3]();
   await until(() => !s.view(id).busy);
@@ -124,6 +125,38 @@ test('停止 while the SDK is still being installed: the turn ends at once, no e
   done(); s.send({ id, fresh: true, text: 'hi' });
   await until(() => !s.view(id).busy);
   assert.equal(s.view(id).err, '');
+});
+
+test('stop recovers unread drafts and attachment paths once, preserving duplicates and order', async () => {
+  let install;
+  const s = createSdk({ lib: () => new Promise((ok) => { install = ok; }), exe: 'stub', envOf: () => ({}) });
+  const { id } = s.send({ text: 'first' });
+  const draft = { text: 'same', paths: ['a.png', 'b.txt'] };
+  s.send({ id, text: 'same\n附件：b.txt', drafts: [draft] });
+  s.send({ id, text: 'same' });
+  assert.deepEqual(s.stop(id).unsent, [{ text: 'first', paths: [] }, draft, { text: 'same', paths: [] }]);
+  assert.deepEqual(s.stop(id).unsent, []);
+  install(await fakeLib(() => [INIT, OK]).lib());
+  await until(() => !s.busy(id));
+});
+
+test('stop excludes input already consumed by the SDK', async () => {
+  let release, ended;
+  const wait = new Promise((ok) => { release = ok; });
+  const s = createSdk({ exe: 'stub', envOf: () => ({}), lib: async () => ({
+    async *query({ prompt }) {
+      const q = prompt[Symbol.asyncIterator]();
+      await q.next(); yield INIT;
+      await wait;
+      ended = (await q.next()).done;
+    }
+  }) });
+  const { id } = s.send({ text: 'consumed' });
+  await until(() => !s.view(id).note);
+  s.send({ id, text: 'pending' });
+  assert.deepEqual(s.stop(id).unsent, [{ text: 'pending', paths: [] }]);
+  release(); await until(() => !s.busy(id));
+  assert.equal(ended, true);
 });
 
 test('a permission: shown with what it would run; allowed as asked, or turned down with the words typed; nothing waiting: refused', async () => {
@@ -207,7 +240,7 @@ test('停止: its claude (started here, as the SDK asks) ended first, then the q
   assert.deepEqual([killed, calls[0].options.abortController.signal.aborted, s.view(id).ask?.tool], [[4242], false, 'Bash']); // the question still waits while its claude ends
   await until(() => !s.view(id).busy);
   assert.deepEqual([order, got, s.view(id).err, s.view(id).ask], [['killed', 'exit', 'answered'], [{ behavior: 'deny', message: 'The user stopped this.' }], '', null]);
-  assert.deepEqual(s.stop('nobody'), {});
+  assert.deepEqual(s.stop('nobody'), { unsent: [] });
 });
 
 test('a turn that failed says why; an SDK that won\'t load too', async () => {
