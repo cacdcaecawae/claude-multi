@@ -2286,9 +2286,10 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
     const { oaiPoll, oaiStop } = require('./claude-multi'), mode = { id, mode: 'standard', effort: 'low' };
     fs.writeFileSync(path.join(root, 'island-off'), '');
     let result = { status: 'completed', id: 'resp_1', output: [{ type: 'message', content: [{ text: '好了' }] }] }, status = 200;
-    let hold;
+    let hold, conflict;
     globalThis.fetch = async (u, opts) => {
       if (!String(u).startsWith('https://api.openai.com/')) return real(u, opts);
+      if (conflict && String(u).endsWith('/cancel')) return new Response('{}', { status: conflict });
       if (opts.method === 'GET' && hold) await hold;
       if (result === 'offline') throw Error('offline');
       if (result === 'truncated') return new Response('{', { status: 200 });
@@ -2305,17 +2306,25 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
       assert.match(chat.msgs.at(-1).text, code === 404 ? /404/ : /limit/);
     }
     status = 200;
-    for (const invalid of ['truncated', {}]) {
+    for (const invalid of ['truncated', {}, { id: '  ' }, { id: 'x/y' }]) {
       result = invalid;
       const old = oaiRead(id);
       await assert.rejects(oaiSend({ ...mode, text: '待确认' }), /不完整|任务编号/);
       assert.deepEqual(oaiRead(id), old);
     }
-    result = { id: 'resp_done' }; await oaiSend({ ...mode, text: '恰好完成' });
-    result = { id: 'resp_done', status: 'completed', output: [{ type: 'message', content: [{ text: '刚完成的回复' }] }] };
-    await oaiStop(id); assert.equal(oaiRead(id).msgs.at(-1).text, '刚完成的回复');
-    status = 200; result = { id: 'resp_3' }; await oaiSend({ ...mode, text: '停止测试' });
-    for (const bad of ['offline', 'truncated', {}, { status: 'cancelled' }, { id: 'resp_3', status: 'in_progress' }, { id: 'wrong', status: 'cancelled' }]) {
+    for (conflict of [null, 400, 409]) {
+      result = { id: 'resp_done' }; await oaiSend({ ...mode, text: '恰好完成' });
+      result = { id: 'resp_done', status: 'completed', output: [{ type: 'message', content: [{ text: '刚完成的回复' }] }] };
+      await oaiStop(id);
+      assert.equal(oaiRead(id).msgs.at(-1).text, '刚完成的回复');
+      assert.equal(oaiRead(id).resp, 'resp_done');
+    }
+    conflict = null;
+    status = 200; result = { id: 'resp_3' };
+    const creating = oaiSend({ ...mode, text: '停止测试' });
+    await assert.rejects(oaiStop(id), /正在发送/);
+    await creating;
+    for (const bad of ['offline', 'truncated', {}, { status: 'cancelled' }, { id: 'resp_3', status: 'in_progress' }, { id: 'resp_3', status: 'completed' }, { id: 'wrong', status: 'cancelled' }]) {
       result = bad;
       await assert.rejects(oaiStop(id), /还不能确认/);
       await assert.rejects(require('./claude-multi').oaiDelete(id, () => assert.fail('uncertain cancellation must not delete')), /还不能确认/);

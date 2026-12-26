@@ -2075,7 +2075,7 @@ async function oaiSend(b) {
     // ponytail: a chat whose last answer OpenAI no longer keeps (30 days) can't go on; sending its messages again would
     const r = await oaiApi('responses', { model: OAI_MODEL, reasoning: opts, tools: [{ type: 'web_search' }], input: [{ role: 'user', content: oaiInput(text, ups) }],
       previous_response_id: old?.resp ?? undefined, background: true, store: true, truncation: 'auto' }); // a chat grown past its window: its oldest dropped there, not this message refused
-    if (typeof r.id !== 'string' || !r.id.trim()) throw new Error('没有收到 GPT 的任务编号，暂时无法确认是否发出');
+    if (typeof r.id !== 'string' || !/^[\w-]+$/.test(r.id)) throw new Error('没有收到 GPT 的任务编号，暂时无法确认是否发出');
     const c = old ? oaiRead(id) : { id, title: (text.split('\n')[0] || oaiName(ups[0])).slice(0, 40), msgs: [], resp: null }, now = Date.now();
     // its files into the chat's folder; one that won't go (sent twice in one message, held open) stays where it was: the
     // answer is under way at OpenAI, paid for, and must be kept
@@ -2090,7 +2090,8 @@ async function oaiSend(b) {
 }
 // the web service, every few seconds: each answer pending asked after; one done goes into its chat, and a note out (the
 // page's dot, the island, the phones). A failed one is said there, the chat going on from the answer before it.
-const oaiFinished = (r) => ['completed', 'incomplete', 'cancelled', 'failed'].includes(r?.status);
+const oaiFinished = (r) => r?.status === 'completed' ? Array.isArray(r.output)
+  : ['incomplete', 'cancelled', 'failed'].includes(r?.status) && (r.output == null || Array.isArray(r.output));
 function oaiFinish(c, r) {
   const now = Date.now(), text = oaiText(r), ok = r.status === 'completed' && !!text;
   if (r.status === 'cancelled') c.msgs.push({ role: 'note', text: '已停止，这一条不算进对话', at: now });
@@ -2135,6 +2136,7 @@ async function oaiPoll() {
 }
 async function oaiStop(id) {
   const c = oaiRead(id);
+  if (oaiSending.has(id)) throw new Error('消息正在发送，稍后再试');
   if (!c.pending) return {};
   const r = await oaiCancel(c.pending), now = oaiRead(id);
   if (now.pending === c.pending) oaiFinish(now, r);
