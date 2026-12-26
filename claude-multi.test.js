@@ -1546,16 +1546,20 @@ if (SESSION0) {
   await assert.rejects(opened({ key: 'B', pid: 22, gone: true }));
   assert.equal((await opened({ key: 'B', pid: 22 })).pid, 22);
   let pid = null, binding = null, written = null, looked = 0;
-  const chatNew = vm.runInNewContext(fn(js, 'chatNew') + ';chatNew;', {
+  const chatNew = vm.runInNewContext(['pasteEnter', 'typeIn', 'chatNew'].map((name) => fn(js, name)).join('\n') + ';chatNew;', {
     path, isDir: () => true, HOME: 'home',
     sameDir: (a, b) => a === b, inLive: () => false, load: () => ({ profiles: [{ configDir: 'acct' }] }), shareTrust() {},
-    webPost: async () => ({ key: 'B', pid }), untilReady: async () => {}, blog() {}, console: { log() {} },
+    webPost: async (p, b) => {
+      if (p === '/api/ticket') binding = b.conv;
+      if (p === '/api/input' && b.give) written = [b.key, b.id];
+      return { key: 'B', pid };
+    }, untilReady: async () => {}, blog() {}, console: { log() {} },
     waitLive: async (match) => { looked++; return [{ pid: 11, sessionId: 'A' }, { pid: 22, sessionId: 'B' }].find(match); },
-    typeIn: async (key, live) => { written = [key, live.sessionId]; return true; }
+    sleep: async () => {}, statusOf: () => 'busy'
   });
-  await assert.rejects(chatNew('project', 'task', 1, (id) => { binding = id; }), /PID/);
+  await assert.rejects(chatNew('project', 'task', 1, { id: 1, n: 1 }), /PID/);
   assert.equal(looked, 0); assert.equal(binding, null); assert.equal(written, null);
-  pid = 22; await chatNew('project', 'task', 1, (id) => { binding = id; });
+  pid = 22; await chatNew('project', 'task', 1, { id: 1, n: 1 });
   assert.equal(binding, 'B'); assert.deepEqual(written, ['B', 'B']);
 
   // Existing streams lose access on key rotation, and the close handler releases the client and heartbeat.
@@ -1637,6 +1641,55 @@ if (SESSION0) {
   // A Writable can fail after write() returns. The API must await its callback, for both GPT and Claude mirrors.
   const { CODEX_END } = require('./claude-multi');
   const terms = new Map(), inputApi = vm.runInNewContext(api('input', 'resize'), { terms, sleep: async () => {}, codexKeys: require('./claude-multi').codexKeys, CODEX_END, gemKeys: require('./claude-multi').gemKeys });
+
+  // Rejected before writing, partial delivery, and a worker reporting before it has a conversation id.
+  {
+    const { ticketOp, stageOf, notesInto } = require('./claude-multi'), all = [], news = new Set(), writes = [];
+    const worker = { kind: 'pty', typed: Date.now(), proc: { write: (d) => writes.push(d) } };
+    terms.set('worker', worker);
+    let at = 1000, interrupt = false;
+    const ctx = {
+      terms, editTickets: (fn) => fn(all), ticketOp: (list, b) => ticketOp(list, b, at), notesInto, seenTo: 1500,
+      allNotes: () => [{ id: 'new', at: 900, kind: 'done' }, { id: 'new', at: 1300, kind: 'done' }],
+      wordsOf: () => 'done', anyChat: () => ({}), tries: new Map(), replies: new Map(), toTell: news
+    };
+    const input = vm.runInNewContext(api('input', 'resize'), ctx);
+    const ticket = vm.runInNewContext(api('ticket', 'push/sub'), ctx);
+    const t = ticket(null, { op: 'new', name: 'task', ask: 'test' });
+    const paste = vm.runInNewContext(fn(js, 'pasteEnter') + ';pasteEnter;', {
+      sleep: async () => { if (interrupt) worker.typed = Date.now(); },
+      webPost: async (p, b) => {
+        if (p === '/api/input') return input(null, b);
+        if (p === '/api/ticket') return ticket(null, b);
+        assert.match(p, /^\/api\/history/);
+        at = 1200;
+        assert.throws(() => ticket(null, { op: 'report', id: '1-1', k: '做完', text: 'stale' }), /改派/);
+        ticket(null, { op: 'report', id: '1-2', k: '做完', text: 'early' });
+        at = 2000;
+        return { id: 'new' };
+      }
+    });
+    const first = () => paste('worker', 'task', 'old', { id: t.id, n: 1 });
+    await assert.rejects(first(), /两分钟/);
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
+    worker.typed = 0;
+    const writer = worker.proc.write;
+    worker.proc.write = () => { throw Error('closed'); };
+    await assert.rejects(first(), /closed/);
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
+    worker.proc.write = writer; interrupt = true;
+    await assert.rejects(first(), /两分钟/);
+    assert.equal(stageOf(t)[0], '待核实');
+    worker.typed = 0; interrupt = false;
+    await assert.rejects(first(), /核实/);
+    assert.throws(() => ticket(null, { op: 'confirm', id: t.id, conv: 'wrong' }), /核实/);
+    ticket(null, { op: 'confirm', id: t.id, conv: 'old' });
+    assert.deepEqual([t.n, t.conv, writes.length], [1, 'old', 1]);
+    await paste('worker', 'another', null, { id: t.id, n: 2 });
+    assert.deepEqual([t.n, t.conv, t.sending, [...news]], [2, 'new', undefined, [1]]);
+    assert.deepEqual(t.ev.slice(1).map((e) => [e.k, e.at]), [['give', 1000], ['做完', 1200], ['stop', 1300]]);
+    assert.deepEqual(stageOf(t), ['等你验收', 'you', 'early']);
+  }
   // a Gemini this service runs: × as a key carrying it; one in a terminal window (console-bridge.ps1 types each character
   // as a key already) and a Claude one as sent
   const typedIn = {};

@@ -2442,13 +2442,23 @@ async function untilReady(live, ms = 600000) {
   }
 }
 // as the page sends a message: pasted in one piece, then Enter; whether it got to work
-async function pasteEnter(key, text, id) {
-  await webPost('/api/input', { key, id, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
+async function pasteEnter(key, text, id, give) {
+  await webPost('/api/input', { key, id, give, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
   await sleep(400);
   await webPost('/api/input', { key, id, by: 'butler', data: '\r' });
+  if (!id) { // Codex and agy create the conversation with the first message
+    for (let k = 0; k < 30; k++, await sleep(1000)) {
+      id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id;
+      if (id) break;
+    }
+    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
+  }
+  if (give) await webPost('/api/ticket', { ...give, op: 'give', conv: id });
+  return id;
 }
-async function typeIn(key, live, text) {
-  await pasteEnter(key, text);
+async function typeIn(key, live, text, give) {
+  if (!live.sessionId) throw new Error('没有取得对话编号，没有发');
+  await pasteEnter(key, text, live.sessionId, give);
   for (let k = 0; k < 20; k++, await sleep(1000)) if (['busy', 'shell'].includes(statusOf(live))) return true;
   return false;
 }
@@ -2541,7 +2551,7 @@ async function chatWait(ref, until, note) {
     if (s) await chatLook(s.id);
   } finally { fs.rmSync(wf, { force: true }); }
 }
-async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode and effort
+async function chatSay(ref, text, give, ask) { // ask: a GPT 聊天 one's mode and effort
   if (!text) throw new Error('要说什么？');
   const s = findChat(ref), t0 = Date.now();
   if (s.oai) return oaiSay(s, text, ask);
@@ -2551,8 +2561,7 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
     const { key, pid } = await webPost('/api/open', { id: s.id, gem: true, cols: 120, rows: 40 }); // pid: just started for it
     if (pid && !(await gemBox(key))) throw new Error(`「${s.title}」的 agy 没能准备好，没有发。请用户在网页上打开它看看`);
     await gemUntilReady(s, key);
-    await before?.(s.id);
-    await pasteEnter(key, text);
+    await pasteEnter(key, text, s.id, give);
     const went = await gemWent(s.id, text);
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但还没看到它收下，稍后用 chat look 看看。`);
@@ -2563,8 +2572,7 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
     const stuck = codexBlocked(await screenRows(key, { max: 20000, still: 1500 }));
     if (stuck != null) throw new Error(`「${s.title}」的 GPT 停在它自己的一个问题上（${stuck}），没有发。请用户在网页上打开它，切到「终端」回答一次`);
     await gptUntilReady(s);
-    await before?.(s.id);
-    await pasteEnter(key, text, s.id);
+    await pasteEnter(key, text, s.id, give);
     const went = await gptWent(s.home, s.id, text);
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但还没看到它收下，稍后用 chat look 看看。`);
@@ -2575,8 +2583,7 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
   const live = await waitLive((j) => j.sessionId === s.id || j.pid === run || (!run && sameDir(j.cwd, s.cwd) && j.startedAt >= t0 - 5000), 60000);
   if (!live) throw new Error('它没能启动起来');
   await untilReady(live);
-  await before?.(s.id); // ticket give: bound first, so its first turn ending is seen
-  const went = await typeIn(key, live, text);
+  const went = await typeIn(key, live, text, give);
   blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
   console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但它还没动，稍后用 chat look 看看。`);
   return { id: s.id, title: s.title };
@@ -2618,7 +2625,7 @@ function gemTrust(dir, home = GEMINI_HOME) {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, JSON.stringify({ ...s, trustedWorkspaces: [...have, path.resolve(dir)] }, null, 2) + '\n');
 }
-async function chatNew(dir, text, n, before, gpt = false, gem = false) {
+async function chatNew(dir, text, n, give, gpt = false, gem = false) {
   dir = path.resolve(dir ?? '');
   if (!isDir(dir)) throw new Error(`没有这个文件夹：${dir}`);
   if (sameDir(dir, HOME)) throw new Error('主文件夹 Claude 每次都要问是否信任，换一个具体的文件夹');
@@ -2630,11 +2637,7 @@ async function chatNew(dir, text, n, before, gpt = false, gem = false) {
     if (!all[n - 1]) throw new Error(`没有 Gemini 账号 A${n}（用户要先运行 claude-multi new gemini 加一个）`);
     const { key } = await webPost('/api/open', { dir, acct: n, accountId: all[n - 1].id, gem: true, cols: 120, rows: 40 });
     if (!(await gemBox(key))) throw new Error(`Gemini 账号 A${n} 的 agy 没能准备好，请用户在网页上新开一个 Gemini 对话看看`);
-    await pasteEnter(key, text);
-    let id = null; // its conversation once agy made it with the first message (the service finds it a few seconds on)
-    for (let k = 0; k < 30 && !id; k++, await sleep(1000)) id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id ?? null;
-    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
-    await before?.(id);
+    const id = await pasteEnter(key, text, null, give);
     blog(`新开了对话（${path.basename(dir)}，Gemini 账号 A${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, id);
     console.log(`已在 Gemini 账号 A${n} 新建对话，编号 ${id}（文件夹 ${dir}）。第一句已发出。`);
     return { id, title: '' };
@@ -2649,13 +2652,7 @@ async function chatNew(dir, text, n, before, gpt = false, gem = false) {
       for (let k = 0; k < 2; k++) { await webPost('/api/input', { key, by: 'butler', data: '\x03' }); await sleep(600); }
       throw new Error(`GPT 账号 G${n} 的 Codex 一启动就停在它自己的一个问题上（${stuck}），没有开成对话。请用户在网页上新开一个 GPT 对话（这个账号），切到「终端」回答一次，以后就不会再问`);
     }
-    await pasteEnter(key, text);
-    // Codex makes its thread with the first message: its id (which a ticket is bound to: before) once it's typed, a second
-    // or two into its turn, before that turn can end
-    let id = null;
-    for (let k = 0; k < 30 && !id; k++, await sleep(1000)) id = (await webPost(`/api/history?key=${encodeURIComponent(key)}`, null, 'GET')).id ?? null;
-    if (!id) throw new Error('第一句已发出，但没找到它的对话编号：稍后用 chat look 按标题找它');
-    await before?.(id);
+    const id = await pasteEnter(key, text, null, give);
     blog(`新开了对话（${path.basename(dir)}，GPT 账号 G${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, id);
     console.log(`已在 GPT 账号 G${n} 新建对话，编号 ${id}（文件夹 ${dir}）。第一句已发出。`);
     return { id, title: '' };
@@ -2671,8 +2668,7 @@ async function chatNew(dir, text, n, before, gpt = false, gem = false) {
   const live = await waitLive((j) => j.pid === pid, 60000);
   if (!live) throw new Error('它没能启动起来');
   await untilReady(live, 60000);
-  await before?.(live.sessionId);
-  const went = await typeIn(key, live, text);
+  const went = await typeIn(key, live, text, give);
   blog(`新开了对话（${path.basename(dir)}，账号 ${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, live.sessionId);
   console.log(`已在账号 ${n} 新建对话，编号 ${live.sessionId}（文件夹 ${dir}）。${went ? '第一句已发出，它开始干活了。' : '第一句已发出，但它还没动，稍后用 chat look 看看。'}`);
   return { id: live.sessionId, title: '' };
@@ -2707,6 +2703,7 @@ async function ticket([sub, ...a]) {
       const t = (await webPost('/api/tickets', null, 'GET')).find((x) => x.id === Number(id));
       if (!t) throw new Error(`没有工单 #${id}`);
       if (t.end) throw new Error(`工单 #${t.id} 已经结束了`);
+      if (t.sending) throw new Error(t.stage[2]);
       if (!where || !text) throw new Error('用法：ticket give <工单号> <文件夹 或 对话> <交代>');
       const no = `${t.id}-${(t.n ?? 0) + 1}`; // this give's number, which its reports carry
       const brief = `${text}\n\n（这是管家派的工单 #${t.id}「${t.name}」。用户的原话：${t.ask}${t.done ? `\n做到什么算完：${t.done}` : ''}${t.limits ? `\n约束：${t.limits}` : ''}`
@@ -2716,9 +2713,15 @@ async function ticket([sub, ...a]) {
       const dir = fs.existsSync(where) && fs.statSync(where).isDirectory();
       if (!dir && findChat(where).oai) throw new Error('GPT 聊天只能问问题，不能在电脑上干活，不派工单：要问它就用 chat say');
       if (inLive(dir ? where : findChat(where).cwd)) throw new Error(LIVE_NO);
-      const bind = (conv) => webPost('/api/ticket', { op: 'give', id: t.id, n: (t.n ?? 0) + 1, conv, title: dir ? path.basename(path.resolve(where)) : findChat(conv).title });
-      const c = dir ? await chatNew(where, brief, n, bind, gpt, gem) : await chatSay(where, brief, bind); // to a GPT or Gemini one going already: it is one
+      const give = { id: t.id, n: (t.n ?? 0) + 1, title: dir ? path.basename(path.resolve(where)) : findChat(where).title };
+      const c = dir ? await chatNew(where, brief, n, give, gpt, gem) : await chatSay(where, brief, give);
       console.log(`工单 #${t.id} 已交给${dir ? '新开的对话' : `「${c.title}」`}（编号 ${c.id}）。它停下时你会收到通知。`);
+    } else if (sub === 'confirm') { // after verifying a partial send, link its worker without retyping the brief
+      if (!a[0] || !a[1]) throw new Error('用法：ticket confirm <工单号> <已收到交代的对话>');
+      const s = findChat(a[1]);
+      if (s.oai) throw new Error('GPT 聊天不能接工单');
+      const t = await webPost('/api/ticket', { op: 'confirm', id: a[0], conv: s.id, title: s.title });
+      console.log(`工单 #${t.id} 已关联对话 ${s.id}，没有重发。`);
     } else if (sub === 'end') {
       const [id, how, ...rest] = a, text = rest.join(' ');
       if (!['done', 'stop'].includes(how)) throw new Error('用法：ticket end <工单号> done|stop [一句话]');
@@ -2729,7 +2732,7 @@ async function ticket([sub, ...a]) {
       const all = await webPost('/api/tickets', null, 'GET');
       if (!all.length) return console.log('还没有工单。');
       for (const t of all) console.log(`#${t.id} ${t.name} · ${st(t)}${t.end ? '' : `\n   对话：${t.conv ? `${t.convTitle || '（还没标题）'}（编号 ${t.conv}）` : '还没派'}\n   原话：${t.ask}${t.done ? `\n   做到什么算完：${t.done}` : ''}${t.limits ? `\n   约束：${t.limits}` : ''}`}\n`);
-    } else console.log('claude-multi ticket [list] | new <名字> --ask <用户原话> [--done <做到什么算完>] [--limits <约束>] [--inferred] | give <工单号> <文件夹 或 对话> <交代> [--acct N] [--gpt] [--gemini] | end <工单号> done|stop [一句话]');
+    } else console.log('claude-multi ticket [list] | new <名字> --ask <用户原话> [--done <做到什么算完>] [--limits <约束>] [--inferred] | give <工单号> <文件夹 或 对话> <交代> [--acct N] [--gpt] [--gemini] | confirm <工单号> <已收到交代的对话> | end <工单号> done|stop [一句话]');
   } catch (e) { process.exitCode = 1; console.log(e.message === 'fetch failed' ? '连不上网页服务，它在运行吗？' : e.message); }
 }
 // claude-multi report N <word> <一句话> / ask N <问题>: a worker telling the 管家 how its ticket stands
@@ -3228,7 +3231,10 @@ function ticketOp(all, b, now = Date.now()) {
   const [tid, gn] = String(b.id ?? '').split('-'), t = b.op === 'new' ? null : all.find((x) => x.id === Number(tid));
   if (b.op !== 'new' && !t) throw new Error(`没有工单 #${b.id}`);
   if (t?.end) throw new Error(`工单 #${t.id} 已经结束了`);
-  const add = (k, text) => { (t.ev ??= []).push({ at: now, k, text: String(text ?? '') }); t.ev.splice(0, Math.max(0, t.ev.length - 60)); };
+  const add = (k, text, at = now, ev = t.ev ??= []) => {
+    ev.push({ at, k, text: String(text ?? '') });
+    ev.splice(0, Math.max(0, ev.length - 60));
+  };
   if (b.op === 'new') {
     if (!b.name || !b.ask) throw new Error('工单要有名字（ticket new 后面那段）和用户的原话（--ask）');
     const n = { id: Math.max(0, ...all.map((x) => x.id)) + 1, name: String(b.name), at: now, ask: String(b.ask), done: String(b.done ?? ''),
@@ -3236,22 +3242,31 @@ function ticketOp(all, b, now = Date.now()) {
     all.push(n);
     return n;
   }
-  if (b.op === 'give') {
-    if (!b.conv) throw new Error('要派给哪个对话？');
-    const other = all.find((x) => x !== t && !x.end && x.conv === String(b.conv)); // its turns couldn't be told apart
+  if (['reserve', 'give', 'confirm'].includes(b.op)) {
+    const conv = b.conv ? String(b.conv) : null, pending = t.sending, n = (t.n ?? 0) + 1;
+    if (!conv && b.op !== 'reserve') throw new Error('要派给哪个对话？');
+    if (b.op === 'confirm' && !pending) throw new Error('没有需要核实的派发');
+    if (pending && (b.op === 'reserve' || (pending.conv && pending.conv !== conv))) throw new Error('工单派发中，先核实收件对话');
+    const other = conv && all.find((x) => x !== t && !x.end && (x.conv === conv || x.sending?.conv === conv));
     if (other) throw new Error(`这个对话已经在做工单 #${other.id}「${other.name}」，先结束它（ticket end），或者换一个对话`);
-    // already on it: the number stays (its worker's reports carry it); more to say goes by chat say
-    if (String(b.conv) === t.conv) throw new Error(`工单 #${t.id} 已经在这个对话上了，补充说明用 chat say`);
-    if (b.n != null && Number(b.n) !== (t.n ?? 0) + 1) throw new Error(`工单 #${t.id} 刚被改派过，再用 ticket 看一下`); // its brief has that number
-    t.conv = String(b.conv); t.n = (t.n ?? 0) + 1; add('give', b.title || b.conv);
+    if (conv && conv === t.conv) throw new Error(`工单 #${t.id} 已经在这个对话上了，补充说明用 chat say`);
+    if (b.n != null && Number(b.n) !== n) throw new Error(`工单 #${t.id} 刚被改派过，再用 ticket 看一下`);
+    if (b.op === 'reserve') {
+      t.sending = { n, at: now, conv, ev: [] }; // a new GPT or Gemini conversation has no id until the first message
+      return t;
+    }
+    t.conv = conv; t.n = n;
+    add('give', b.title || conv, pending?.at);
+    for (const e of pending?.ev ?? []) add(e.k, e.text, e.at);
+    delete t.sending;
     return t;
   }
   if (b.op === 'report') {
     if (b.k !== 'ask' && !REPORT_WORDS.includes(b.k)) throw new Error(`报告只能是：${REPORT_WORDS.join('、')}`);
     if (!String(b.text ?? '').trim()) throw new Error(b.k === 'ask' ? '要问什么？' : '写一句话说明');
     // from the conversation it's given to now: one it was taken from may still be running, and report late
-    if (Number(gn) !== t.n) throw new Error(`工单 #${t.id} 已经改派给别的对话了，你这边的结果不算数，停下就行`);
-    add(b.k, b.text);
+    if (Number(gn) !== (t.sending?.n ?? t.n)) throw new Error(`工单 #${t.id} 已经改派给别的对话了，你这边的结果不算数，停下就行`);
+    add(b.k, b.text, now, t.sending?.ev);
     return t;
   }
   if (b.op === 'end') { t.end = { at: now, how: b.how === 'stop' ? 'stop' : 'done', text: String(b.text ?? '') }; return t; }
@@ -3263,6 +3278,7 @@ function ticketOp(all, b, now = Date.now()) {
 const STAGE_ORDER = ['you', 'stuck', 'ask', 'idle', 'queue', 'work', 'end'];
 function stageOf(t, s) {
   if (t.end) return [t.end.how === 'stop' ? '已停' : '完成', 'end', t.end.text];
+  if (t.sending) return ['待核实', 'stuck', `先确认${t.sending.conv || '新对话'}是否收到交代，收到后用 ticket confirm ${t.id} <对话编号> 关联，别重复发`];
   if (!t.conv) return t.inferred ? ['建议', 'you', '管家自己提的，你同意了才开工'] : ['没派人', 'queue', ''];
   if (s?.busy) return ['在做', 'work', ''];
   if (s?.wait) return ['等确认', 'ask', '它停在一个确认或选择题上'];
@@ -4901,7 +4917,7 @@ async function web() {
   const editTickets = (fn) => { const all = readTickets(), r = fn(all); writeWhole(TICKETS, JSON.stringify(all, null, 1)); return r; };
   const editProjects = (fn) => { const all = readProjects(), r = fn(all); writeWhole(PROJECTS, JSON.stringify(all, null, 1)); return r; };
   const ticketsNow = (list = [...sessions(), ...gptSessions(), ...gemSessions()]) => { // a ticket's conversation: Claude's, GPT's or Gemini's
-    const all = readTickets().map((t) => { const s = list.find((x) => x.id === t.conv); return { ...t, ev: undefined, stage: stageOf(t, s), convTitle: s?.title ?? null }; });
+    const all = readTickets().map((t) => { const s = list.find((x) => x.id === t.conv); return { ...t, ev: undefined, sending: !!t.sending, stage: stageOf(t, s), convTitle: s?.title ?? null }; });
     const open = all.filter((t) => !t.end).sort((a, b) => STAGE_ORDER.indexOf(a.stage[1]) - STAGE_ORDER.indexOf(b.stage[1]) || a.id - b.id);
     return [...open, ...all.filter((t) => t.end).sort((a, b) => b.end.at - a.end.at).slice(0, 5)];
   };
@@ -5048,7 +5064,19 @@ async function web() {
     },
     // the tickets (claude-multi ticket), and a change to one: from the 管家 (new, give, end) or its worker (report)
     'GET /api/tickets': () => ticketsNow(),
-    'POST /api/ticket': (q, b) => editTickets((all) => ticketOp(all, b)),
+    'POST /api/ticket': (q, b) => {
+      let notify = false;
+      const t = editTickets((all) => {
+        const t = ticketOp(all, b);
+        if (b.op === 'give' || b.op === 'confirm') { // catch stops already processed before we knew the conversation id
+          const since = t.ev.findLast((e) => e.k === 'give')?.at;
+          if (since < seenTo) notify = notesInto([t], allNotes().filter((n) => n.at > since && n.at <= seenTo), (id) => wordsOf(anyChat(id), 300)).length > 0;
+        }
+        return t;
+      });
+      if (notify) { toTell.add(t.id); tries.delete(t.id); replies.delete(t.conv); }
+      return t;
+    },
     'GET /api/machines': () => machines(),
     'GET /api/tokens': async (q) => {
       // counted beside, one count at a time. Never here: it holds the whole service, every terminal with it, 0.3 s and more
@@ -5402,8 +5430,17 @@ async function web() {
       if (t.gem && !t.gem.id && String(b.data).includes('\r')) t.gem.enters = [...t.gem.enters.slice(-20), Date.now()];
       if (t.gem && b.data === '\x1b') setTimeout(() => gemPcScan().catch(() => {}), 800); // Esc: a turn it cut short, in its log by then
 
-      const write = (d) => t.kind === 'pty' ? t.proc.write(d)
-        : new Promise((resolve, reject) => t.proc.stdin.write(JSON.stringify({ k: d }) + '\n', (e) => e ? reject(e) : resolve()));
+      const write = (d) => {
+        // Reserve only after all input checks. A failed second write leaves a visible, recoverable handoff.
+        const reserved = b.give && editTickets((all) => ticketOp(all, { ...b.give, op: 'reserve', conv: b.id }));
+        try {
+          return t.kind === 'pty' ? t.proc.write(d)
+            : new Promise((resolve, reject) => t.proc.stdin.write(JSON.stringify({ k: d }) + '\n', (e) => e ? reject(e) : resolve()));
+        } catch (e) { // synchronous refusal, before the terminal accepted the paste
+          if (reserved) editTickets((all) => { delete all.find((x) => x.id === reserved.id).sending; });
+          throw e;
+        }
+      };
       if (!t.gpt && !t.codex) { await write(t.gem && t.kind === 'pty' ? gemKeys(b.data) : String(b.data)); return {}; } // (a terminal window's: each character a key already)
       // a Codex: in turn, an Enter alone waits until 600 ms after the last words (sooner, it's a new line in them). Answered
       // once written: one that didn't get there (its Codex gone meanwhile) says so, for the page to put the message back
