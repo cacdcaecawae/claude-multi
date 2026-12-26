@@ -1235,13 +1235,21 @@ function gptTrust(home, dir) {
 }
 // Codex's SQLite (its conversation list, state_5.sqlite; their records, thread_history_1.sqlite), read only: node:sqlite,
 // Node 22.13 and later (its "experimental" warning kept off the 管家's command output)
-let sqlite = null;
-function codexDb(home, name) {
-  if (!sqlite) {
+const SQLITE_REQUIRED = '无法读取 GPT 和 Gemini 对话。请使用 Node.js 22.13 或更新版本，启用内置 SQLite 后重启网页服务。';
+let sqlite;
+function sqliteReady() {
+  if (sqlite === undefined) {
     const warn = process.emitWarning;
     process.emitWarning = () => {};
-    try { sqlite = require('node:sqlite'); } catch { throw new Error('读 GPT 对话要 Node 22.13 或更新的版本'); } finally { process.emitWarning = warn; }
+    try { sqlite = require('node:sqlite'); }
+    catch { sqlite = null; console.warn(SQLITE_REQUIRED); } // once, on stderr: keep the CLI's JSON readable
+    finally { process.emitWarning = warn; }
   }
+  return !!sqlite;
+}
+const sqliteWarning = (reg) => (gptAccounts(reg).length || geminiAccounts(reg).length) && !sqliteReady() ? SQLITE_REQUIRED : undefined;
+function codexDb(home, name) {
+  if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
   return new sqlite.DatabaseSync(path.join(home, name), { readOnly: true });
 }
 // The GPT conversations: each account's threads (Codex's list), the ones something was said in (a first message: its
@@ -1266,6 +1274,7 @@ function gptStarts(home, marks) {
 // a thread another running Codex took as it started: not one for m
 const gptTheirs = (own, pid) => new Set([...own].filter(([p]) => p !== pid).map(([, id]) => id));
 function listGpt(reg = load()) {
+  if (gptAccounts(reg).length && !sqliteReady()) return [];
   const out = [], marks = gptMarks();
   gptAccounts(reg).forEach((g, acct) => {
     const f = path.join(g.home, 'state_5.sqlite'), at = Math.max(0, ...['', '-wal'].map((x) => { try { return fs.statSync(f + x).mtimeMs; } catch { return 0; } }));
@@ -1830,7 +1839,8 @@ const GEM_TITLES = path.join(ROOT, 'gem-titles.json');
 const gemTitles = () => { try { return JSON.parse(fs.readFileSync(GEM_TITLES, 'utf8')); } catch { return {}; } };
 const gemTitlesSave = (t) => writeWhole(GEM_TITLES, JSON.stringify(t));
 function gemDb(sql, ...args) { // agy's list written (it waits a moment for an agy writing it too)
-  const { DatabaseSync } = require('node:sqlite'), d = new DatabaseSync(path.join(GEMINI_HOME, 'antigravity-cli', 'conversation_summaries.db'));
+  if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
+  const d = new sqlite.DatabaseSync(path.join(GEMINI_HOME, 'antigravity-cli', 'conversation_summaries.db'));
   try { d.exec('PRAGMA busy_timeout = 3000'); return d.prepare(sql).run(...args); } finally { d.close(); }
 }
 function gemRename(id, name, running = false) {
@@ -1863,7 +1873,7 @@ let gemHead = null;
 const gemTime = (s) => { const t = Date.parse(String(s ?? '').replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1')); return t > 0 ? t : 0; };
 function listGemini(reg = load()) {
   const out = [], mt = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }, all = geminiAccounts(reg);
-  if (all.length) {
+  if (all.length && sqliteReady()) {
     const acct = Math.max(0, all.findIndex((g) => g.id === reg.geminiOn)), dir = path.join(GEMINI_HOME, 'antigravity-cli');
     const at = Math.max(0, ...['conversation_summaries.db', 'conversation_summaries.db-wal'].map((x) => mt(path.join(dir, x))));
     if (at && gemHead?.at !== at) try {
@@ -3069,7 +3079,7 @@ async function usageState(reg = load(), { macFresh = false } = {}) {
   const api = reg.profiles.length && reg.profiles.every((p) => p.api) ? res.findIndex((r) => r.api && !r.err) : -1;
   // One column per window. Model windows get a column only once some account used them.
   const cols = WINDOWS.filter(([k]) => !k.startsWith('seven_day_') || ok.some((r) => r.u[k]?.utilization));
-  const json = { rec: api >= 0 ? api : rec?.i ?? null, open: open.length > 0 || api >= 0,
+  const json = { sqliteWarning: sqliteWarning(reg), rec: api >= 0 ? api : rec?.i ?? null, open: open.length > 0 || api >= 0,
     ready: !open.length && rec ? until(readyAt(rec.u)) : null,
     accounts: reg.profiles.map((p, i) => ({ id: p.id, label: p.label, dir: p.configDir, err: res[i].err ?? null, api: !!res[i].api, ...(res[i].sdk !== undefined && { sdk: res[i].sdk }),
       runway: res[i].u ? Math.round(runway(res[i].u) * 10) / 10 : null,
@@ -4431,6 +4441,7 @@ async function web() {
     const g = all[acct - 1];
     if (!g) throw new Error('没有这个 Gemini 账号');
     if (!agy) throw new Error(`没找到 agy，先装好 Antigravity 的命令行：${AGY_GET}`);
+    if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     if (sameDir(cwd, BUTLER)) throw new Error('管家的文件夹里不开 Gemini 对话');
     let moved;
     try { moved = await gemMove(g, move); } catch (e) {
@@ -4605,6 +4616,7 @@ async function web() {
     const g = all[acct - 1];
     if (!g) throw new Error('没有这个 GPT 账号');
     if (!codex) throw new Error('没找到 codex，先装好 Codex：npm i -g @openai/codex');
+    if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     gptTrust(g.home, cwd);
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
     const proc = pty.spawn(codex.file, [...codex.pre, ...gptNotifyArgs(g.home), ...(resume ? ['resume', resume] : [])], { name: 'xterm-256color', cols, rows, cwd, env: { ...codexEnv(codex, g.home), TERM: 'xterm-256color' } });
@@ -5074,7 +5086,7 @@ async function web() {
       for (const s of list) if (!s.pid && dozing()[s.id]) s.doze = true; // 休眠: ended for it, kept in 运行中 (greyed)
       // the Macs (the Mac mini, more): 新对话 offers them
       const reg = load(), macs = macList(reg).map((m) => ({ id: m.id, label: m.label, dir: m.dir, host: m.host, icon: m.icon ?? null }));
-      const warnings = [];
+      const warnings = [sqliteWarning(reg)].filter(Boolean);
       const shown = (read) => { try { return read(); } catch (e) { warnings.push(e.message); return []; } };
       return { user: reg.user ?? null, usage: usageCache, sdkModels: SDK.MODELS, gpt: gptState(), gemini: geminiAccounts(reg).map((g) => ({ id: g.id, label: g.label, on: g.id === reg.geminiOn, ...gemUsage(g) })), oai: fs.existsSync(OAI_KEY), quota: quotaOn(reg), macs, sessions: list, notes: unreadNotes([...all, ...gemSessions()]).map((n) => ({ ...n, by: noteBy(n) })), me: os.hostname(), butler: BUTLER, butlerOn: butlerOn(), butlerModel: butlerSet('model'), butlerEffort: butlerSet('effortLevel'), pc: pcNow(),
         warnings, tickets: shown(() => ticketsNow([...all, ...gptSessions(), ...gemSessions()])), timeline: timeline(), waits: waitsNow(), projects: shown(readProjects), win: WIN,

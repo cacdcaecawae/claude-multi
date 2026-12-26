@@ -1205,6 +1205,7 @@ function Render-List {
   if ($q) { $items = @($items | Where-Object { "$($_.title) $($_.prompt) $($_.cwd)".IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
   $cHeading.Text = switch ($script:folder) { '' { '全部对话' } '*' { '运行中' } default { Split-Path $script:folder -Leaf } }
   $cSubHeading.Text = (@(if ($script:folder -and $script:folder -ne '*') { $script:folder }) + "$($items.Count) 个对话") -join '   ·   '
+  if ($script:data.sqliteWarning) { Say $script:data.sqliteWarning }
   $cList.Children.Clear()
   $running = $script:folder -eq '*'
   if ($running -and $items.Count) { [void]$cList.Children.Add((Arrange-Cta)) }

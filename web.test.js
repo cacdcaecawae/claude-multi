@@ -1293,6 +1293,9 @@ const press = async (key, shift = false) => {
     a.title = was; await evaluate('load()');
   }
   console.log('browser 状态 新旧 ok');
+  state.warnings = ['Gemini 需要内置 SQLite']; await evaluate('load()');
+  assert.equal(await evaluate("document.querySelector('#toast').textContent"), state.warnings[0]);
+  delete state.warnings;
   // 设置's 重启网页服务: asked once you say yes; the service still here when it ended (it failed): why; a new one answering
   // (another up): the page reloaded. Last, as the reload starts the page anew
   state.up = 1; await evaluate('load()');

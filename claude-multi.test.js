@@ -994,6 +994,14 @@ if (SESSION0) {
   const noFetch = 'data:text/javascript,globalThis.fetch=()=>Promise.reject(new Error("no service in tests"))';
   const cli = (...x) => spawnSync(process.execPath, ['--import', noFetch, path.join(__dirname, 'claude-multi.js'), ...x], { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' }).stdout.trim();
   assert.deepEqual(JSON.parse(cli('sessions', '--json', '--all')).filter((s) => s.gem).map((s) => [s.id, s.title, s.who, s.cwd]), [[id, '修复登录', 'A1', work]]);
+  const withoutSqlite = (...args) => spawnSync(process.execPath, ['--no-experimental-sqlite', '--import', noFetch, require.resolve('./claude-multi'), ...args],
+    { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' });
+  const missing = withoutSqlite('sessions', '--json', '--all');
+  assert.equal(missing.status, 0);
+  assert.deepEqual(JSON.parse(missing.stdout), []);
+  assert.match(missing.stderr, /Gemini.*22\.13.*SQLite/);
+  assert.equal(JSON.parse(withoutSqlite('usage', '--json').stdout).sqliteWarning, missing.stderr.trim());
+  assert.equal(JSON.parse(cli('usage', '--json')).sqliteWarning, undefined);
   assert.equal(cli('chat', 'look', '登录'), `「修复登录」 ${id}\nGemini 账号 A1 · ${work} · 没在运行\n\n最后的回答：\n改好了。`);
   assert.equal(cli('chat', 'new', work, '你好', '--gemini', '--acct', 'A3'), '没有 Gemini 账号 A3（用户要先运行 claude-multi new gemini 加一个）');
   fs.rmSync(root, { recursive: true, force: true });
