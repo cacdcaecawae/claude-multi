@@ -118,6 +118,33 @@ console.log('statusline ok');
     assert.deepEqual(fs.readdirSync(TEST_HOME).filter((n) => n.startsWith('atomic.')), ['atomic.json']);
   } finally { fs.renameSync = rename; }
 }
+{
+  const { readTickets, readProjects, readJoins, webKey } = require('./claude-multi'), path = require('path');
+  const file = (n) => path.join(TEST_HOME, '.claude-multi', n), read = fs.readFileSync;
+  for (const [name, get] of [['tickets.json', readTickets], ['projects.json', readProjects], ['join.json', readJoins]]) {
+    const f = file(name);
+    assert.deepEqual(get(), []);
+    for (const bad of ['[', '{}', '[null]']) {
+      fs.writeFileSync(f, bad);
+      assert.throws(get, /未覆盖/);
+      assert.equal(read(f, 'utf8'), bad);
+    }
+    fs.writeFileSync(f, '[{"id":7}]');
+    fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
+    try { assert.throws(get, /busy/); } finally { fs.readFileSync = read; }
+    assert.deepEqual(get(), [{ id: 7 }]);
+    fs.unlinkSync(f);
+  }
+  const key = webKey(), f = file('web-key');
+  fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
+  try { assert.throws(webKey, /busy/); } finally { fs.readFileSync = read; }
+  assert.equal(webKey(), key);
+  fs.writeFileSync(f, 'short');
+  assert.throws(webKey, /不完整/);
+  assert.equal(read(f, 'utf8'), 'short');
+  assert.notEqual(webKey(true), key);
+  console.log('failed reads preserve lists and login key ok');
+}
 const { tokenStats } = require('./claude-multi');
 const tmp = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'cm-tok-'));
 const A = require('path').join(tmp, 'a', 'p'), B = require('path').join(tmp, 'b', 'p');
@@ -1490,6 +1517,15 @@ if (SESSION0) {
   };
   const api = (name, next) => '(' + part(js, `'POST /api/${name}': `, `    'POST /api/${next}'`).replace(/^.*?: /, '').replace(/\n    },[\s\S]*$/, '\n    }') + ')';
 
+  // The final setup output inherits the web updater's log file.
+  const installed = part(js, "  if (!(await up()))", '\n}');
+  const messages = [];
+  await vm.runInNewContext('(async () => {' + installed + '})()', {
+    up: async () => true, process: { argv: ['setup', '--no-open'], env: {} }, WEB_PORT: 7777, webKey: () => 'fake-secret',
+    console: { log: (s) => messages.push(s) }
+  });
+  assert.equal(messages.length, 1);
+  assert.doesNotMatch(messages[0], /key=|fake-secret/);
   const opened = vm.runInNewContext(part(js, 'const opened = async', '\n      const reg') + '\nopened;', { sleep: async () => {} });
   await assert.rejects(opened({ key: 'B', pid: null }), /PID/);
   await assert.rejects(opened({ key: 'B', pid: 22, gone: true }));

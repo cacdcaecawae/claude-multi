@@ -1384,6 +1384,7 @@ async function load(fresh) {
     if (my < loadShown) return '';
     if (s.err) throw new Error(s.err);
     loadShown = my;
+    if (s.warnings?.length && s.warnings.join() !== state?.warnings?.join()) toast(s.warnings.join('\n'), 8000);
     state = s; $('#status').classList.remove('off'); $('#offline').hidden = true;
   } catch (e) {
     if (my < loadShown) return ''; // a newer one got through

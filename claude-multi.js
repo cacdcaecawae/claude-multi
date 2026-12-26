@@ -266,8 +266,18 @@ function discardNewAccount(dir) {
 // 申请接入: your applications to a gateway's apply service, in join.json (never in git: each keeps its ticket, the
 // secret the service knows it by). Approved, one becomes an API account: your settings (the shared settings.json) with
 // the gateway's address and the key it gave. Once per application (api.join), however often it's asked.
+// These lists are edited by reading and replacing the entire file. A failed read must never become an empty write.
+function readList(f) {
+  let raw;
+  try { raw = fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  let rows;
+  try { rows = JSON.parse(raw); } catch {}
+  if (!Array.isArray(rows) || rows.some((r) => !r || (typeof r.id !== 'string' && !Number.isInteger(r.id))))
+    throw new Error(`${path.basename(f)} 格式不正确，未覆盖原文件`);
+  return rows;
+}
 const JOINS = path.join(ROOT, 'join.json');
-const readJoins = () => { try { return JSON.parse(fs.readFileSync(JOINS, 'utf8')); } catch { return []; } };
+const readJoins = () => readList(JOINS);
 const saveJoins = (js) => writeWhole(JOINS, JSON.stringify(js, null, 2));
 const editJoin = (id, fn) => saveJoins(readJoins().flatMap((j) => (j.id === id ? fn(j) : [j])));
 const joinsShown = () => readJoins().map(({ ticket, ...j }) => j);
@@ -3096,7 +3106,7 @@ const BUTLER = path.join(__dirname, 'butler'), BUTLER_MODELS = ['sonnet', 'opus'
 // 约束); the conversation doing it; what that one reported, and when its turns ended. Only the web service writes the
 // file. Where one stands is worked out from those facts (stageOf), never from words the 管家 wrote.
 const TICKETS = path.join(ROOT, 'tickets.json');
-function readTickets(f = TICKETS) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; } }
+function readTickets(f = TICKETS) { return readList(f); }
 // A folder here, as 新对话 and 浏览 take one: not a network one (\\host\share, //host/share: only looking there makes
 // Windows connect to that computer and offer it this login's hash), and there
 const netPath = (d) => /^[\\/]{2}/.test(String(d ?? ''));
@@ -3122,7 +3132,7 @@ async function dirsIn(p) {
 // 项目: your own groups of conversations, from any folder, account or Mac (the page's 项目 view), [{id, name, at, ids}].
 // Only the web service writes the file. A conversation not in the list stays in its project (a look can miss one).
 const PROJECTS = path.join(ROOT, 'projects.json');
-function readProjects(f = PROJECTS) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; } }
+function readProjects(f = PROJECTS) { return readList(f); }
 // one change: new {name}, rename {id, name}, drop {id}, add / out {id, conv: [conversation ids]}
 function projectOp(all, b, now = Date.now()) {
   const p = b.op === 'new' ? null : all.find((x) => x.id === Number(b.id));
@@ -3319,7 +3329,11 @@ const WEB_URL = TUNNEL?.url ?? `http://127.0.0.1:${WEB_PORT}`;
 const WEB_KEY = path.join(ROOT, 'web-key');
 
 function webKey(fresh = false) { // made on first use; in the user's own folder, as each account's login is
-  if (!fresh) try { const k = fs.readFileSync(WEB_KEY, 'utf8').trim(); if (k.length >= 32) return k; } catch {}
+  if (!fresh) try {
+    const k = fs.readFileSync(WEB_KEY, 'utf8').trim();
+    if (k.length < 32) throw new Error('网页钥匙文件不完整，请检查 web-key 或用 claude-multi web-link new 更换');
+    return k;
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const k = require('crypto').randomBytes(32).toString('base64url');
   writeWhole(WEB_KEY, k); // whole: a reader meanwhile never sees it empty (and makes its own)
   return k;
@@ -4087,7 +4101,7 @@ async function web() {
     joining = true;
     try { if (await checkJoins()) { usageAt = 0; pointJoins(deltaUp); } } finally { joining = false; }
   };
-  setInterval(() => { if (readJoins().some((j) => j.state === 'pending')) joinRound().catch(() => {}); }, 60000);
+  setInterval(() => joinRound().catch(() => {}), 60000);
   // 有新版本 (updateCheck): asked a minute after the start, then every hour. head: the code this service runs, for a page
   // that asked to update to see it's on the new one. updBusy, updErr: the page's 更新 running, how it ended if not restarted.
   // up: when this service started, for a page that asked to restart it to see it's a new one; rst: that restart running
@@ -4909,8 +4923,10 @@ async function web() {
       for (const s of list) if (!s.pid && dozing()[s.id]) s.doze = true; // 休眠: ended for it, kept in 运行中 (greyed)
       // the Macs (the Mac mini, more): 新对话 offers them
       const reg = load(), macs = macList(reg).map((m) => ({ id: m.id, label: m.label, dir: m.dir, host: m.host, icon: m.icon ?? null }));
+      const warnings = [];
+      const shown = (read) => { try { return read(); } catch (e) { warnings.push(e.message); return []; } };
       return { user: reg.user ?? null, usage: usageCache, sdkModels: SDK.MODELS, gpt: gptState(), gemini: geminiAccounts(reg).map((g) => ({ label: g.label, on: g.id === reg.geminiOn, ...gemUsage(g) })), oai: fs.existsSync(OAI_KEY), quota: quotaOn(reg), macs, sessions: list, notes: unreadNotes([...all, ...gemSessions()]).map((n) => ({ ...n, by: noteBy(n) })), me: os.hostname(), butler: BUTLER, butlerOn: butlerOn(), butlerModel: butlerSet('model'), butlerEffort: butlerSet('effortLevel'), pc: pcNow(),
-        tickets: ticketsNow([...all, ...gptSessions(), ...gemSessions()]), timeline: timeline(), waits: waitsNow(), projects: readProjects(), win: WIN,
+        warnings, tickets: shown(() => ticketsNow([...all, ...gptSessions(), ...gemSessions()])), timeline: timeline(), waits: waitsNow(), projects: shown(readProjects), win: WIN,
         head, update: upd || updBusy || updErr ? { ...upd, busy: updBusy, err: updErr } : null, up, restartErr: rst.err ?? null };
     },
     'POST /api/project': (q, b) => editProjects((all) => projectOp(all, b)),
@@ -5378,7 +5394,10 @@ async function web() {
         if (t.kind === 'pc' && !t.frame && !t.gone) t.waiting.push(begin); else begin();
         // a named event: the page sees it and knows the stream lives. The key asked again each time: a stream opened with
         // one since replaced (web-link new) is cut (the key is only asked as a request comes in, and this one stays open)
-        const beat = setInterval(() => { if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return res.destroy(); sse.write('event: ping\ndata: {}\n\n'); }, 15000);
+        const beat = setInterval(() => {
+          try { if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return res.destroy(); } catch { return res.destroy(); }
+          sse.write('event: ping\ndata: {}\n\n');
+        }, 15000);
         req.on('close', () => {
           closed = true; clearInterval(beat); t.clients.delete(sse); z?.destroy();
           // nobody watching: the reader stays 20 min, still keeping what scrolls by, for when you come back
@@ -5506,8 +5525,10 @@ async function web() {
     const t = (toTell.size || replies.size) && !telling && [...terms.values()].find((x) => x.kind === 'pty' && !x.gone && x.pid && sameDir(x.cwd, BUTLER));
     if (!t || Date.now() - (t.typed ?? 0) < 10000 || ptyStatus(t) !== 'idle') return; // not running: kept till it is
     const ids = [...toTell], list = [...sessions(), ...gptSessions(), ...gemSessions()], rs = [...replies];
+    let tickets;
+    try { tickets = ids.length ? readTickets() : []; } catch { return; } // keep the notices to retry
+    const { items, keep } = tellSplit(ids, tickets, list);
     toTell.clear(); replies.clear();
-    const { items, keep } = tellSplit(ids, readTickets(), list);
     keep.forEach((i) => toTell.add(i));
     if (!items.length && !rs.length) return;
     const keys = [...items.map((o) => o.t.id), ...rs.map(([id]) => `c:${id}`)];
@@ -6044,13 +6065,14 @@ async function setup() {
   } else if (!was) start();
   for (let i = 0; i < 40 && !(await up()); i++) await sleep(500);
   if (!(await up())) { console.log(`网页服务没起来${process.platform === 'darwin' ? `，看 ${path.join(ROOT, 'web.log')}` : ''}`); process.exit(1); }
+  if (process.argv.includes('--no-open')) return console.log('更新完成，网页服务已启动'); // stdout goes to update.log
   const link = `http://127.0.0.1:${WEB_PORT}/?key=${webKey()}`;
   console.log(`装好了。网页：${link}`);
-  // over ssh nobody sits at this screen, and an update's page is open already: the link only
-  if (!process.env.SSH_CONNECTION && !process.argv.includes('--no-open')) require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  // Over ssh nobody sits at this screen.
+  if (!process.env.SSH_CONNECTION) require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
 }
 
-module.exports = { CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);
