@@ -222,7 +222,7 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   assert.deepEqual(t.accounts.map((a) => a.total), [5, 2]); // a: msg_a and msg_c; b: msg_b
 }
 // Gemini (agy): its records' model steps (input, output, cache reads), every account's in one folder, each reply the
-// account's that was on then (by the log; before any switch: the first's), at Google's prices by the reply's day (Argon
+// account's that was on then (by the log), at Google's prices by the reply's day (Argon
 // up on 2026-12-01); one read on as it grows; a deleted one stays counted
 {
   const path = require('path'), brain = path.join(tmp, 'gem', 'brain'), log = path.join(tmp, 'gem-events.jsonl'), cache = path.join(tmp, 'gem.json');
@@ -232,7 +232,8 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   fs.writeFileSync(rec('g1'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-20T11:59:00Z', content: '"output_tokens" in your words' }) + '\n'
     + step(1, '2026-11-20T12:00:00Z', 'gemini-4-neon-high', 1e6, 1e6, 1e6) + step(2, '2026-11-20T14:00:00Z', 'gemini-4-argon-high', 1e6, 0, 0));
   fs.writeFileSync(rec('g2'), step(0, '2026-12-02T12:00:00Z', 'gemini-4-argon-xhigh', 1e6, 1e6, 1e6) + '{"step_index":1');
-  fs.writeFileSync(log, JSON.stringify({ timestamp: '2026-11-20T13:00:00Z', event: 'gemini_on', profile_id: 'gb' }) + '\n');
+  const on = (profile_id, timestamp, event = 'gemini_on') => JSON.stringify({ timestamp, event, profile_id }) + '\n';
+  fs.writeFileSync(log, on('ga', '2026-11-20T11:59:00Z', 'gemini_registered') + on('gb', '2026-11-20T13:00:00Z'));
   const gr = [{ id: 'c', label: 'c', dir: path.join(tmp, 'none') }, { id: 'ga', label: 'ga', gem: 1, brain }, { id: 'gb', label: 'gb', gem: 2, brain }];
   t = tokenStats(gr, cache, log);
   assert.deepEqual(t.accounts.map((a) => [a.total, a.gem]), [[0, undefined], [3e6, 1], [4e6, 2]]);
@@ -246,6 +247,13 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   const after = require('./claude-multi').tokenRoots({ profiles: [], gemini: [{ id: 'gb', label: 'B' }], removedGemini: [{ id: 'ga', label: 'A' }] });
   for (const g of after) g.brain = brain;
   assert.deepEqual(tokenStats(after, cache, log).accounts.map((a) => [a.label, a.total]), [['B', 6e6], ['A（已移除）', 3e6]]);
+  const older = [{ id: 'm', label: 'Mac', dir: path.join(tmp, 'no-mac'), mac: 'm' }, { of: 'm', dir: path.join(tmp, 'no-extra'), other: true }];
+  const recovered = tokenStats(older, cache, log);
+  assert.deepEqual(recovered.accounts.map((a) => [a.label, a.total]), [['Mac', 0], ['ga（已移除）', 3e6], ['gb（已移除）', 6e6]]);
+  assert.deepEqual(recovered.days[0].by.map((x) => x.n), [0, 1, 1]);
+  fs.writeFileSync(log, '{bad\n' + on('gb', '2026-11-20T13:00:00Z') + on('gb', '2026-11-21T13:00:00Z', 'gemini_removed'));
+  assert.deepEqual(tokenStats([gr[2]], cache, log).accounts.map((a) => [a.gem, a.total]), [[2, 3e6], ['?', 6e6]]);
+  assert.deepEqual(tokenStats([], cache, log + '.missing').accounts.map((a) => [a.gem, a.total]), [['?', 9e6]]);
 }
 // GPT (Codex): its records' responses (input with its cached part in it, output), each at the model its turn named and
 // the tier its settings said (Fast: 2x), at OpenAI's prices; one read on as it grows (the model and tier kept from before);
@@ -1554,11 +1562,16 @@ if (SESSION0) {
     const accounts = path.join(TEST_HOME, 'reserve'), day = new Date().toLocaleDateString('sv').replace(/-/g, '');
     const load = () => ({ profiles: [], removed: [{ id: 'acct-' + day + '-001' }], removedGpt: [{ id: 'gpt-' + day + '-001' }],
       removedGemini: [{ id: 'gemini-' + day + '-001' }] });
-    const reserve = vm.runInNewContext(fn(js, 'reserveAccount') + ';reserveAccount;', { fs, path, ACCOUNTS: accounts, load });
+    const LOG = path.join(TEST_HOME, 'reserve.log'), TOKEN_CACHE = path.join(TEST_HOME, 'reserve.json');
+    const reserve = vm.runInNewContext(fn(js, 'reserveAccount') + ';reserveAccount;', { fs, path, ACCOUNTS: accounts, load, LOG, TOKEN_CACHE });
     for (const prefix of ['acct', 'gpt', 'gemini']) {
       assert.equal(reserve(prefix).id, prefix + '-' + day + '-002');
       assert.equal(reserve(prefix).id, prefix + '-' + day + '-003');
     }
+    fs.writeFileSync(LOG, JSON.stringify({ event: 'gemini_removed', profile_id: 'gemini-' + day + '-004' }));
+    fs.writeFileSync(TOKEN_CACHE, JSON.stringify({ files: { ['acct-' + day + '-004/old']: {} } }));
+    assert.equal(reserve('gemini').id, 'gemini-' + day + '-005');
+    assert.equal(reserve('acct').id, 'acct-' + day + '-005');
   }
 
   // The final setup output inherits the web updater's log file.
@@ -2747,11 +2760,25 @@ if (process.platform === 'win32') {
   }
   const regNow = JSON.parse(fs.readFileSync(regFile, 'utf8')); // (the tests after this one change it before it goes on)
   const latest = path.join(GEM, 'brain', 'c-new', '.system_generated', 'logs', 'transcript.jsonl');
-  fs.appendFileSync(latest, '\n' + JSON.stringify({ step_index: 22, model: 'gemini-4-neon-high', input_tokens: 11, output_tokens: 4, created_at: '2026-11-20T10:06:00Z' }) + '\n');
+  fs.appendFileSync(latest, '\n' + JSON.stringify({ step_index: 22, model: 'gemini-4-neon-high', input_tokens: 11, output_tokens: 4, created_at: '2026-11-20T10:06:00Z' }));
   (async () => { // (the web service's bin: in the background)
+    const cache = path.join(TEST_HOME, '.claude-multi', 'tokens-cache.json'), read = fs.readFileSync, rename = fs.renameSync;
+    let binned = false;
+    const busy = () => { throw Object.assign(Error('busy'), { code: 'EBUSY' }); };
+    const failures = [];
+    try {
+      fs.readFileSync = (f, ...a) => f === cache ? busy() : read(f, ...a);
+      failures.push(gemDelete('c-new', () => { binned = true; }));
+      fs.readFileSync = read;
+      fs.renameSync = (src, dst) => dst === cache ? busy() : rename(src, dst);
+      failures.push(gemDelete('c-new', () => { binned = true; }));
+    } finally { fs.readFileSync = read; fs.renameSync = rename; }
+    const rejected = Promise.all(failures.map((p) => assert.rejects(p, /busy/)));
+    assert.equal(binned, false);
     const gone = []; await gemDelete('c-new', async (p) => { gone.push(...p.map((x) => path.relative(GEM, x))); p.forEach((x) => fs.rmSync(x, { recursive: true })); return { status: 0 }; });
     const counted = tokenStats(require('./claude-multi').tokenRoots(regNow)).accounts.filter((a) => a.gem);
     assert.equal(counted.reduce((total, a) => total + a.total, 0), 15, 'a never-counted conversation keeps its usage');
+    await rejected;
     assert.deepEqual([gone, listGemini(regNow).map((s) => s.id), dbTitle('c-new'), 'c-new' in JSON.parse(fs.readFileSync(path.join(TEST_HOME, '.claude-multi', 'gem-titles.json'), 'utf8'))],
       [[path.join('brain', 'c-new'), path.join('conversations', 'c-new.db'), path.join('annotations', 'c-new.pbtxt'), path.join('presence', 'c-new.lock')], ['c-old'], null, false]);
   })().catch((e) => { console.error(e); process.exitCode = 1; });

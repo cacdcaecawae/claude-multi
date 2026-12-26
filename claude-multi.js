@@ -13,6 +13,7 @@ const ROOT = path.join(HOME, '.claude-multi');
 const ACCOUNTS = path.join(ROOT, 'accounts');
 const REGISTRY = path.join(ROOT, 'profiles.json');
 const LOG = path.join(ROOT, 'events.jsonl');
+const TOKEN_CACHE = path.join(ROOT, 'tokens-cache.json');
 const INBOX = path.join(ROOT, 'inbox');
 const ISLAND = path.join(ROOT, 'island.ps1');
 // the island switched off in the page's settings: not started (not by a note, not by the CLI; at login island.ps1
@@ -240,6 +241,15 @@ function reserveAccount(prefix) {
   const reg = load(); // a removed account's directory is gone but its history and caches still use its ID
   const used = new Set(['profiles', 'removed', 'gpt', 'removedGpt', 'gemini', 'removedGemini']
     .flatMap((k) => (reg[k] ?? []).map((a) => a.id)));
+  // Older versions could drop the registry entry. A failed login never owned the ID.
+  const today = new RegExp(`${prefix}-${day}-[0-9]+`, 'g');
+  for (const file of [LOG, TOKEN_CACHE]) try {
+    const data = fs.readFileSync(file, 'utf8');
+    for (const line of file === LOG ? data.split('\n') : [data]) {
+      if (file === LOG && !/"event":"(\w+_(registered|joined|removed)|gemini_on|gemini_relogin|session_copied)"/.test(line)) continue;
+      for (const id of line.match(today) ?? []) used.add(id);
+    }
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
   for (let n = 1; ; n++) {
     const id = `${prefix}-${day}-${String(n).padStart(3, '0')}`;
     if (used.has(id)) continue;
@@ -1857,7 +1867,7 @@ async function gemDelete(id, bin = recycle) {
   const a = path.join(GEMINI_HOME, 'antigravity-cli'), title = listGemini().find((x) => x.id === id)?.title ?? '这个对话';
   const files = [path.join(a, 'brain', id), ...['', '-wal', '-shm'].map((x) => path.join(a, 'conversations', `${id}.db${x}`)),
     path.join(a, 'annotations', `${id}.pbtxt`), path.join(a, 'presence', `${id}.lock`)].filter((p) => fs.existsSync(p));
-  if (files.length) tokenStats(); // the shared transcript goes to the bin, so count its latest steps first
+  if (files.length) tokenStats(tokenRoots(), TOKEN_CACHE, LOG, id); // the shared transcript goes to the bin, so count its latest steps first
   const r = files.length ? await bin(files) : { status: 0 };
   if (r.status !== 0 || files.some((p) => fs.existsSync(p))) throw new Error(`删除失败：${(r.stderr || '').trim().split('\n')[0] || '可能有 agy 开着它的文件'}`);
   try { gemDb('delete from conversation_summaries where conversation_id = ?', id); } catch {}
@@ -5866,10 +5876,11 @@ const tokensBeside = () => new Promise((ok, no) => require('child_process').exec
     if (e) return no(new Error(String(err ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => /^(?:[A-Za-z]*Error: |FATAL ERROR)/.test(l))?.replace(/^[A-Za-z]*Error: /, '') ?? e.message.split('\n')[0]));
     try { ok(JSON.parse(out)); } catch (x) { no(x); }
   }));
-function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-cache.json'), logFile = LOG) {
+function tokenStats(roots = tokenRoots(), cacheFile = TOKEN_CACHE, logFile = LOG, deletingGem) {
   let cache = { v: 4, files: {} }, dirty = false; // dirty: something read further, or dropped: the cache is written
   try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch (e) {
-    if (e.code !== 'ENOENT') try { fs.copyFileSync(cacheFile, `${cacheFile}.bad`); } catch {} // unreadable: keep it for a hand rescue
+    if (e instanceof SyntaxError) fs.copyFileSync(cacheFile, `${cacheFile}.bad`);
+    else if (e.code !== 'ENOENT') throw e;
   }
   // replies now carry their time (who made one goes by it), then the advisor's calls (v4): the records read again;
   // deleted ones keep theirs, without
@@ -5890,20 +5901,21 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   const gemOnAt = []; // [[ms, profile id]]: a Gemini account on from then (registered, switched to, signed in again), oldest first
   try {
     for (const l of fs.readFileSync(logFile, 'utf8').split('\n')) {
-      if (/"event":"gemini_(on|registered|relogin)"/.test(l)) { const j = JSON.parse(l); gemOnAt.push([Date.parse(j.timestamp), j.profile_id]); continue; }
-      if (!l.includes('"session_copied"')) continue;
-      const j = JSON.parse(l);
-      if (!moves.has(j.session_id)) moves.set(j.session_id, []);
-      moves.get(j.session_id).push([Date.parse(j.timestamp), j.profile_id]);
+      if (!/"event":"(gemini_(on|registered|relogin|removed)|session_copied)"/.test(l)) continue;
+      let j; try { j = JSON.parse(l); } catch { continue; }
+      const at = Date.parse(j.timestamp);
+      if (!j.profile_id || !Number.isFinite(at)) continue;
+      if (j.event === 'session_copied') {
+        if (!moves.has(j.session_id)) moves.set(j.session_id, []);
+        moves.get(j.session_id).push([at, j.profile_id]);
+      } else if (j.event !== 'gemini_removed') gemOnAt.push([at, j.profile_id]);
+      else if (gemOnAt.at(-1)?.[1] === j.profile_id) gemOnAt.push([at, null]);
     }
-  } catch {}
-  // Older registries forgot removed Gemini accounts. Their logged steps must not move to a surviving account.
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // Older registries forgot removed Gemini accounts. Recover their IDs even if none is left.
   const knownGem = new Set(roots.filter((r) => r.gem).map((r) => r.id));
-  if (knownGem.size) {
-    const missing = [...new Set(gemOnAt.map(([, id]) => id))].filter((id) => id && !knownGem.has(id));
-    if (missing.length) roots = [...roots.filter((r) => !r.other),
-      ...missing.map((id, i) => ({ id, label: `${id}（已移除）`, gem: knownGem.size + i + 1 })), ...roots.filter((r) => r.other)];
-  }
+  const missing = [...new Set(gemOnAt.map(([, id]) => id))].filter((id) => id && !knownGem.has(id));
+  if (missing.length) roots = [...roots, ...missing.map((id, i) => ({ id, label: `${id}（已移除）`, gem: knownGem.size + i + 1 }))];
   const ranBy = (sid, ts) => { let o = null; for (const [t, id] of moves.get(sid) ?? []) if (t <= ts) o = id; return o; };
   // A reply found in several files counts at its largest; on a tie, in the file of the account it was made on, and
   // before any copy (or with no time) in the oldest file: the first account's, a copy being newer.
@@ -5975,31 +5987,38 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
     }
   });
   // The Gemini ones (agy's records, every account's in one folder): a model step's usage (input not cached, output with
-  // its thinking, cache reads), each the account that was on when it was made. Before the first log entry use the
-  // oldest account, even if removed since. A step once, by its index and time (a /rewind writes over an index: both counted).
+  // its thinking, cache reads). Steps without a logged owner stay separate. A /rewind can reuse an index at a new time.
   // shortcut: a record read whole the first time (agy's are a few MB at most); read in pieces as Claude's if one grows to hundreds
   const gems = roots.map((r, ri) => [r, ri]).filter(([r]) => r.gem);
   const byGemId = new Map(gems.map(([g, i]) => [g.id, i]));
-  const firstGem = gems.reduce((a, b) => a && a[0].id < b[0].id ? a : b, null);
+  const unknown = roots.length;
   const gemCount = (c) => {
     for (const x of c.recs) {
       let id = null;
       for (const [t, p] of gemOnAt) if (t <= x[9]) id = p;
-      const ri = id ? byGemId.get(id) : firstGem[1];
-      if (ri != null) best.set(x[0], { x, ri, born: 0, rank: 0 });
+      const ri = byGemId.get(id) ?? unknown;
+      if (ri === roots.length) roots = [...roots, { label: '无法确定当时的账号', gem: '?' }];
+      best.set(x[0], { x, ri, born: 0, rank: 0 });
     }
   };
-  if (gems.length) {
-    let ids = []; try { ids = fs.readdirSync(gems[0][0].brain); } catch {}
+  if (gems.length || deletingGem) {
+    const brain = gems[0]?.[0].brain ?? path.join(GEMINI_HOME, 'antigravity-cli', 'brain');
+    let ids = [];
+    if (deletingGem) ids = [deletingGem];
+    else try { ids = fs.readdirSync(brain); } catch {}
     for (const id of ids) {
-      const f = path.join(gems[0][0].brain, id, '.system_generated', 'logs', 'transcript.jsonl');
-      let size; try { size = fs.statSync(f).size; } catch { continue; }
+      const f = path.join(brain, id, '.system_generated', 'logs', 'transcript.jsonl');
+      let size;
+      try { size = fs.statSync(f).size; } catch (e) { if (deletingGem && e.code !== 'ENOENT') throw e; continue; }
       const c = cache.files[f] ?? { size: 0, recs: [], gem: true }, was = c.size;
       if (size < c.size) c.size = 0; // written anew (a /rewind): read again, what was counted stays
       if (size > c.size) try {
-        const fd = fs.openSync(f, 'r'), buf = Buffer.alloc(size - c.size);
-        try { fs.readSync(fd, buf, 0, buf.length, c.size); } finally { fs.closeSync(fd); }
-        const end = buf.lastIndexOf(10) + 1, at = new Map(c.recs.map((x, i) => [x[0], i])); // (a line still being written: next time)
+        const buf = Buffer.alloc(size - c.size), fd = fs.openSync(f, 'r');
+        try {
+          if (fs.readSync(fd, buf, 0, buf.length, c.size) !== buf.length) throw new Error('记录还在变化，请稍后再试');
+        } finally { fs.closeSync(fd); }
+        // On deletion there's no next read. Keep a complete final JSON object even without its newline.
+        const end = deletingGem ? buf.length : buf.lastIndexOf(10) + 1, at = new Map(c.recs.map((x, i) => [x[0], i]));
         for (const l of buf.toString('utf8', 0, end).split('\n')) {
           if (!l.includes('"output_tokens"')) continue;
           let s; try { s = JSON.parse(l); } catch { continue; }
@@ -6010,17 +6029,16 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
           if (i === undefined) { at.set(x[0], c.recs.length); c.recs.push(x); } else c.recs[i] = x;
         }
         c.size += end;
-      } catch {} // (unreadable now: as it was, read again next time)
+      } catch (e) { if (deletingGem) throw e; } // a normal refresh can retry later
       next[f] = c;
       if (c.size !== was) dirty = true;
       gemCount(c);
     }
   }
-  // Claude Code deletes records older than 30 days (cleanupPeriodDays): their replies stay counted from here (a Gemini
-  // one deleted: its too, while there's a Gemini account; kept in the cache all the same).
+  // A deleted transcript's cached replies stay counted.
   // ponytail: the cache keeps every reply forever (~2 MB per busy fortnight); fold old files into day totals if it gets slow
   for (const [f, c] of Object.entries(cache.files)) {
-    if (c.gem) { if (!next[f]) { next[f] = c; if (gems.length) gemCount(c); } continue; }
+    if (c.gem) { if (!next[f]) { next[f] = c; gemCount(c); } continue; }
     const ri = roots.findIndex((r) => f.startsWith(r.dir + path.sep) || (r.arch && f.startsWith(r.arch + path.sep)));
     if (next[f]) continue;
     next[f] = c; // a removed root can return, and this may be its only usage history
@@ -6030,7 +6048,7 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   // never replace it (two runs at once: the later rename wins, each file whole)
   // nothing new since the last run: not written again (13 MB each time, for nothing)
   if (dirty || Object.keys(next).length !== Object.keys(cache.files).length) {
-    try { writeWhole(cacheFile, JSON.stringify({ v: 4, files: next })); } catch (e) { if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e; } // held open by another run: it saves
+    writeWhole(cacheFile, JSON.stringify({ v: 4, files: next }));
   }
   // per day, and inside each day per account (by[n]); usd is the API price of the same tokens
   const zero = () => ({ i: 0, o: 0, cw: 0, cr: 0, usd: 0, n: 0 });
@@ -6045,9 +6063,13 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
     accounts[ri].total += sum(x); accounts[ri].usd += usd;
   }
   roots.forEach((r, i) => { if (r.of) { const m = accounts[roots.findIndex((q) => q.id === r.of)]; if (m) m.plus = plus[r.of] ?? 0; } });
-  // (the other folders' roots come last: the rows left keep their places in each day's by)
+  // Mac extras are contiguous, before any accounts recovered from the log.
   const firstOther = roots.findIndex((r) => r.other);
-  if (firstOther >= 0) accounts.length = firstOther;
+  if (firstOther >= 0) {
+    const n = roots.filter((r) => r.other).length;
+    accounts.splice(firstOther, n);
+    for (const d of Object.values(days)) d.by.splice(firstOther, n);
+  }
   return { days: Object.values(days).sort((a, b) => (a.d < b.d ? -1 : 1)), accounts, total: accounts.reduce((s, a) => s + a.total, 0),
     usd: accounts.reduce((s, a) => s + a.usd, 0), today: day(Date.now()) };
 }
