@@ -121,27 +121,33 @@ console.log('statusline ok');
 {
   const { readTickets, readProjects, readJoins, webKey } = require('./claude-multi'), path = require('path');
   const file = (n) => path.join(TEST_HOME, '.claude-multi', n), read = fs.readFileSync;
-  for (const [name, get] of [['tickets.json', readTickets], ['projects.json', readProjects], ['join.json', readJoins]]) {
+  for (const [name, get, row, invalid] of [
+    ['tickets.json', readTickets, { id: 7, ev: [] }, { id: 7, ev: [null] }],
+    ['projects.json', readProjects, { id: 7, ids: [] }, { id: 7, ids: null }],
+    ['join.json', readJoins, { id: 'abc', url: 'https://example.com', ticket: 'test' }, { id: 7 }]
+  ]) {
     const f = file(name);
     assert.deepEqual(get(), []);
-    for (const bad of ['[', '{}', '[null]']) {
+    for (const bad of ['[', '{}', '[null]', '[{"id":"oops"}]', JSON.stringify([invalid]), JSON.stringify([row, row])]) {
       fs.writeFileSync(f, bad);
       assert.throws(get, /未覆盖/);
       assert.equal(read(f, 'utf8'), bad);
     }
-    fs.writeFileSync(f, '[{"id":7}]');
+    fs.writeFileSync(f, JSON.stringify([row]));
     fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
     try { assert.throws(get, /busy/); } finally { fs.readFileSync = read; }
-    assert.deepEqual(get(), [{ id: 7 }]);
+    assert.deepEqual(get(), [row]);
     fs.unlinkSync(f);
   }
   const key = webKey(), f = file('web-key');
   fs.readFileSync = (p, ...args) => { if (p === f) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return read(p, ...args); };
   try { assert.throws(webKey, /busy/); } finally { fs.readFileSync = read; }
   assert.equal(webKey(), key);
-  fs.writeFileSync(f, 'short');
-  assert.throws(webKey, /不完整/);
-  assert.equal(read(f, 'utf8'), 'short');
+  for (const bad of ['short', 'with space' + key]) {
+    fs.writeFileSync(f, bad);
+    assert.throws(webKey, /不完整/);
+    assert.equal(read(f, 'utf8'), bad);
+  }
   assert.notEqual(webKey(true), key);
   console.log('failed reads preserve lists and login key ok');
 }
@@ -1751,6 +1757,8 @@ if (SESSION0) {
     terms.delete('west'); svc.saveTerms(); svc.saveRun();
     assert.deepEqual(saved, { terms: ['east:-808'], run: ['east'] });
     assert.equal(svc.where(list[0]), undefined);
+    terms.get('east').file = undefined; terms.get('east').pid = 0; // connected before the first PID
+    assert.equal(svc.recordOf(new URLSearchParams({ key: 'east', id: 'west' })).file, undefined);
   }
 
   // A Writable can fail after write() returns. The API must await its callback, for both GPT and Claude mirrors.
@@ -1764,6 +1772,7 @@ if (SESSION0) {
     terms.set('worker', worker);
     let at = 1000, interrupt = false;
     const ctx = {
+      path, fs: { readFileSync: () => JSON.stringify({ sessionId: 'another', status: 'idle' }) },
       terms, editTickets: (fn) => fn(all), ticketOp: (list, b) => ticketOp(list, b, at), notesInto, seenTo: 1500,
       allNotes: () => [{ id: 'new', at: 900, kind: 'done' }, { id: 'new', at: 1300, kind: 'done' }],
       wordsOf: () => 'done', anyChat: () => ({}), tries: new Map(), replies: new Map(), toTell: news
@@ -1788,6 +1797,10 @@ if (SESSION0) {
     await assert.rejects(first(), /两分钟/);
     assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
     worker.typed = 0;
+    worker.dir = 'test';
+    await assert.rejects(first(), /对话已变化/);
+    delete worker.dir;
+    assert.deepEqual([t.conv, t.sending, writes.length], [null, undefined, 0]);
     const writer = worker.proc.write;
     worker.proc.write = () => { throw Error('closed'); };
     await assert.rejects(first(), /closed/);
@@ -2179,6 +2192,11 @@ if (SESSION0) {
   fs.writeFileSync(path.join(TEST_HOME, '.claude-multi', 'accounts', 'la-a1', 'live.json'), JSON.stringify([{ pid: 77, sessionId: id, status: 'idle', kind: 'interactive' }]));
   const s = listSessions(reg).find((x) => x.id === id);
   assert.deepEqual([s.mac, s.acct, s.pid, s.who, s.cwd], ['la-a1', -1, -77, 'Mac a1', '/Users/me/work']);
+  const live = path.join(TEST_HOME, '.claude-multi', 'accounts', 'la-a1', 'live.json');
+  const other = '0f1e2d3c-4b5a-4968-8776-655443322110';
+  fs.writeFileSync(live, JSON.stringify([{ pid: 4321, sessionId: other, status: 'busy' }]));
+  assert.equal(listSessions(reg).find((x) => x.id === other).pid, null, 'an ID on another machine cannot claim a local record');
+  fs.writeFileSync(live, '[]');
   // started with its config dir, as its launcher sets it ($HOME's, the string its sign-in is filed under); continued: its sessions there
   const script = (c) => Buffer.from(/echo (\S+) \| base64 -D/.exec(c)[1], 'base64').toString();
   const fresh = script(macCmd({ into: 'cd x', name: 'cm-p3', config: la.config }));

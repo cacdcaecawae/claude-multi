@@ -299,17 +299,17 @@ function discardNewAccount(dir) {
 // secret the service knows it by). Approved, one becomes an API account: your settings (the shared settings.json) with
 // the gateway's address and the key it gave. Once per application (api.join), however often it's asked.
 // These lists are edited by reading and replacing the entire file. A failed read must never become an empty write.
-function readList(f) {
+function readList(f, valid) {
   let raw;
   try { raw = fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
   let rows;
   try { rows = JSON.parse(raw); } catch {}
-  if (!Array.isArray(rows) || rows.some((r) => !r || (typeof r.id !== 'string' && !Number.isInteger(r.id))))
+  if (!Array.isArray(rows) || rows.some((r) => !r || !valid(r)) || new Set(rows.map((r) => r.id)).size !== rows.length)
     throw new Error(`${path.basename(f)} 格式不正确，未覆盖原文件`);
   return rows;
 }
 const JOINS = path.join(ROOT, 'join.json');
-const readJoins = () => readList(JOINS);
+const readJoins = () => readList(JOINS, (j) => typeof j.id === 'string' && j.id && typeof j.url === 'string' && j.url && j.ticket);
 const saveJoins = (js) => writeWhole(JOINS, JSON.stringify(js, null, 2));
 const editJoin = (id, fn) => saveJoins(readJoins().flatMap((j) => (j.id === id ? fn(j) : [j])));
 const joinsShown = () => readJoins().map(({ ticket, ...j }) => j);
@@ -789,7 +789,7 @@ function listSessions(reg, heads = readHeads) {
   }
   for (const j of stillClaude(alive)) live.set(j.sessionId, j);
   // Negative on the wire so a remote PID can never be used as a local one.
-  for (const m of macs) for (const j of macLive(m)) live.set(j.sessionId, { ...j, pid: -j.pid });
+  for (const m of macs) for (const j of macLive(m)) live.set(`${m.id}:${j.sessionId}`, { ...j, pid: -j.pid });
   const macTo = Object.fromEntries(macs.map((m) => [m.id, macFolders(m)])); // a Mac project folder's folder here
   let webPids = new Set(); // the Claudes the web service runs (web-terms.json, written by it)
   try { webPids = new Set(JSON.parse(fs.readFileSync(WEB_TERMS, 'utf8'))); } catch {}
@@ -821,7 +821,7 @@ function listSessions(reg, heads = readHeads) {
     }
     const { cwd, title, prompt, req, sdk } = r;
     if (!cwd || !title || (!s.mac && (cwd.toLowerCase().startsWith(tmp) || !exists(cwd)))) continue; // nothing to go back to (a Mac's folder is there)
-    const pid = live.get(s.id)?.pid ?? null, st = live.get(s.id)?.status;
+    const run = live.get(s.mac ? `${s.mac}:${s.id}` : s.id), pid = run?.pid ?? null, st = run?.status;
     // busy: answering or running a command (its session file's status), for 换账号继续's 答完再换; wait: on a question for you
     // a Mac one: shown in the folder here its project folder is for (macCwd: where it runs there)
     out.push({ ...s, ...(!s.mac && { accountId: reg.profiles[s.acct].id }), cwd: (s.mac && macPcOf(cwd, macBy.get(s.mac), macTo[s.mac])) || cwd, ...(s.mac && { macCwd: cwd }), ...(sdk && { sdk }), title, prompt: prompt === title ? null : prompt, pid, req, web: !!pid && webPids.has(termPid({ pid, mac: s.mac })), busy: st === 'busy' || st === 'shell', wait: st === 'waiting',
@@ -2594,7 +2594,7 @@ async function chatWait(ref, until, note) {
 }
 async function chatSay(ref, text, give, ask) { // ask: a GPT 聊天 one's mode and effort
   if (!text) throw new Error('要说什么？');
-  const s = findChat(ref), t0 = Date.now();
+  const s = findChat(ref);
   if (s.oai) return oaiSay(s, text, ask);
   // its Claude runs there: one started for it here would never be found (waitLive reads this PC's accounts)
   if (s.mac) throw new Error('Mac 上的对话管家还发不了消息，请用户在网页上打开它');
@@ -2621,7 +2621,7 @@ async function chatSay(ref, text, give, ask) { // ask: a GPT 聊天 one's mode a
   }
   const { key, pid } = await webPost('/api/open', { id: s.id, cols: 120, rows: 40 }); // not running: continued in the web service
   const run = s.pid ?? pid; // its Claude: the one it runs in, or the one the service just started for it
-  const live = await waitLive((j) => j.sessionId === s.id || j.pid === run || (!run && sameDir(j.cwd, s.cwd) && j.startedAt >= t0 - 5000), 60000);
+  const live = await waitLive((j) => j.sessionId === s.id && (!run || j.pid === run), 60000);
   if (!live) throw new Error('它没能启动起来');
   await untilReady(live);
   const went = await typeIn(key, live, text, give);
@@ -3220,7 +3220,11 @@ const BUTLER = path.join(__dirname, 'butler'), BUTLER_MODELS = ['sonnet', 'opus'
 // 约束); the conversation doing it; what that one reported, and when its turns ended. Only the web service writes the
 // file. Where one stands is worked out from those facts (stageOf), never from words the 管家 wrote.
 const TICKETS = path.join(ROOT, 'tickets.json');
-function readTickets(f = TICKETS) { return readList(f); }
+function readTickets(f = TICKETS) {
+  const events = (ev) => Array.isArray(ev) && ev.every((e) => e && typeof e.k === 'string');
+  return readList(f, (t) => Number.isSafeInteger(t.id) && t.id > 0 && (t.ev === undefined || events(t.ev))
+    && (t.n === undefined || Number.isSafeInteger(t.n)) && (!t.sending || (t.sending.n === (t.n ?? 0) + 1 && events(t.sending.ev))));
+}
 // A folder here, as 新对话 and 浏览 take one: not a network one (\\host\share, //host/share: only looking there makes
 // Windows connect to that computer and offer it this login's hash), and there
 const netPath = (d) => /^[\\/]{2}/.test(String(d ?? ''));
@@ -3246,7 +3250,9 @@ async function dirsIn(p) {
 // 项目: your own groups of conversations, from any folder, account or Mac (the page's 项目 view), [{id, name, at, ids}].
 // Only the web service writes the file. A conversation not in the list stays in its project (a look can miss one).
 const PROJECTS = path.join(ROOT, 'projects.json');
-function readProjects(f = PROJECTS) { return readList(f); }
+function readProjects(f = PROJECTS) {
+  return readList(f, (p) => Number.isSafeInteger(p.id) && p.id > 0 && Array.isArray(p.ids) && p.ids.every((id) => typeof id === 'string' && id));
+}
 // one change: new {name}, rename {id, name}, drop {id}, add / out {id, conv: [conversation ids]}
 function projectOp(all, b, now = Date.now()) {
   const p = b.op === 'new' ? null : all.find((x) => x.id === Number(b.id));
@@ -3458,7 +3464,7 @@ const WEB_KEY = path.join(ROOT, 'web-key');
 function webKey(fresh = false) { // made on first use; in the user's own folder, as each account's login is
   if (!fresh) try {
     const k = fs.readFileSync(WEB_KEY, 'utf8').trim();
-    if (k.length < 32) throw new Error('网页钥匙文件不完整，请检查 web-key 或用 claude-multi web-link new 更换');
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(k)) throw new Error('网页钥匙文件不完整，请检查 web-key 或用 claude-multi web-link new 更换');
     return k;
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const k = require('crypto').randomBytes(32).toString('base64url');
@@ -4546,7 +4552,7 @@ async function web() {
   let ptys = 0;
   // only till its Claude has written its session file (then it's listed with its pid): after a /clear or /resume there,
   // it runs another conversation, and this one, tapped, would open that
-  const resuming = (id) => [...terms.values()].find((t) => t.resume === id && !t.gone
+  const resuming = (id, mac) => [...terms.values()].find((t) => t.resume === id && (!mac || t.mac === mac) && !t.gone
     && !(t.pid && (t.mac ? macLive({ id: t.mac }).some((j) => -j.pid === t.pid) : fs.existsSync(path.join(t.dir, 'sessions', `${t.pid}.json`)))));
   // `claude-multi <cmd> <id> …` for a conversation, apart from this process: what it printed, or that as the error
   const command = (what, id, ...more) => {
@@ -4875,7 +4881,7 @@ async function web() {
     } catch {} // caught mid-write: as it was
     else if ((t?.kind === 'pc' || t?.mac) && t.pid) { const s = sessions().find((x) => termPid(x) === termPid(t)); if (s) t.file = s.file; } // a window's, a Mac's: by the list
     // (a path gone since: a 换账号继续 moved the record to the other account; found again by its id)
-    return { t, file: t?.file === undefined || (t.file && !fs.existsSync(t.file)) ? sessions().find((x) => x.id === q.get('id'))?.file : t.file };
+    return { t, file: t?.file === undefined || (t.file && !fs.existsSync(t.file)) ? sessions().find((x) => x.id === q.get('id') && (!t || x.mac === t.mac))?.file : t.file };
   }
 
   // A new notification to the phones, but none for a conversation a page shows you right now: each page in front says
@@ -5440,7 +5446,7 @@ async function web() {
         // the Mac's: ours if it runs here; else joined in its tmux there (this service restarted meanwhile) or continued
         // (one in a terminal on the Mac is refused there: it can't be shown)
         if (s.mac) {
-          const t = s.pid && where(s), r = resuming(s.id);
+          const t = s.pid && where(s), r = resuming(s.id, s.mac);
           if (t || r) return t ? { key: t.key, kind: t.kind } : opened(r);
           if (b.live && !s.pid) throw new Error('这个对话已经不在运行了');
           return opened(startMac(s.mac, { resume: s.id, cwd: s.macCwd }, cols, rows));
@@ -5515,7 +5521,17 @@ async function web() {
       // the 管家 (chat say, pick) doesn't type where you typed words in the last 2 minutes: yours and its would mix.
       // Keys a page sends by itself (focus reports, arrows, Enter) aren't words.
       const checkTyped = () => { if (Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户两分钟内在这个对话里打过字，先别发，过一会儿再试'); };
-      if (b.by === 'butler') checkTyped();
+      if (b.by === 'butler') {
+        checkTyped();
+        if (b.id && t.dir) {
+          const live = JSON.parse(fs.readFileSync(path.join(t.dir, 'sessions', `${t.pid}.json`), 'utf8'));
+          if (live.sessionId !== b.id || live.status !== 'idle') throw new Error('Claude 对话已变化或不空闲，已暂停输入');
+        } else if (b.id && (t.gem || (t.kind === 'pc' && !t.codex))) {
+          gemCache = null;
+          const s = gemSessions().find((x) => x.id === b.id);
+          if (!s?.pid || s.pid !== t.pid || s.wait || s.busy) throw new Error('Gemini 对话已变化或不空闲，已暂停输入');
+        }
+      }
       else if (/[^\x00-\x1f\x7f]/.test(String(b.data).replace(/\x1b(\[[0-9;?]*[A-Za-z~]|O.)/g, ''))) t.typed = Date.now();
       if (t.gem && !t.gem.id && String(b.data).includes('\r')) t.gem.enters = [...t.gem.enters.slice(-20), Date.now()];
       if (t.gem && b.data === '\x1b') setTimeout(() => gemPcScan().catch(() => {}), 800); // Esc: a turn it cut short, in its log by then
