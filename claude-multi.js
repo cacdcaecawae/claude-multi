@@ -2403,7 +2403,7 @@ async function screenRows(key, { max = 5000, still = 800 } = {}) {
 }
 // A Codex's own question as its screen has it now (screen.js: its menu; null: none), with no page looking: what a page is
 // sent as it connects (the output kept for it) drawn on a terminal of its size here
-async function codexAsk(past, cols, rows) {
+async function codexRows(past, cols, rows) {
   const { Terminal } = require('@xterm/headless'), { Unicode11Addon } = require('@xterm/addon-unicode11');
   const vt = new Terminal({ cols, rows, allowProposedApi: true });
   try {
@@ -2411,8 +2411,11 @@ async function codexAsk(past, cols, rows) {
     await new Promise((ok) => vt.write(past, ok));
     const b = vt.buffer.active, out = [];
     for (let i = 0; i < vt.rows; i++) out.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
-    return require('./screen.js').parseCodexScreen(out).menu;
+    return out;
   } finally { vt.dispose(); }
+}
+async function codexAsk(past, cols, rows) {
+  return require('./screen.js').parseCodexScreen(await codexRows(past, cols, rows)).menu;
 }
 // A Codex screen on a question of its own (hooks to trust, a folder, an update…) instead of its input box: its first line,
 // for the 管家 to pass on. null at its input box, or with nothing to tell (still starting: typed to as before)
@@ -2439,10 +2442,10 @@ async function untilReady(live, ms = 600000) {
   }
 }
 // as the page sends a message: pasted in one piece, then Enter; whether it got to work
-async function pasteEnter(key, text) {
-  await webPost('/api/input', { key, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
+async function pasteEnter(key, text, id) {
+  await webPost('/api/input', { key, id, by: 'butler', data: `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` });
   await sleep(400);
-  await webPost('/api/input', { key, by: 'butler', data: '\r' });
+  await webPost('/api/input', { key, id, by: 'butler', data: '\r' });
 }
 async function typeIn(key, live, text) {
   await pasteEnter(key, text);
@@ -2453,8 +2456,13 @@ async function typeIn(key, live, text) {
 // turn goes on; 2 minutes at most: a permission it asks keeps its turn going, and isn't read yet. Taken in: what it was
 // sent is its last message from you (within 20 s)
 async function gptUntilReady(s, ms = 120000) { // as the web service tells it: at work in the Codex running there
-  for (const end = Date.now() + ms; (await webPost(`/api/gpt?id=${encodeURIComponent(s.id)}`, null, 'GET')).busy; await sleep(2000))
-    if (Date.now() >= end) throw new Error('它一直在忙，或者在等人确认（GPT 的确认还认不出来），没有发。用 chat look 看看，或让用户在网页上打开它');
+  for (const end = Date.now() + ms; ; await sleep(2000)) {
+    const run = await webPost(`/api/gpt?id=${encodeURIComponent(s.id)}`, null, 'GET');
+    if (run.wait) throw new Error('GPT 在等人确认，没有发。请用户在网页上打开它回答');
+    if (!run.pid || (s.pid && run.pid !== s.pid)) throw new Error('这个 GPT 对话的终端已变，没有发');
+    if (!run.busy) return;
+    if (Date.now() >= end) throw new Error('它一直在忙，没有发。用 chat look 看看');
+  }
 }
 // A Gemini one for the 管家's commands: done with its turn (its screen and its record) and asking nothing (a question:
 // told, not typed into); 2 minutes at most. Taken in: what it was sent is its last message from you (within 20 s)
@@ -2463,6 +2471,7 @@ async function gemUntilReady(s, key, ms = 120000) {
     const sc = require('./screen.js').parseAgyScreen((await screenRows(key, { max: 6000, still: 800 })) ?? []);
     if (sc.menu || sc.writing) throw new Error('它在等人回答问题，先用 chat look 看它在问什么');
     const run = await webPost(`/api/gem?id=${encodeURIComponent(s.id)}`, null, 'GET');
+    if (run.wait) throw new Error('它在等人回答问题，先用 chat look 看它在问什么');
     if (!sc.busy && !run.busy) return;
     if (Date.now() >= end) throw new Error('它一直在忙，没有发。用 chat look 看看');
   }
@@ -2555,7 +2564,7 @@ async function chatSay(ref, text, before, ask) { // ask: a GPT 聊天 one's mode
     if (stuck != null) throw new Error(`「${s.title}」的 GPT 停在它自己的一个问题上（${stuck}），没有发。请用户在网页上打开它，切到「终端」回答一次`);
     await gptUntilReady(s);
     await before?.(s.id);
-    await pasteEnter(key, text);
+    await pasteEnter(key, text, s.id);
     const went = await gptWent(s.home, s.id, text);
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(went ? `已发给「${s.title}」，它开始干活了。` : `已发给「${s.title}」，但还没看到它收下，稍后用 chat look 看看。`);
@@ -5103,7 +5112,7 @@ async function web() {
     // started here has a record once Claude wrote the first message (its session file, named by its pid, says
     // which conversation it is), until then none.
     // a GPT conversation as the 管家's chat look asks: running here (its Codex is nowhere else), and at work
-    'GET /api/gpt': (q) => { const s = gptSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: !!s?.web, busy: !!s?.busy }; },
+    'GET /api/gpt': (q) => { const s = gptSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: !!s?.web, busy: !!s?.busy, wait: !!s?.wait }; },
     // a Gemini one as the 管家's chat look asks: running (here, or in a terminal window), at work, asking (its record)
     'GET /api/gem': (q) => { const s = gemSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: s?.web !== false, busy: !!s?.busy, wait: !!s?.wait }; },
     'GET /api/history': (q) => {
@@ -5259,7 +5268,7 @@ async function web() {
         if (t) return { key: t.key, kind: 'pty' };
         const s = gptSessions().find((x) => x.id === b.id);
         if (!s) throw new Error('找不到这个对话');
-        if (s.pid && !s.web) { const t = mirror(s.pid); t.codex = true; return { key: t.key, kind: t.kind }; } // in a terminal window: shown from there, as a Claude is (not a second Codex on it)
+        if (s.pid && !s.web) { const t = mirror(s.pid); t.codex = s.id; return { key: t.key, kind: t.kind }; } // in a terminal window: shown from there, as a Claude is (not a second Codex on it)
         if (b.live) throw new Error('这个对话已经不在运行了');
         if (doing.get(s.id) === 'change') throw new Error('这个对话正在改名或删除，稍等一下');
         return { key: startGpt(s.acct + 1, s.cwd, s.id, cols, rows, s.accountId).key, kind: 'pty' };
@@ -5387,7 +5396,8 @@ async function web() {
       if (!t || t.gone) throw new Error('这个终端已经结束');
       // the 管家 (chat say, pick) doesn't type where you typed words in the last 2 minutes: yours and its would mix.
       // Keys a page sends by itself (focus reports, arrows, Enter) aren't words.
-      if (b.by === 'butler') { if (Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户两分钟内在这个对话里打过字，先别发，过一会儿再试'); }
+      const checkTyped = () => { if (Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户两分钟内在这个对话里打过字，先别发，过一会儿再试'); };
+      if (b.by === 'butler') checkTyped();
       else if (/[^\x00-\x1f\x7f]/.test(String(b.data).replace(/\x1b(\[[0-9;?]*[A-Za-z~]|O.)/g, ''))) t.typed = Date.now();
       if (t.gem && !t.gem.id && String(b.data).includes('\r')) t.gem.enters = [...t.gem.enters.slice(-20), Date.now()];
       if (t.gem && b.data === '\x1b') setTimeout(() => gemPcScan().catch(() => {}), 800); // Esc: a turn it cut short, in its log by then
@@ -5402,6 +5412,21 @@ async function web() {
       const { data, words } = codexKeys(b.data);
       await (t.q = (t.q ?? Promise.resolve()).catch(() => {}).then(async () => {
         if (data === '\r') { const w = (t.wordsAt ?? 0) + 600 - Date.now(); if (w > 0) await sleep(w); }
+        if (b.by === 'butler' && data !== '\x03') { // the prompt can change between a paste and its queued Enter
+          const stamp = t.gpt?.outs ?? t.frame, rows = await codexRows(replay(t), t.w, t.h);
+          const sc = require('./screen.js').parseCodexScreen(rows);
+          if (sc.menu || t.gpt?.ask || codexBlocked(rows) != null) {
+            t.wordsUnsent = false; // the user's next Enter belongs to this menu
+            throw new Error('GPT 在等人确认，已暂停输入，请用户在网页上回答');
+          }
+          if (!rows.some((r) => r.trim()) || sc.busy || sc.starting || stamp !== (t.gpt?.outs ?? t.frame)) throw new Error('GPT 的输入框还没准备好，已暂停输入');
+          if (b.id) {
+            gptCache = null;
+            const s = gptSessions().find((x) => x.id === b.id);
+            if (!s?.pid || s.pid !== t.pid || (t.gpt?.id ?? t.codex) !== b.id || s.wait || s.busy) throw new Error('GPT 对话已变、在忙或在等人确认，已暂停输入');
+          }
+          checkTyped();
+        }
         if (t.gone) throw new Error('这个终端已经结束');
         await write(data === '\r' && t.wordsUnsent ? CODEX_END + data : data);
         if (words) { t.wordsAt = Date.now(); t.wordsUnsent = true; } else if (data.includes('\r')) t.wordsUnsent = false;

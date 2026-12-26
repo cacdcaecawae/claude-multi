@@ -1658,6 +1658,32 @@ if (SESSION0) {
   // again, told again; nothing written since the last look: not read again
   const askRows = ['› 建个文件夹', '', '    ▸ Running mkdir out', '', '  Would you like to run the following command?', '', '  $ mkdir out', '', '',
     '› 1. Yes, proceed (y)', '  2. Yes, and don\'t ask again for commands that start with `mkdir out` (p)', '  3. No, and tell Codex what to do differently (esc)', '', '  Press enter to confirm or esc to cancel'];
+  // A worker may finish by asking, or open a prompt in the delay between the paste and Enter.
+  const ready = (states) => vm.runInNewContext(fn(js, 'gptUntilReady') + ';gptUntilReady;', {
+    webPost: async () => states.shift(), sleep: async () => {}
+  })({ id: 'T1', pid: 7 });
+  await assert.rejects(ready([{ pid: 7, busy: true }, { pid: 7, wait: true }]), /等人确认/);
+  await assert.rejects(ready([{ pid: 8 }]), /终端已变/);
+  await ready([{ pid: 7, busy: false }]);
+  const posted = [], bot = { key: 'auto', by: 'butler', id: 'T1' }, run = { pid: 7, id: 'T1' };
+  const box = { pid: 7, w: 100, h: 30, kind: 'pty', gpt: { id: 'T1' }, proc: { write: (v) => posted.push(v) }, buf: '› Ask Codex to do anything' };
+  terms.set('auto', box);
+  const send = vm.runInNewContext(fn(js, 'codexRows') + '\n' + api('input', 'resize'), {
+    terms, require, codexBlocked: require('./claude-multi').codexBlocked, codexKeys: require('./claude-multi').codexKeys, CODEX_END,
+    replay: (t) => t.buf, gptSessions: () => [run], gptCache: null, sleep: async () => { box.buf = askRows.join('\r\n'); }
+  });
+  await send(null, { ...bot, data: 'test' });
+  await assert.rejects(send(null, { ...bot, data: '\r' }), /等人确认/);
+  await assert.rejects(send(null, { ...bot, data: 'blocked' }), /等人确认/);
+  assert.deepEqual(posted, ['test']);
+  await send(null, { key: 'auto', data: '\r' }); assert.deepEqual(posted, ['test', '\r']);
+  box.buf = '› Ask Codex to do anything';
+  for (const diff of [{ pid: 8 }, { wait: true }, { busy: true }]) {
+    Object.assign(run, { pid: 7, wait: false, busy: false }, diff);
+    await assert.rejects(send(null, { ...bot, data: 'blocked' }), /已暂停输入/);
+  }
+  assert.equal(posted.length, 2);
+
   const gnotes = [], gt = { w: 100, h: 30, cwd: path.join('C:', 'work', 'proj'), pid: 7, buf: askRows.join('\r\n'), gpt: { id: 'T1', outs: 1, outAt: Date.now() } };
   const gctx = { gptLive: () => [gt], codexAsk: require('./claude-multi').codexAsk, replay: (t) => t.buf, gptSessions: () => [{ id: 'T1', title: '建文件夹' }], path, gptCache: 'kept',
     dropNote: (n, pid) => gnotes.push([n.kind, n.id, n.title, n.project, n.gpt, pid]) };
