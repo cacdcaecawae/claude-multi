@@ -1209,7 +1209,7 @@ const press = async (key, shift = false) => {
     const c = makeConv({ id: 'B2', acct: 1 }, 'B2'); c.g = g2; g2.tabs.push(c); g2.body.append(c.el); drawTabs(g2); await wait(100);
     out.push(vis(g1), vis(g2)); fold(g1, true); out.push(vis(g1), shut(g1).offsetTop < g1.strip.offsetTop); fold(g1, false); focusGroup(g2);
     state.notes = [{ id: 'B2', kind: 'done', at: 1, by: 'you' }];
-    shut(g2).click(); await wait(200);
+    shut(g2).click(); // closeAll is synchronous. The next state poll replaces the browser-only notification fixture.
     out.push(groups.length, focusG === g1, allConvs().length, b.closed, c.closed, c.started, state.notes.length); state.notes = [];
     shut(g1).click(); await wait(200);
     out.push(groups.length, allConvs().length, a.closed, vis(g1)); return out.join(' | '); })()`),
