@@ -234,15 +234,21 @@ function ask(q) {
 
 // A new account's folder, acct-<day>-<n>: the shared files linked in, your preferences (theme, onboarding) copied.
 // settings(id): its own settings.json (an API account's), written first so the shared one isn't linked in its place.
-function accountDir(settings) {
+function reserveAccount(prefix) {
   fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, ''); // local YYYYMMDD
-  let id, dir;
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, failed profiles keep their number
-    id = `acct-${day}-${String(n).padStart(3, '0')}`;
-    dir = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(dir); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
+  const reg = load(); // a removed account's directory is gone but its history and caches still use its ID
+  const used = new Set(['profiles', 'removed', 'gpt', 'removedGpt', 'gemini', 'removedGemini']
+    .flatMap((k) => (reg[k] ?? []).map((a) => a.id)));
+  for (let n = 1; ; n++) {
+    const id = `${prefix}-${day}-${String(n).padStart(3, '0')}`;
+    if (used.has(id)) continue;
+    const dir = path.join(ACCOUNTS, id);
+    try { fs.mkdirSync(dir); return { id, dir }; } catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
+}
+function accountDir(settings) {
+  const { id, dir } = reserveAccount('acct');
   try {
     if (settings) fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(settings(id), null, 2) + '\n');
     ensureLinks(dir);
@@ -729,6 +735,8 @@ const stillClaude = (js) => { const starts = procStarts(js.map((j) => j.pid)); r
 // leaves out one with nothing said yet (no record), no title, or its folder gone.
 // ponytail: one the web service has just spawned writes its file within a moment; that moment isn't covered
 const runsOn = (dir) => stillClaude(sessionFiles(dir)).length > 0;
+// Keep local PIDs numeric for web-terms.json. A remote PID is unique only on that machine.
+function termPid({ pid, mac }) { return mac ? `${mac}:${pid}` : pid; }
 function listSessions(reg, heads = readHeads) {
   const live = new Map(), found = new Map(), alive = [];
   // and the Macs', as the web service copies them here (acct -1: none of this PC's accounts; mac: which one's)
@@ -745,7 +753,7 @@ function listSessions(reg, heads = readHeads) {
     }
   }
   for (const j of stillClaude(alive)) live.set(j.sessionId, j);
-  // a Mac's pid negative: never one of this PC's. shortcut: two Macs' Claudes with one pid would be taken for each other; give an entry its own sign if that bites
+  // Negative on the wire so a remote PID can never be used as a local one.
   for (const m of macs) for (const j of macLive(m)) live.set(j.sessionId, { ...j, pid: -j.pid });
   const macTo = Object.fromEntries(macs.map((m) => [m.id, macFolders(m)])); // a Mac project folder's folder here
   let webPids = new Set(); // the Claudes the web service runs (web-terms.json, written by it)
@@ -781,7 +789,7 @@ function listSessions(reg, heads = readHeads) {
     const pid = live.get(s.id)?.pid ?? null, st = live.get(s.id)?.status;
     // busy: answering or running a command (its session file's status), for 换账号继续's 答完再换; wait: on a question for you
     // a Mac one: shown in the folder here its project folder is for (macCwd: where it runs there)
-    out.push({ ...s, cwd: (s.mac && macPcOf(cwd, macBy.get(s.mac), macTo[s.mac])) || cwd, ...(s.mac && { macCwd: cwd }), ...(sdk && { sdk }), title, prompt: prompt === title ? null : prompt, pid, req, web: !!pid && webPids.has(pid), busy: st === 'busy' || st === 'shell', wait: st === 'waiting',
+    out.push({ ...s, cwd: (s.mac && macPcOf(cwd, macBy.get(s.mac), macTo[s.mac])) || cwd, ...(s.mac && { macCwd: cwd }), ...(sdk && { sdk }), title, prompt: prompt === title ? null : prompt, pid, req, web: !!pid && webPids.has(termPid({ pid, mac: s.mac })), busy: st === 'busy' || st === 'shell', wait: st === 'waiting',
       who: s.mac ? macBy.get(s.mac).label : reg.profiles[s.acct].label.split('@')[0] });
   }
   const files = new Set([...found.values()].map((s) => s.file));
@@ -1164,13 +1172,7 @@ function gptWho(home) {
 function newGpt() {
   const codex = codexCmd();
   if (!codex) { console.log('没找到 codex，先装好 Codex：npm i -g @openai/codex'); return null; }
-  fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
-  let id, home;
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, as newProfile's
-    id = `gpt-${day}-${String(n).padStart(3, '0')}`; home = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(home); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  }
+  const { id, dir: home } = reserveAccount('gpt');
   for (const f of ['config.toml', 'AGENTS.md']) try { fs.copyFileSync(path.join(CODEX_SHARED, f), path.join(home, f)); } catch {}
   for (const d of ['skills', 'rules', 'prompts']) if (fs.existsSync(path.join(CODEX_SHARED, d))) try { fs.symlinkSync(path.join(CODEX_SHARED, d), path.join(home, d), 'junction'); } catch {}
   log('gpt_created', { profile_id: id });
@@ -1563,13 +1565,7 @@ async function newGemini(running = agyRunning) {
   if (await running()) { console.log('有 Gemini（agy）在运行：先结束它，再加账号'); return null; }
   const reg = load(), first = !geminiAccounts(reg).length, was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn);
   if (was && ![0, 3].includes((await agyCred('save', gemLogin(was.home))).status)) { console.log('现在在线的 Gemini 账号的登录没能存下来，先不加新账号'); return null; }
-  let id, home;
-  fs.mkdirSync(ACCOUNTS, { recursive: true });
-  const day = new Date().toLocaleDateString('sv').replace(/-/g, '');
-  for (let n = 1; ; n++) { // mkdir without recursive is the uniqueness check, as newGpt's
-    id = `gemini-${day}-${String(n).padStart(3, '0')}`; home = path.join(ACCOUNTS, id);
-    try { fs.mkdirSync(home); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  }
+  const { id, dir: home } = reserveAccount('gemini');
   update((x) => { x.geminiOn = null; }); // the entry is no account's from here till it's this one's, or the one before's again
   // (the first's) agy's own sign-in, from before there were accounts: kept here till one is made, so one cut short (its
   // window closed) gets it back the next time; kept as it is when the entry has none to keep now
@@ -1627,7 +1623,11 @@ function removeGemini(n) {
   const g = geminiAccounts()[n - 1];
   if (!g) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); }
   canRecycle();
-  update((r) => { r.gemini = (r.gemini ?? []).filter((x) => x.id !== g.id); if (r.geminiOn === g.id) r.geminiOn = null; });
+  update((r) => {
+    r.gemini = (r.gemini ?? []).filter((x) => x.id !== g.id);
+    (r.removedGemini ??= []).push({ id: g.id, label: g.label });
+    if (r.geminiOn === g.id) r.geminiOn = null;
+  });
   log('gemini_removed', { profile_id: g.id });
   const r = recycle([g.home]);
   if (fs.existsSync(g.home)) console.log(`已移除 Gemini 账号 ${g.label}，但文件夹没能放进回收站（${(r.stderr || '').trim().split('\n')[0]}），可以之后手动删：${g.home}`);
@@ -1834,6 +1834,7 @@ async function gemDelete(id, bin = recycle) {
   const a = path.join(GEMINI_HOME, 'antigravity-cli'), title = listGemini().find((x) => x.id === id)?.title ?? '这个对话';
   const files = [path.join(a, 'brain', id), ...['', '-wal', '-shm'].map((x) => path.join(a, 'conversations', `${id}.db${x}`)),
     path.join(a, 'annotations', `${id}.pbtxt`), path.join(a, 'presence', `${id}.lock`)].filter((p) => fs.existsSync(p));
+  if (files.length) tokenStats(); // the shared transcript goes to the bin, so count its latest steps first
   const r = files.length ? await bin(files) : { status: 0 };
   if (r.status !== 0 || files.some((p) => fs.existsSync(p))) throw new Error(`删除失败：${(r.stderr || '').trim().split('\n')[0] || '可能有 agy 开着它的文件'}`);
   try { gemDb('delete from conversation_summaries where conversation_id = ?', id); } catch {}
@@ -4644,7 +4645,7 @@ async function web() {
     terms.set(key, t);
     return t;
   }
-  const where = (s) => [...terms.values()].find((t) => !t.gone && t.pid === s.pid); // ours, or a window here
+  const where = (s) => [...terms.values()].find((t) => !t.gone && termPid(t) === termPid(s)); // ours, or a window here
   // what a page gets first: our terminal's output; for a window here, the record before what its reader kept,
   // the kept lines, then pushed off the screen (a newline per row) so the frame doesn't cover them, and the frame
   function replay(t) {
@@ -4658,7 +4659,7 @@ async function web() {
   // for the island and `claude-multi attach`: which running conversations are ours
   function saveTerms() {
     const up = [...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid); // a GPT one's too: the island opens it here
-    try { writeWhole(WEB_TERMS, JSON.stringify(up.map((t) => t.pid))); } catch {}
+    try { writeWhole(WEB_TERMS, JSON.stringify(up.map(termPid))); } catch {}
   }
   // and which conversations run here, by id (one just started has it once listed: looked at every 10 s too). A service
   // killed never writes again, so after a restart this says what ran, and each is continued.
@@ -4667,8 +4668,8 @@ async function web() {
   let ranHere = null;
   function saveRun() {
     try {
-      const pids = new Set([...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid).map((t) => t.pid));
-      const now = JSON.stringify([...sessions().filter((s) => s.pid && pids.has(s.pid)).map((s) => s.id), // (a Gemini one's: gem:<id>)
+      const pids = new Set([...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid).map(termPid));
+      const now = JSON.stringify([...sessions().filter((s) => s.pid && pids.has(termPid(s))).map((s) => s.id), // (a Gemini one's: gem:<id>)
         ...gemLive().filter((t) => t.gem.id).map((t) => `gem:${t.gem.id}`)]);
       if (now !== ranHere) { writeWhole(WEB_RUN, now); ranHere = now; }
     } catch {}
@@ -4688,7 +4689,7 @@ async function web() {
         for (const d of ls(path.join(t.dir, 'projects'))) if (fs.existsSync(path.join(t.dir, 'projects', d, `${id}.jsonl`))) t.file = path.join(t.dir, 'projects', d, `${id}.jsonl`);
       }
     } catch {} // caught mid-write: as it was
-    else if ((t?.kind === 'pc' || t?.mac) && t.pid) { const s = sessions().find((x) => x.pid === t.pid); if (s) t.file = s.file; } // a window's, a Mac's: by the list
+    else if ((t?.kind === 'pc' || t?.mac) && t.pid) { const s = sessions().find((x) => termPid(x) === termPid(t)); if (s) t.file = s.file; } // a window's, a Mac's: by the list
     // (a path gone since: a 换账号继续 moved the record to the other account; found again by its id)
     return { t, file: t?.file === undefined || (t.file && !fs.existsSync(t.file)) ? sessions().find((x) => x.id === q.get('id'))?.file : t.file };
   }
@@ -5614,7 +5615,8 @@ function tokenRoots(reg = load()) {
     // beside its own (those last: tokenStats takes them out of the rows)
     .concat(macList(reg).map((m) => ({ id: m.id, label: m.label, dir: path.join(macHome(m), 'projects'), mac: m.id, icon: m.icon ?? null })),
       // each Gemini account (gem: its A number): all of theirs in agy's one folder of records (brain), told apart in tokenStats
-      geminiAccounts(reg).map((g, i) => ({ id: g.id, label: g.label, gem: i + 1, brain: path.join(GEMINI_HOME, 'antigravity-cli', 'brain') })),
+      [...geminiAccounts(reg), ...(reg.removedGemini ?? []).map((g) => ({ ...g, label: `${g.label}（已移除）` }))]
+        .map((g, i) => ({ id: g.id, label: g.label, gem: i + 1, brain: path.join(GEMINI_HOME, 'antigravity-cli', 'brain') })),
       // each GPT account (gpt: its G number; a removed one's after them, as a removed Claude account's): its Codex's
       // records, the archived ones too (删除 archives one)
       [...gptAccounts(reg), ...(reg.removedGpt ?? []).map((g) => ({ ...g, label: `${g.label}（已移除）` }))]
@@ -5689,6 +5691,13 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
       moves.get(j.session_id).push([Date.parse(j.timestamp), j.profile_id]);
     }
   } catch {}
+  // Older registries forgot removed Gemini accounts. Their logged steps must not move to a surviving account.
+  const knownGem = new Set(roots.filter((r) => r.gem).map((r) => r.id));
+  if (knownGem.size) {
+    const missing = [...new Set(gemOnAt.map(([, id]) => id))].filter((id) => id && !knownGem.has(id));
+    if (missing.length) roots = [...roots.filter((r) => !r.other),
+      ...missing.map((id, i) => ({ id, label: `${id}（已移除）`, gem: knownGem.size + i + 1 })), ...roots.filter((r) => r.other)];
+  }
   const ranBy = (sid, ts) => { let o = null; for (const [t, id] of moves.get(sid) ?? []) if (t <= ts) o = id; return o; };
   // A reply found in several files counts at its largest; on a tie, in the file of the account it was made on, and
   // before any copy (or with no time) in the oldest file: the first account's, a copy being newer.
@@ -5701,6 +5710,7 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
   // its conversation, under projects\<folder>\: <id>.jsonl, or a subagent's record in the side folder <id>\
   const sidOf = (ri, f) => path.relative(roots[ri].dir, f).split(path.sep)[1]?.replace(/\.jsonl$/, '');
   roots.forEach((r, ri) => {
+    if (r.gem) return; // every Gemini account shares the same brain, read once below
     for (const f of r.arch ? walk(r.arch, walk(r.dir)) : walk(r.dir)) {
       let st; try { st = fs.statSync(f); } catch { continue; } // gone since the walk (Claude's cleanup, a delete): its cached replies stay, below
       const size = st.size;
@@ -5759,11 +5769,20 @@ function tokenStats(roots = tokenRoots(), cacheFile = path.join(ROOT, 'tokens-ca
     }
   });
   // The Gemini ones (agy's records, every account's in one folder): a model step's usage (input not cached, output with
-  // its thinking, cache reads), each the account's that was on when it was made (before any switch logged, or one
-  // removed since: the first's). A step once, by its index and time (a /rewind writes over an index: both counted).
+  // its thinking, cache reads), each the account that was on when it was made. Before the first log entry use the
+  // oldest account, even if removed since. A step once, by its index and time (a /rewind writes over an index: both counted).
   // shortcut: a record read whole the first time (agy's are a few MB at most); read in pieces as Claude's if one grows to hundreds
   const gems = roots.map((r, ri) => [r, ri]).filter(([r]) => r.gem);
-  const gemCount = (c) => { for (const x of c.recs) { let id = null; for (const [t, p] of gemOnAt) if (t <= x[9]) id = p; best.set(x[0], { x, ri: (gems.find(([r]) => r.id === id) ?? gems[0])[1], born: 0, rank: 0 }); } };
+  const byGemId = new Map(gems.map(([g, i]) => [g.id, i]));
+  const firstGem = gems.reduce((a, b) => a && a[0].id < b[0].id ? a : b, null);
+  const gemCount = (c) => {
+    for (const x of c.recs) {
+      let id = null;
+      for (const [t, p] of gemOnAt) if (t <= x[9]) id = p;
+      const ri = id ? byGemId.get(id) : firstGem[1];
+      if (ri != null) best.set(x[0], { x, ri, born: 0, rank: 0 });
+    }
+  };
   if (gems.length) {
     let ids = []; try { ids = fs.readdirSync(gems[0][0].brain); } catch {}
     for (const id of ids) {

@@ -242,6 +242,10 @@ assert.equal(t.total, 2); near(t.usd, (1 + 1 * 2) * 4 / 1e6);
   assert.deepEqual([t.accounts[2].total, t.accounts[2].usd.toFixed(2)], [6e6, '41.20']); // Hydrogen $7.50 out, read on once
   fs.rmSync(path.join(brain, 'g2'), { recursive: true }); // deleted: still counted
   assert.equal(tokenStats(gr, cache, log).total, 9e6);
+  // Removing an account leaves its historic steps on it even though its number changes.
+  const after = require('./claude-multi').tokenRoots({ profiles: [], gemini: [{ id: 'gb', label: 'B' }], removedGemini: [{ id: 'ga', label: 'A' }] });
+  for (const g of after) g.brain = brain;
+  assert.deepEqual(tokenStats(after, cache, log).accounts.map((a) => [a.label, a.total]), [['B', 6e6], ['A（已移除）', 3e6]]);
 }
 // GPT (Codex): its records' responses (input with its cached part in it, output), each at the model its turn named and
 // the tier its settings said (Fast: 2x), at OpenAI's prices; one read on as it grows (the model and tier kept from before);
@@ -1516,6 +1520,16 @@ if (SESSION0) {
     return s.slice(start, end + indent.length + 2);
   };
   const api = (name, next) => '(' + part(js, `'POST /api/${name}': `, `    'POST /api/${next}'`).replace(/^.*?: /, '').replace(/\n    },[\s\S]*$/, '\n    }') + ')';
+  {
+    const accounts = path.join(TEST_HOME, 'reserve'), day = new Date().toLocaleDateString('sv').replace(/-/g, '');
+    const load = () => ({ profiles: [], removed: [{ id: 'acct-' + day + '-001' }], removedGpt: [{ id: 'gpt-' + day + '-001' }],
+      removedGemini: [{ id: 'gemini-' + day + '-001' }] });
+    const reserve = vm.runInNewContext(fn(js, 'reserveAccount') + ';reserveAccount;', { fs, path, ACCOUNTS: accounts, load });
+    for (const prefix of ['acct', 'gpt', 'gemini']) {
+      assert.equal(reserve(prefix).id, prefix + '-' + day + '-002');
+      assert.equal(reserve(prefix).id, prefix + '-' + day + '-003');
+    }
+  }
 
   // The final setup output inherits the web updater's log file.
   const installed = part(js, "  if (!(await up()))", '\n}');
@@ -1576,6 +1590,24 @@ if (SESSION0) {
   files = ['B.jsonl']; assert.match(recordOf(query).file, /B\.jsonl$/);
   corrupt = true; assert.match(recordOf(query).file, /B\.jsonl$/);
   corrupt = false; marker = 'C'; assert.equal(recordOf(query).file, null);
+  // Machines have separate PID spaces. The terminal, transcript and restart list all use the same identity.
+  {
+    const list = ['west', 'east'].map((mac) => ({ id: mac, mac, pid: -808, file: mac + '.jsonl' }));
+    const terms = new Map(list.map(({ mac, pid }) => [mac, { key: mac, kind: 'pty', mac, pid }]));
+    const saved = {};
+    const ctx = { terms, sessions: () => list, gemLive: () => [], WEB_RUN: 'run', WEB_TERMS: 'terms',
+      writeWhole: (file, data) => { saved[file] = JSON.parse(data); }, fs: { existsSync: () => true } };
+    const code = [part(js, 'function termPid(', '\n'), part(js, '  const where = (s) =>', '\n'), fn(js, 'recordOf', '  '),
+      fn(js, 'saveTerms', '  '), 'let ranHere = null;', fn(js, 'saveRun', '  '), '({ where, recordOf, saveTerms, saveRun })'];
+    const svc = vm.runInNewContext(code.join('\n'), ctx);
+    for (const s of list) {
+      assert.equal(svc.where(s).key, s.mac);
+      assert.equal(svc.recordOf(new URLSearchParams({ key: s.mac })).file, s.file);
+    }
+    terms.delete('west'); svc.saveTerms(); svc.saveRun();
+    assert.deepEqual(saved, { terms: ['east:-808'], run: ['east'] });
+    assert.equal(svc.where(list[0]), undefined);
+  }
 
   // A Writable can fail after write() returns. The API must await its callback, for both GPT and Claude mirrors.
   const { CODEX_END } = require('./claude-multi');
@@ -2496,8 +2528,12 @@ if (process.platform === 'win32') {
     fs.mkdirSync(path.join(GEM, d), { recursive: true }); fs.writeFileSync(path.join(GEM, d, f), 'x');
   }
   const regNow = JSON.parse(fs.readFileSync(regFile, 'utf8')); // (the tests after this one change it before it goes on)
+  const latest = path.join(GEM, 'brain', 'c-new', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.appendFileSync(latest, '\n' + JSON.stringify({ step_index: 22, model: 'gemini-4-neon-high', input_tokens: 11, output_tokens: 4, created_at: '2026-11-20T10:06:00Z' }) + '\n');
   (async () => { // (the web service's bin: in the background)
     const gone = []; await gemDelete('c-new', async (p) => { gone.push(...p.map((x) => path.relative(GEM, x))); p.forEach((x) => fs.rmSync(x, { recursive: true })); return { status: 0 }; });
+    const counted = tokenStats(require('./claude-multi').tokenRoots(regNow)).accounts.filter((a) => a.gem);
+    assert.equal(counted.reduce((total, a) => total + a.total, 0), 15, 'a never-counted conversation keeps its usage');
     assert.deepEqual([gone, listGemini(regNow).map((s) => s.id), dbTitle('c-new'), 'c-new' in JSON.parse(fs.readFileSync(path.join(TEST_HOME, '.claude-multi', 'gem-titles.json'), 'utf8'))],
       [[path.join('brain', 'c-new'), path.join('conversations', 'c-new.db'), path.join('annotations', 'c-new.pbtxt'), path.join('presence', 'c-new.lock')], ['c-old'], null, false]);
   })().catch((e) => { console.error(e); process.exitCode = 1; });
