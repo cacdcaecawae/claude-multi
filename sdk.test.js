@@ -40,9 +40,11 @@ test('a new one: its own id up front (sessionId), on the API provider, every tie
   gate();
   await until(() => !s.view(id).busy);
   assert.deepEqual([s.view(id).err, ended], ['', [id]]);
+  assert.equal(s.origin(id), null);
   s.send({ id, configDir: 'C:/acct', cwd: 'C:/work', text: '再来', model: 'gpt-6' }); // a model not offered: the first one
   await until(() => calls.length === 2 && !s.view(id).busy);
   assert.deepEqual([calls[1].options.resume, calls[1].options.sessionId, calls[1].options.model], [id, undefined, 'anthropic/claude-opus-5-5']);
+  assert.equal(s.origin(id), null);
   // 思考强度: Claude Code's default (xhigh) unless one of its levels is asked; one it hasn't: the default
   assert.deepEqual([calls[0].options.effort, calls[1].options.effort], ['xhigh', 'xhigh']);
   for (const [asked, sent] of [['low', 'low'], ['max', 'max'], ['turbo', 'xhigh']]) {
@@ -99,13 +101,16 @@ test('one whose first message made no record (the SDK didn\'t load): where it ru
   const { lib, calls } = fakeLib(() => [INIT, OK]);
   let fail = true;
   const s = createSdk({ lib: async () => { if (fail) throw new Error('Agent SDK 没装上：npm ERR! network'); return lib(); }, exe: 'claude', envOf: () => ({}) });
-  const { id } = s.send({ id: null, configDir: 'C:/a', cwd: 'C:/w', text: 'hi' });
+  const { id } = s.send({ id: null, accountId: 'A', configDir: 'C:/a', cwd: 'C:/w', text: 'hi' });
   await until(() => !s.view(id).busy);
-  assert.deepEqual([s.view(id).err, s.origin(id), s.origin('nobody')], ['Agent SDK 没装上：npm ERR! network', { configDir: 'C:/a', cwd: 'C:/w' }, null]);
+  assert.deepEqual([s.view(id).err, s.origin(id), s.origin('nobody')], ['Agent SDK 没装上：npm ERR! network', { accountId: 'A', configDir: 'C:/a', cwd: 'C:/w' }, null]);
   fail = false;
   s.send({ id, fresh: true, ...s.origin(id), text: '再来' });
   await until(() => calls.length === 1 && !s.view(id).busy);
   assert.deepEqual([calls[0].options.sessionId, calls[0].options.resume, calls[0].options.cwd, s.view(id).err], [id, undefined, 'C:/w', '']);
+  assert.equal(s.origin(id), null);
+  s.forget(id);
+  assert.deepEqual(s.view(id), { busy: false });
 });
 
 test('停止 while the SDK is still being installed: the turn ends at once, no error; the install goes on for the next', async () => {
@@ -217,10 +222,25 @@ test('a turn that failed says why; an SDK that won\'t load too', async () => {
   assert.equal(none.view(n).err, 'Agent SDK 没装上：npm ERR! network');
 });
 
-test('what a tool would do, shown short; answers only for the questions asked; every tier on the API provider', () => {
+test('long commands and plans are displayed exactly as authorized', async () => {
+  for (const [tool, key] of [['Bash', 'command'], ['ExitPlanMode', 'plan']]) {
+    const input = { [key]: 'echo 示例\n'.repeat(400) + '最后一行' };
+    let got;
+    const { lib } = fakeLib(() => [INIT, async (o) => { got = await o.canUseTool(tool, input); return OK; }]);
+    const sdk = createSdk({ lib, exe: 'claude', envOf: () => ({}) });
+    const { id } = sdk.send({ text: 'test' });
+    await until(() => sdk.view(id).ask);
+    const { n, what } = sdk.view(id).ask;
+    assert.equal(what, input[key]);
+    sdk.answer({ id, n, allow: true });
+    await until(() => !sdk.busy(id));
+    assert.equal(got.updatedInput[key], what);
+  }
+});
+
+test('what a tool would do, shown in full; answers only for the questions asked; every tier on the API provider', () => {
   assert.deepEqual(askView({ tool: 'ExitPlanMode', input: { plan: '1. 改 a\n2. 改 b' } }), { tool: 'ExitPlanMode', what: '1. 改 a\n2. 改 b', why: '' });
   assert.equal(askView({ tool: 'mcp__x__y', input: { a: 1 } }).what, '{"a":1}');
-  assert.equal(askView({ tool: 'Bash', input: { command: 'x'.repeat(3000) } }).what.length, 2000);
   assert.deepEqual(askView({ tool: 'AskUserQuestion', input: {} }), { tool: 'AskUserQuestion', questions: [] });
   assert.deepEqual(answersOf({ questions: [{ question: 'a' }] }, null), {});
   assert.deepEqual(answersOf({ questions: [{ question: 'a' }] }, { a: ['x', 1] }), {});

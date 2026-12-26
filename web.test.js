@@ -322,8 +322,10 @@ const press = async (key, shift = false) => {
   assert.deepEqual(sdkPosts.shift(), ['send', { id: null, acct: 1, dir: 'C:/test', text: '整理一下', paths: [], model: 'claude-sonnet-5-5', effort: 'medium' }]);
   assert.deepEqual(await evaluate("[focusG.active.id, document.querySelector('.pane.on .go').dataset.m, document.querySelector('.pane.on .live .hm.user').textContent]"), ['S1', 'stop', '整理一下']);
   historyId = 'S1'; histFeed = [{ role: 'user', text: '整理一下', at: Date.now() }];
-  sdkState = { busy: true, since: Date.now(), ask: { n: 7, tool: 'Bash', what: 'rm -rf build', why: '清理旧的构建' } };
-  await until("document.querySelector('.pane.on .live pre.sdkWhat')?.textContent === 'rm -rf build'");
+  const fullCommand = 'echo <内容>\n'.repeat(300) + '最后一行';
+  sdkState = { busy: true, since: Date.now(), ask: { n: 7, tool: 'Bash', what: fullCommand, why: '清理旧的构建' } };
+  await until("document.querySelector('.pane.on .live pre.sdkWhat')?.textContent.endsWith('最后一行')");
+  assert.equal(await evaluate("document.querySelector('.pane.on .live pre.sdkWhat').textContent"), fullCommand);
   assert.deepEqual(await evaluate("[document.querySelector('.pane.on .live .ask .head').textContent, document.querySelector('.pane.on .live .ask .q').textContent, [...document.querySelectorAll('.pane.on .live .ask .pick')].map((b) => b.textContent), !!document.querySelector('.pane.on .live .hm.user'), document.querySelector('.pane.on .hNew .hm.user').textContent]"),
     ['要用 Bash', '清理旧的构建', ['1允许', '2不允许'], false, '整理一下']);
   await evaluate("document.querySelector('.pane.on .live .pick[data-sa=\"1\"]').click()");

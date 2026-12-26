@@ -4478,7 +4478,13 @@ async function web() {
     if (!sessions().some((x) => x.id === id)) throw new Error('找不到这个对话，可能已经删了'); // (rename's own words: its usage line)
     const free = hold(id, 'change');
     return new Promise((ok, no) => require('child_process').execFile(process.execPath, [__filename, what, id, ...more], { windowsHide: true },
-      (e, stdout) => { sessCache = null; const said = String(stdout ?? '').trim(); if (e) no(new Error(said || e.message)); else ok({ said }); })).finally(free);
+      (e, stdout) => {
+        sessCache = null;
+        const said = String(stdout ?? '').trim();
+        if (e) return no(new Error(said || e.message));
+        if (what === 'delete') sdk.forget(id);
+        ok({ said });
+      })).finally(free);
   };
   // 删除 for a GPT one: archived, Codex's own way (codex archive; codex unarchive brings it back), not while it runs here
   function archiveGpt(id) {
@@ -5251,27 +5257,26 @@ async function web() {
     'POST /api/sdk/send': (q, b) => {
       const reg = load(), paths = (Array.isArray(b.paths) ? b.paths : []).filter((p) => typeof p === 'string' && p);
       const { images, files } = sdkParts(paths), text = [String(b.text ?? '').trim(), ...files.map((p) => `附件：${p}`)].filter(Boolean).join('\n');
-      let configDir, cwd, fresh = false;
+      let p, cwd, fresh = false;
       if (b.id) { // not while a Claude runs it elsewhere, nor while it's renamed, deleted or switched: one writer on a record
         sessCache = null;
         const s = sessions().find((x) => x.id === b.id), o = !s && sdk.origin(String(b.id));
-        if (o) ({ configDir, cwd } = o, fresh = true); // started here, no record yet: its first moments (into that turn), or its first message failed (anew)
-        else {
-          if (!s?.sdk) throw new Error('找不到这个对话');
-          if (resuming(s.id) || (s.pid && !sdk.busy(s.id))) throw new Error('它在终端里运行着：先在那里结束它');
-          if (doing.get(s.id)) throw new Error('这个对话正在改名、删除或换账号，稍等一下');
-          const p = reg.profiles[s.acct];
-          if (!p?.api) throw new Error('它被换到了订阅账号上：API 额度要用 API 账号，换回去再发'); // (the island, swap: they move any)
-          ({ configDir } = p); cwd = s.cwd;
-        }
+        if (!o && (!s?.sdk || s.mac)) throw new Error('找不到这个 API 对话，可能已经删除');
+        if (resuming(b.id) || (s?.pid && !sdk.busy(b.id))) throw new Error('它在终端里运行着：先在那里结束它');
+        if (doing.has(b.id)) throw new Error('这个对话正在改名、删除或换账号，稍等一下');
+        p = reg.profiles.find((x) => x.id === (s || o).accountId);
+        if (!p || (o && p.configDir !== o.configDir)) throw new Error('原账号已移除或变更，请重新选择账号');
+        fresh = !!o;
+        cwd = (s || o).cwd;
       } else {
-        const p = reg.profiles[accountNo(reg.profiles, b) - 1];
-        if (!p?.api) throw new Error('API 额度要用 API 账号（申请接入来的，或者连着网关的）');
-        if (!isDir(b.dir)) throw new Error('文件夹不存在');
-        ({ configDir } = p); cwd = path.resolve(String(b.dir).trim());
+        p = reg.profiles[accountNo(reg.profiles, b) - 1];
+        cwd = typeof b.dir === 'string' && b.dir.trim() && path.resolve(b.dir.trim());
       }
+      if (!p?.api) throw new Error('API 额度要用 API 账号（申请接入来的，或者连着网关的）');
+      const { configDir } = p;
+      if (!configDir || !cwd || !isDir(configDir) || !isDir(cwd)) throw new Error('账号或工作文件夹不存在');
       shareMemory([[configDir, projectFolder(cwd)]]); shareMcp(configDir); // as a Claude started here has them
-      return sdk.send({ id: b.id || null, fresh, configDir, cwd, text, images, model: b.model, effort: b.effort });
+      return sdk.send({ id: b.id || null, fresh, accountId: p.id, configDir, cwd, text, images, model: b.model, effort: b.effort });
     },
     'POST /api/sdk/stop': (q, b) => sdk.stop(String(b.id ?? '')),
     'POST /api/sdk/answer': (q, b) => sdk.answer({ id: String(b.id ?? ''), n: b.n, allow: !!b.allow, answers: b.answers, text: b.text }),

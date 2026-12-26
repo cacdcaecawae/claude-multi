@@ -52,7 +52,7 @@ function askView({ tool, input = {} }) {
     question: String(q?.question ?? ''), header: String(q?.header ?? ''), multi: !!q?.multiSelect,
     options: (Array.isArray(q?.options) ? q.options : []).map((o) => ({ label: String(o?.label ?? ''), desc: String(o?.description ?? '') })) })) };
   const what = input.command ?? input.plan ?? input.file_path ?? input.notebook_path ?? input.url ?? input.pattern ?? JSON.stringify(input);
-  return { tool, what: String(what).slice(0, 2000), why: String(input.description ?? '').slice(0, 300) };
+  return { tool, what: String(what), why: String(input.description ?? '').slice(0, 300) };
 }
 // the answers as Claude asked them: each one of its questions, a label or several (or words typed for it)
 function answersOf(input, answers) {
@@ -102,7 +102,7 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
   });
   // {id} one to go on with (null: a new one; fresh: one whose first message made no record, started anew), on the account
   // in configDir, in folder cwd: the turn starts, answered at once
-  function send({ id, fresh = false, configDir, cwd, text, images = [], model, effort }) {
+  function send({ id, fresh = false, accountId, configDir, cwd, text, images = [], model, effort }) {
     text = String(text ?? '').trim();
     if (!text && !images.length) throw new Error('消息是空的');
     const was = id && runs.get(id);
@@ -113,7 +113,7 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
     }
     const m = MODELS.find((x) => x[0] === model)?.[0] ?? MODELS[0][0], e = EFFORTS.includes(effort) ? effort : EFFORT;
     fresh ||= !id; id ??= crypto.randomUUID();
-    const run = { id, model: m, effort: e, busy: true, since: Date.now(), at: 0, asks: [], err: '', note: '正在启动', ac: new AbortController(), input: feed(), later: [], configDir, cwd };
+    const run = { id, fresh, accountId, model: m, effort: e, busy: true, since: Date.now(), at: 0, asks: [], err: '', note: '正在启动', ac: new AbortController(), input: feed(), later: [], configDir, cwd };
     runs.set(id, run);
     run.input.push(said(text, null, images));
     (async () => {
@@ -124,14 +124,15 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
         pathToClaudeCodeExecutable: exe, env: envOf(configDir), cwd, abortController: run.ac, spawnClaudeCodeProcess: (o) => (run.proc = spawn(o)),
         model: `${API}/${m}`, effort: e, settings: { env: tierEnv() }, ...(fresh ? { sessionId: id } : { resume: id }),
         canUseTool: (tool, input, o) => asked(run, tool, input, o?.signal) } })) {
-        if (msg.type === 'system' && msg.subtype === 'init') run.note = '';
+        if (msg.type === 'system' && msg.subtype === 'init') { run.note = ''; run.fresh = false; }
+        if (msg.type === 'result' && !msg.is_error) run.fresh = false;
         if (msg.type === 'result' && !run.stopping) run.err = msg.is_error ? String(msg.result || (msg.errors ?? []).join('；') || msg.subtype).slice(0, 500) : '';
         if (msg.type === 'result') run.input.end();
       }
     })().catch((e) => { if (!run.stopping) run.err = String(e?.message ?? e).slice(0, 500); }) // (停止's: no error)
       .finally(() => {
         run.input.end(); for (const a of [...run.asks]) a.answer({ behavior: 'deny', message: 'The conversation stopped.' }); Object.assign(run, { busy: false, note: '', at: Date.now() }); done(run);
-        if (run.later.length && !run.stopping) try { send({ id, configDir, cwd, text: run.later.map((x) => x.text).filter(Boolean).join('\n\n'), images: run.later.flatMap((x) => x.images), model: m, effort: e }); } catch {}
+        if (run.later.length && !run.stopping) try { send({ id, accountId, configDir, cwd, text: run.later.map((x) => x.text).filter(Boolean).join('\n\n'), images: run.later.flatMap((x) => x.images), model: m, effort: e }); } catch {}
       });
     return { id };
   }
@@ -165,10 +166,12 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
     const r = runs.get(id), a = r?.asks[0];
     return r ? { busy: r.busy, since: r.since, model: r.model, effort: r.effort, err: r.err, note: r.note, ask: a ? { ...askView(a), n: a.n } : null, later: r.busy ? r.later.map((x) => x.text).filter(Boolean) : [] } : { busy: false };
   }
-  // where one started here runs (its account's folder, its folder): for one whose record isn't there (yet, or ever: its
-  // first message failed before claude wrote it), till this service ends
-  const origin = (id) => { const r = runs.get(id); return r ? { configDir: r.configDir, cwd: r.cwd } : null; };
-  return { send, answer, stop, view, busy, origin, waits: (id) => !!runs.get(id)?.asks.length };
+  // Only a first launch that hasn't initialized yet can be retried without an existing record.
+  const origin = (id) => {
+    const r = runs.get(id);
+    return r?.fresh ? { accountId: r.accountId, configDir: r.configDir, cwd: r.cwd } : null;
+  };
+  return { send, answer, stop, view, busy, origin, forget: (id) => runs.delete(id), waits: (id) => !!runs.get(id)?.asks.length };
 }
 
 module.exports = { createSdk, loader, askView, answersOf, tierEnv, MODELS, API, VER };

@@ -1541,6 +1541,31 @@ if (SESSION0) {
   });
   assert.equal(messages.length, 1);
   assert.doesNotMatch(messages[0], /key=|fake-secret/);
+  {
+    const profile = { id: 'api', configDir: 'acct', api: true }, reg = { profiles: [profile] }, records = [], doing = new Map();
+    let shared = 0;
+    const sdk = require('./sdk').createSdk({ lib: async () => { throw Error('offline'); }, exe: 'stub', envOf: () => ({}) });
+    const send = vm.runInNewContext(api('sdk/send', 'sdk/stop'), {
+      path, load: () => reg, sdkParts: require('./claude-multi').sdkParts, sdk, sessCache: null, sessions: () => records,
+      isDir: () => true, accountNo: () => 1, shareMemory() { shared++; }, shareMcp() {}, projectFolder: () => 'work', resuming: () => false, doing
+    });
+    const { id } = send(null, { dir: 'work', text: 'first' });
+    const retry = () => send(null, { id, text: 'second' });
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(sdk.origin(id).accountId, profile.id);
+    doing.set(id, 'change'); assert.throws(retry, /正在改名/); doing.clear();
+    reg.profiles = [{ ...profile, id: 'other' }]; assert.throws(retry, /账号已移除/);
+    reg.profiles = [profile]; profile.api = false; assert.throws(retry, /API 账号/); profile.api = true;
+    assert.equal(shared, 1);
+    assert.equal(retry().id, id); // a first failure can be retried on the same profile
+    await new Promise((ok) => setImmediate(ok));
+    records.push({ id, sdk: true, accountId: profile.id, cwd: 'work' });
+    retry(); await new Promise((ok) => setImmediate(ok));
+    records.pop();
+    assert.throws(retry, /已经删除/);
+    assert.equal(shared, 3);
+  }
+
   const opened = vm.runInNewContext(part(js, 'const opened = async', '\n      const reg') + '\nopened;', { sleep: async () => {} });
   await assert.rejects(opened({ key: 'B', pid: null }), /PID/);
   await assert.rejects(opened({ key: 'B', pid: 22, gone: true }));
