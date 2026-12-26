@@ -1,6 +1,18 @@
 # powershell -NoProfile -STA -File island.test.ps1
 # Load only XAML and the layout helper, never the app's timers, processes, or user files.
 $ErrorActionPreference = 'Stop'
+$install = Join-Path $PSScriptRoot 'install.ps1'
+if ([IO.File]::ReadAllBytes($install).Where({ $_ -ge 128 }, 'First').Count) { throw 'The one-line installer must survive code pages and BOM-less downloads' }
+$tokens = $null; $errors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($install, [ref]$tokens, [ref]$errors)
+if ($errors) { throw ($errors | Out-String) }
+$installer = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($install), [ref]$tokens, [ref]$errors)
+if ($errors) { throw ($errors | Out-String) }
+$messages = $installer.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$msg' }, $true)
+. ([scriptblock]::Create($messages.Extent.Text))
+if (-not $msg.oldNode.Contains([char]0x8981) -or ($msg.oldNode -f 'v19') -notmatch 'v19$') { throw 'Installer prompt is garbled' }
+Write-Output 'install from disk and decoded text ok'
+
 Add-Type -AssemblyName PresentationFramework
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'island.ps1') -Raw -Encoding UTF8
 $tokens = $null; $errors = $null
