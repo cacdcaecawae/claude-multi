@@ -366,6 +366,27 @@ if (SESSION0) {
   assert.equal(head.items.length + tail.items.length, 90);
   assert.equal(head.items.at(-1).text, 'Bash  ls');
   assert.ok(!('pos' in tail.items[0]));
+
+  const line = (s) => Buffer.from(JSON.stringify(u(s)) + '\n'), first = line('最早'), final = line('最新');
+  for (const n of [(16 << 20) - 1, 16 << 20, (16 << 20) + 1]) {
+    const middle = Buffer.alloc(n, 32);
+    middle.write(JSON.stringify(u('整条'))); middle[n - 1] = 10;
+    fs.writeFileSync(f, first); fs.appendFileSync(f, middle); fs.appendFileSync(f, final);
+    const tail = history(f), page = history(f, { end: tail.start }), head = history(f, { end: page.start });
+    assert.deepEqual([tail.start, page.start, head.start], [first.length + n, first.length, 0], String(n));
+    assert.deepEqual([...head.items, ...page.items, ...tail.items].map((x) => x.text), ['最早', '整条', '最新']);
+    assert.equal(history(f, { from: first.length }).end, first.length + n);
+  }
+  fs.writeFileSync(f, first); fs.truncateSync(f, first.length + (32 << 20));
+  assert.equal(history(f).end, first.length); // not terminated yet
+  assert.equal(history(f, { from: first.length }).end, first.length);
+  fs.appendFileSync(f, '\n');
+  const huge = history(f);
+  assert.match(huge.items[0].text, /32 MiB/);
+  assert.equal(huge.start, first.length);
+  assert.equal(history(f, { end: huge.start }).items[0].text, '最早');
+  assert.equal(history(f, { from: first.length }).end, huge.end);
+  for (const bad of [-1, 'abc', 0.5]) assert.throws(() => history(f, { end: bad }), /位置/);
   fs.rmSync(f);
   console.log('history ok');
 }

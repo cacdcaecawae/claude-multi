@@ -3504,15 +3504,50 @@ const W = Object.fromEntries(Object.entries({ user: '"type":"user"', assistant: 
 // A first look (no from) gets its last keep items or so, from the start of a message of yours: the page draws them at
 // once (all 16 MB of a long one froze it for a second), and asks for the ones before (end: start) as you scroll up.
 function history(file, { from, end, keep = 120 } = {}) {
-  const fd = fs.openSync(file, 'r'), size = fs.fstatSync(fd).size;
-  let a, b;
-  if (from != null) { a = Math.min(+from, size); b = size; }
-  else { b = end != null ? Math.min(+end, size) : size; a = Math.max(0, b - 16777216); }
-  const buf = Buffer.alloc(b - a);
-  fs.readSync(fd, buf, 0, b - a, a);
-  fs.closeSync(fd);
-  const skip = a === 0 || from != null ? 0 : buf.indexOf(10) + 1; // a piece cut mid-line starts at its next line
-  const last = buf.lastIndexOf(10); // a line still being written waits for the next read (from: end)
+  const fd = fs.openSync(file, 'r'), window = 16 << 20;
+  let a, buf, skip, last;
+  try {
+    const size = fs.fstatSync(fd).size;
+    const offset = (v) => {
+      if (!Number.isSafeInteger(+v) || +v < 0) throw new Error('历史位置无效');
+      return Math.min(+v, size);
+    };
+    const read = (lo, hi) => {
+      const bytes = Buffer.alloc(hi - lo);
+      if (fs.readSync(fd, bytes, 0, bytes.length, lo) !== bytes.length) throw new Error('记录刚有变化，请重试');
+      return bytes;
+    };
+    // Offset just after the preceding LF. A page must advance even if one record fills the whole window.
+    const previous = (p) => {
+      while (p > 0) {
+        const lo = Math.max(0, p - 65536), i = read(lo, p).lastIndexOf(10);
+        if (i >= 0) return lo + i + 1;
+        p = lo;
+      }
+      return 0;
+    };
+    let b = from == null ? offset(end ?? size) : size;
+    a = from == null ? Math.max(0, b - window - 1) : offset(from);
+    buf = read(a, Math.min(b, a + window + 1));
+    last = buf.lastIndexOf(10);
+    skip = a && from == null ? buf.indexOf(10) + 1 : 0;
+    if (from == null && a && last < skip) {
+      b = last < 0 ? previous(a) : a + last + 1; // exclude an unfinished tail
+      a = previous(b - 1);
+    } else if (from != null && last < 0 && a + buf.length < b) {
+      let p = a + buf.length; // a single large line appended since the last poll
+      while (p < b) {
+        const chunk = read(p, Math.min(b, p + 65536)), i = chunk.indexOf(10);
+        if (i >= 0) { b = p + i + 1; break; }
+        p += chunk.length;
+      }
+      if (p === b) b = a;
+    } else b = null;
+    if (b != null) {
+      if (b - a > 2 * window) return { items: [{ role: 'note', text: '这条记录超过 32 MiB，已跳过显示', at: 0 }], start: a, end: b };
+      buf = read(a, b); skip = 0; last = buf.length - 1;
+    }
+  } finally { fs.closeSync(fd); }
   const out = [];
   const add = (role, text, at) => { // whole, however long: the page folds a long one, and its 复制 copies all of it
     text = String(text ?? '').trim();
