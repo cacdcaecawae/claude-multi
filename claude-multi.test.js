@@ -1655,6 +1655,28 @@ if (SESSION0) {
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
   await assert.rejects(openS(null, { id: 'S' }), /API 额度/);
+  {
+    const gemini = [{ id: 'gemini-a' }, { id: 'gemini-b' }], log = [];
+    const ctx = {
+      load: () => ({ gemini }), geminiAccounts: (r) => r.gemini, listSessions: () => [{ id: 'sdk', sdk: true }],
+      listGemini: () => [{ id: 'gem', accountId: 'gemini-b' }], gemAgyConvs: () => new Map(), agyPids: () => [],
+      runGem: (g) => g.id, process: { chdir() {}, exit() { throw Error('refused'); } },
+      WEB_PORT: 9876, webKey: () => 'test-key', openBrowser: (url) => url, console: { log: (v) => { log.push(v); } }
+    };
+    const resume = vm.runInNewContext(js.match(/^const gemByName = .+$/m)[0] + '\n' + fn(js, 'resume') + ';resume;', ctx);
+    assert.equal(resume('gem'), 'gemini-b');
+    assert.equal(resume('gem', 'A1'), 'gemini-a');
+    gemini.shift();
+    assert.throws(() => resume('gem', 'gemini-a'), /refused/);
+    assert.equal(resume('gem', 'gemini-b'), 'gemini-b');
+    assert.equal(resume('sdk'), 'http://127.0.0.1:9876/?key=test-key&open=sdk');
+    assert.equal(resume('sdk', 'acct-1'), undefined);
+    assert.doesNotMatch(log.join(''), /test-key/);
+    const redirect = vm.runInNewContext('(url) => { let to; const res = { writeHead: (code, h) => to = h.location }; ' +
+      part(js, "        const id = url.searchParams.get('open');", '\n        return res.end();') + 'return to; }', ctx);
+    assert.equal(redirect(new URL(resume('sdk'))), '/?open=sdk');
+    assert.equal(redirect(new URL('http://localhost/?open=bad%26key%3Dtest')), '/');
+  }
   let marker = 'B', files = [], corrupt = false;
   const recordOf = vm.runInNewContext(fn(js, 'recordOf', '  ') + ';recordOf;', {
     terms: new Map([['w11', mirrored]]), path, ls: () => ['project'], sessions: () => [],

@@ -1169,7 +1169,7 @@ function runGpt(g, args = []) {
   child.on('exit', (code) => { gptUnmark(child.pid); process.exit(code ?? 1); });
 }
 // a GPT account by its G name (g1, G2): null if there's none
-const gptByName = (x, reg) => (/^g\d+$/i.test(x ?? '') ? gptAccounts(reg)[Number(x.slice(1)) - 1] ?? null : null);
+const gptByName = (x, reg = load()) => gptAccounts(reg).find((g) => g.id === x) ?? (/^g\d+$/i.test(x ?? '') ? gptAccounts(reg)[Number(x.slice(1)) - 1] : null);
 // who a GPT account is, from its login (the ChatGPT id token's email and plan): read, never kept
 function gptWho(home) {
   try {
@@ -1459,7 +1459,7 @@ function notifyGpt(arg, home = process.env.CODEX_HOME) {
 // the new account, as it reads the entry again).
 const GEMINI_HOME = path.join(HOME, '.gemini'), AGY_CRED = 'gemini:antigravity';
 const geminiAccounts = (reg = load()) => reg.gemini ?? [];
-const gemByName = (x, reg) => (/^a\d+$/i.test(x ?? '') ? geminiAccounts(reg)[Number(x.slice(1)) - 1] ?? null : null);
+const gemByName = (x, reg = load()) => geminiAccounts(reg).find((g) => g.id === x) ?? (/^a?\d+$/i.test(x ?? '') ? geminiAccounts(reg)[Number(String(x).replace(/^a/i, '')) - 1] : null);
 const gemLogin = (home) => path.join(home, 'cm-login.dpapi');
 const AGY_GET = 'irm https://antigravity.google/cli/install.ps1 | iex';
 function agyCmd() { // its installer's agy.exe (on the PATH, or where it puts it); CM_AGY: another program, for tests
@@ -2168,7 +2168,6 @@ function rename(id, name) {
 // A Gemini one from the command line (the island, the 管家): which agy run (any: here or in a window), and the account
 // n names (A2 or 2; the one on when none: its record is every account's)
 const agyPids = () => (WIN ? new Set(agyFrom(spawnSync('tasklist', ['/fi', `imagename eq ${agyImage()}`, '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout)) : new Set());
-const gemAcct = (n, reg = load()) => { const all = geminiAccounts(reg); return all[Number(String(n ?? '').replace(/^A/i, '')) - 1] ?? all.find((g) => g.id === reg.geminiOn) ?? all[0]; };
 // Account numbers belong to one snapshot of the list. Resolve a selection by its durable ID.
 function accountNo(list, b, fallback) {
   if (b.accountId == null) return Number(b.acct) || fallback;
@@ -2180,8 +2179,14 @@ function resume(id, n) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id), gm = !s && listGemini(reg).find((x) => x.id === id);
   if (gm) { // a Gemini one: in its folder, on that account (switched on first)
     if (gemAgyConvs(agyPids()).has(id)) { console.log('这个对话正在运行：在网页上打开它，或者切到它的终端窗口。'); process.exit(1); }
+    const g = gemByName(n ?? gm.accountId, reg);
+    if (!g) { console.log('找不到这个 Gemini 账号，请刷新后重新选择'); process.exit(1); }
     process.chdir(gm.cwd);
-    return runGem(gemAcct(n, reg), ['--conversation', id]);
+    return runGem(g, ['--conversation', id]);
+  }
+  if (s?.sdk) {
+    if (n != null) return console.log('API 额度对话不能换账号');
+    return openBrowser(`http://127.0.0.1:${WEB_PORT}/?key=${webKey()}&open=${encodeURIComponent(s.id)}`);
   }
   if (!s) { // a GPT one: on its own account (a GPT one changes none), in its folder
     const g = listGpt(reg).find((x) => x.id === id);
@@ -2258,8 +2263,9 @@ async function switchWindow(s, n, now, target) {
 // service's to switch.
 async function switchChat(id, n, now) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id);
+  if (s?.sdk) return console.log('API 额度对话不能换账号');
   if (!s && listGemini(reg).some((x) => x.id === id)) { // a Gemini one: in the web service, on An (ended there and started again; one not running: started there)
-    const k = Number(String(n ?? '').replace(/^A/i, ''));
+    const k = geminiAccounts(reg).indexOf(gemByName(n, reg)) + 1;
     if (!geminiAccounts(reg)[k - 1]) return console.log('没有这个 Gemini 账号（写 A1、A2…）。');
     try { await webPost('/api/open', { id, gem: true, swap: true, acct: k, accountId: geminiAccounts(reg)[k - 1].id, cols: 120, rows: 40 }); return console.log(`这个 Gemini 对话在网页服务里换到 A${k} 接着了。`); }
     catch (e) { return console.log(`没换成：${e.message}`); }
@@ -3127,7 +3133,9 @@ async function usage(args) {
   };
   const { res, ok, open, rec, cols, json } = await usageState(reg);
   // same numbers as the table below; and each GPT account's usage, as its records last said it (the island's GPT cards)
-  if (args.includes('--json')) return console.log(JSON.stringify({ ...json, gpt: gptAccounts(reg).map((g) => ({ label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })) }));
+  if (args.includes('--json')) return console.log(JSON.stringify({ ...json,
+    gpt: gptAccounts(reg).map((g) => ({ id: g.id, label: g.label, plan: g.plan, ...(gptUsage(g.home) ?? { windows: null }) })),
+    gemini: geminiAccounts(reg).map((g) => ({ id: g.id, label: g.label })) }));
   const lw = Math.max(...reg.profiles.map((p) => width(p.label)));
   const pw = Math.max(...reg.profiles.map((p) => width(p.subscriptionType ?? '')));
   const cell = (w) => (w ? `${bar(w.utilization)} ${String(Math.round(w.utilization)).padStart(3)}%  `
@@ -3181,7 +3189,7 @@ function readTickets(f = TICKETS) { return readList(f); }
 // A folder here, as 新对话 and 浏览 take one: not a network one (\\host\share, //host/share: only looking there makes
 // Windows connect to that computer and offer it this login's hash), and there
 const netPath = (d) => /^[\\/]{2}/.test(String(d ?? ''));
-const isDir = (d) => !netPath(d) && fs.existsSync(d) && fs.statSync(d).isDirectory();
+const isDir = (d) => typeof d === 'string' && !netPath(d) && fs.existsSync(d) && fs.statSync(d).isDirectory();
 // 新对话's 浏览: the folders in p by name, dot ones last (no links, nor Windows' $Recycle.Bin and the like), its files'
 // names (shown dimmed, to know the folder by), and the one above ('' at a drive's top); no p: the places (the home
 // folder, its 桌面 文档 下载, the drives). Read without blocking the service: a slow or gone drive holds this answer only.
@@ -5395,7 +5403,7 @@ async function web() {
         sessCache = null;
         const s = sessions().find((x) => x.id === b.id);
         if (!s) throw new Error('找不到这个对话');
-        if (sdk.busy(s.id)) throw new Error('它正在网页上用 API 额度回答，答完再开'); // (idle: continued in a terminal as any Claude one)
+        if (s.sdk || sdk.busy(s.id)) throw new Error('API 额度对话请在网页上打开');
         // the Mac's: ours if it runs here; else joined in its tmux there (this service restarted meanwhile) or continued
         // (one in a terminal on the Mac is refused there: it can't be shown)
         if (s.mac) {
@@ -5436,7 +5444,7 @@ async function web() {
       const reg = load(), s = sessions().find((x) => x.id === b.id), n = accountNo(reg.profiles, b), p = reg.profiles[n - 1];
       if (!s) throw new Error('找不到这个对话');
       if (s.mac) throw new Error('Mac 上的对话用的是 Mac 自己的账号，换不了');
-      if (sdk.busy(s.id)) throw new Error('它正在网页上用 API 额度回答，答完再换');
+      if (s.sdk || sdk.busy(s.id)) throw new Error('API 额度对话不能换账号');
       if (!p) throw new Error('没有这个账号');
       if (!s.pid && resuming(s.id)) throw new Error('这个对话还在启动，等它起来再换'); // a second Claude on the record, or the page told it switched
       if (!s.pid && doing.get(s.id) === 'switch') throw new Error('这个对话正在换账号，换好了再换'); // another's gap (F1): not started here too
@@ -5544,7 +5552,8 @@ async function web() {
       if (req.method === 'GET' && own) return out(200, own[0], own[1]);
       if (req.method === 'GET' && url.pathname === '/' && url.searchParams.has('key')) { // the link: kept as a cookie, a year
         if (!keyMatch(url.searchParams.get('key'), webKey())) return out(403, '这个链接的钥匙不对，或者已经换了新的。在电脑上运行 claude-multi web-link 拿新链接。', text);
-        res.writeHead(303, { location: '/', 'cache-control': 'no-store', 'set-cookie': `cm=${webKey()}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax` });
+        const id = url.searchParams.get('open');
+        res.writeHead(303, { location: /^[\w-]{1,80}$/.test(id ?? '') ? `/?open=${id}` : '/', 'cache-control': 'no-store', 'set-cookie': `cm=${webKey()}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax` });
         return res.end();
       }
       if (!keyMatch(keyCookie(req.headers.cookie), webKey())) return out(403, '要用链接打开：在电脑上运行 claude-multi web-link。', text);
@@ -5734,7 +5743,7 @@ async function web() {
     for (const id of ranBefore) {
       // a Mac's still running in its tmux there is joined again (startMac finds it)
       const s = all.find((x) => x.id === id), p = s && s !== me && (s.mac || (!s.pid && reg.profiles[s.acct]));
-      if (p && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
+      if (p && !s.sdk && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
     }
     // a Gemini one (gem:<id>): on the account on (its record is every account's: nothing to switch)
     const on = geminiAccounts(reg).findIndex((g) => g.id === reg.geminiOn) + 1, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
@@ -6211,6 +6220,9 @@ function upgrade(dir = __dirname) {
   // run by the new code (this process is the old)
   process.exitCode = spawnSync(process.execPath, [path.join(dir, 'claude-multi.js'), 'setup', '--no-open'], { stdio: 'inherit', windowsHide: true }).status ?? 1;
 }
+function openBrowser(link) {
+  require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => console.error('无法打开浏览器，请手动打开网页')).unref();
+}
 async function setup() {
   // only the copy in ~/.claude-multi: your settings never point at another checkout
   if (path.relative(fs.realpathSync(ROOT), __filename) !== 'claude-multi.js') { console.log(`setup 只用 ${ROOT} 里的代码运行`); process.exit(1); }
@@ -6271,7 +6283,7 @@ async function setup() {
   const link = `http://127.0.0.1:${WEB_PORT}/?key=${webKey()}`;
   console.log(`装好了。网页：${link}`);
   // Over ssh nobody sits at this screen.
-  if (!process.env.SSH_CONNECTION) require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  if (!process.env.SSH_CONNECTION) openBrowser(link);
 }
 
 module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
@@ -6315,9 +6327,10 @@ if (require.main === module) {
   else if (cmd === 'sessions') { // --all: the GPT ones too (gpt: true, acct its G number from 0) and the GPT 聊天 ones (oai: true), for the 管家; the island's reads Claude's only
     // (a Gemini one: running, at work, asking, as agy's log and its record say, as the web service works it out)
     const reg = load(), gl = process.argv.includes('--all') ? listGemini(reg) : [], on = gl.length ? gemAgyConvs(agyPids()) : new Map(); // (its list first: a helper's told apart by it)
+    const web = on.size ? readJson(WEB_TERMS) : null;
     const gem = ({ made, going, lastAt, said, ...s }) => {
       const m = on.get(s.id), now = !!m && lastAt >= m.since - 1000 && !(m.cut >= lastAt), wait = !!m && !!m.ask && !(lastAt > m.ask.at + 2000);
-      return { ...s, pid: m?.pid ?? null, wait, busy: !wait && now && going === 'busy', who: `A${s.acct + 1}` };
+      return { ...s, pid: m?.pid ?? null, web: !!m && Array.isArray(web) && web.includes(m.pid), wait, busy: !wait && now && going === 'busy', who: `A${s.acct + 1}` };
     };
     const all = process.argv.includes('--all') ? [...listSessions(reg), ...listGpt(reg).map(({ home, ...s }) => ({ ...s, who: `G${s.acct + 1}` })),
       ...gl.map(gem), ...oaiList()].sort((a, b) => b.at - a.at) : listSessions(reg);
@@ -6326,11 +6339,11 @@ if (require.main === module) {
   }
   else if (cmd === 'start') { // start N [claude args]: no menu, used by the island; start Gn: Codex on GPT account n
     // start <a Mac's id> (mac: the Mac mini): one on that Mac for this folder (start mac -: in the Mac's own folder), in the web service, this tab joined to it
-    if (macOf(process.argv[3], load())) return attach(null, { mac: process.argv[3], ...(process.argv[4] !== '-' && { dir: process.cwd() }) });
-    const g = gptByName(process.argv[3]);
-    if (/^g/i.test(process.argv[3] ?? '')) { if (!g) { console.log('没有这个 GPT 账号：用 claude-multi list 看编号（G1、G2…）'); process.exit(1); } return runGpt(g, process.argv.slice(4)); }
-    if (/^a\d+$/i.test(process.argv[3] ?? '')) { const a = gemByName(process.argv[3]); if (!a) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); } return runGem(a, process.argv.slice(4)); }
-    const all = load().profiles, p = all.find((a) => a.id === process.argv[3]) ?? all[Number(process.argv[3]) - 1];
+    const which = process.argv[3], reg = load();
+    if (macOf(which, reg)) return attach(null, { mac: which, ...(process.argv[4] !== '-' && { dir: process.cwd() }) });
+    if (/^a\d+$|^gemini-/i.test(which ?? '')) { const a = gemByName(which, reg); if (!a) { console.log('没有这个 Gemini 账号：用 claude-multi list 看编号（A1、A2…）'); process.exit(1); } return runGem(a, process.argv.slice(4)); }
+    if (/^g/i.test(which ?? '')) { const g = gptByName(which, reg); if (!g) { console.log('没有这个 GPT 账号：用 claude-multi list 看编号（G1、G2…）'); process.exit(1); } return runGpt(g, process.argv.slice(4)); }
+    const p = reg.profiles.find((a) => a.id === which) ?? reg.profiles[Number(which) - 1];
     if (!p) { console.log('没有这个账号编号。'); process.exit(1); }
     start(p, process.argv.slice(4), 'island');
   }

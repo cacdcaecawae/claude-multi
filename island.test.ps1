@@ -62,6 +62,51 @@ try {
     if ([Math]::Abs($scroll.VerticalOffset - $scroll.ScrollableHeight) -gt 1 -or [Math]::Abs($scroll.HorizontalOffset - $scroll.ScrollableWidth) -gt 1) { throw 'Conversation content is unreachable' }
     Write-Output "island conversation $($wa.Width)x$($wa.Height) ok"
   }
+
+  # Render the saved conversation rows and click them without opening a terminal, browser or modal dialog.
+  foreach ($name in 'Esc', 'Ago', 'Chat-AccountName', 'Pick-Account', 'Start-AccountId', 'Add-Chat', 'Chip-Xaml', 'Paint-Chips', 'Pick-Switch', 'Switch-Chat') {
+    $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    . ([scriptblock]::Create($node.Extent.Text.Replace('[void]$d.ShowDialog()', '$d.Tag.ok = $true')))
+  }
+  function Open-Terminal($dir, $cmd) { $script:called = "term $cmd" }
+  function Run-Node($cmd, $callback) { $script:called = "node $cmd" }
+  function Ask-Account($s, $own, $other) { $script:choice }
+  function Say($msg) { $script:lastMessage = $msg }
+  function Invoke-TestClick($button) { $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)) }
+  $script:folder = ''
+  $script:data = @{ rec = 1; accounts = @(@{id='acct-1'; runway=0}, @{id='acct-2'; runway=4})
+    gpt = @(@{id='gpt-1'}); gemini = @(@{id='gemini-1'; label='one'}, @{id='gemini-2'; label='two'}) }
+  if ((Start-AccountId 'G1') -ne 'gpt-1' -or (Start-AccountId '2') -ne 'acct-2') { throw 'start lost account ID' }
+  $cList = $cw.FindName('List')
+  $script:choice = 2
+  foreach ($kind in 'gem', 'sdk', 'gpt', 'claude') {
+    $account = @{ gem='gemini-1'; sdk='acct-1'; gpt='gpt-1'; claude='acct-1' }[$kind]
+    $s = @{id='x'; acct=0; cwd='C:\test'; title='chat'; at=1000; accountId=$account}
+    $s[$kind] = $true
+    $cList.Children.Clear(); Add-Chat $s
+    $button = $cList.Children[0]; $sw = $button.Content.FindName('Sw')
+    $script:called = $null; Invoke-TestClick $button
+    $expect = @{ gem='term resume x'; sdk='node resume x'; gpt='term resume x'; claude='term resume x acct-2' }[$kind]
+    if ($called -ne $expect) { throw "$kind clicked: $called, expected $expect" }
+    if ($kind -in 'gpt','sdk') {
+      if ($sw) { throw "$kind offers account switching" }
+      Switch-Chat $s
+      if ($called -ne $expect) { throw "$kind switched" }
+    } else {
+      if (-not $sw) { throw "$kind missing switch" }
+      Invoke-TestClick $sw
+      $target = if ($s.gem) { 'gemini-2' } else { 'acct-2' }
+      if ($called -ne "term resume x $target") { throw "$kind switched to wrong account: $called" }
+    }
+    if ($s.gem -and ((Chat-AccountName $s) -ne 'Gemini A1' -or $button.ToolTip -notmatch 'one')) { throw 'Gemini label mismatch' }
+  }
+  $script:choice = 1; Invoke-TestClick $button
+  if ($called -ne 'term resume x') { throw 'keep used a stale account number' }
+  $s.pid = 55; Switch-Chat $s
+  if ($called -ne 'node swap x acct-2') { throw 'swap lost account ID' }
+  $s.gem = $true; $cList.Children.Clear(); Add-Chat $s
+  if ($cList.Children[0].Content.FindName('Sw')) { throw 'Running agy offers a switch' }
+  Write-Output 'island conversation types and account IDs ok'
 } finally { if ($cw) { $cw.Close() }; $win.Close() }
 # A Mac card's mark: the MacBook's in Apple's old six colors (12 stops, hard bands), the others white; both parse as the card has them
 foreach ($name in 'BANK_CARD', 'PAY', 'RAINBOW') {
