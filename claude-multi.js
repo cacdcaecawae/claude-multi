@@ -213,9 +213,25 @@ function run(dir, args) {
   return r;
 }
 
-function authStatus(dir) {
-  const r = spawnSync(claudeCmd(), ['auth', 'status', '--json'], { env: childEnv(dir), encoding: 'utf8' });
-  try { return JSON.parse(r.stdout); } catch { return { loggedIn: false }; }
+const AUTH_STATUS = ['auth', 'status', '--json'];
+function authStatus(r) {
+  try { if (r.status === 0) return JSON.parse(r.stdout); } catch {}
+  return { loggedIn: false };
+}
+
+async function checkLaunch(p) {
+  if (!p || !fs.existsSync(p.configDir)) throw new Error('账号目录不存在，请刷新后重新选择');
+  if (p.api) {
+    const { env } = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8'));
+    if (!env?.ANTHROPIC_AUTH_TOKEN || !env.ANTHROPIC_BASE_URL) throw new Error('API 账号配置不完整，请重新接入');
+    return {};
+  }
+  const s = authStatus(await execA(claudeCmd(), AUTH_STATUS, { env: childEnv(p.configDir), timeout: 15000 }));
+  if (s.loggedIn !== true || !p.email || s.email !== p.email) {
+    log('launch_refused', { profile_id: p.id, reason: s.loggedIn ? 'account_changed' : 'logged_out' });
+    throw new Error(`Profile ${p.id} 当前不是已登录的 ${p.email}，未启动 Claude。`);
+  }
+  return s;
 }
 
 // Blocking line read from fd 0: consumes only the answer, leaves stdin untouched for claude.
@@ -399,7 +415,7 @@ function newProfile() {
   run(dir, ['auth', 'login', '--claudeai']);
 
   console.log('正在验证登录状态……');
-  const s = authStatus(dir); // the only source of truth, never the login command's output
+  const s = authStatus(spawnSync(claudeCmd(), AUTH_STATUS, { env: childEnv(dir), encoding: 'utf8' })); // the only source of truth, never the login command's output
   if (s.loggedIn !== true || !s.email) {
     log('profile_login_failed', { profile_id: id });
     console.log(`新 profile 已保留，但尚未检测到成功登录。\nProfile：${id}\n该 profile 未加入可用账号列表。`);
@@ -455,12 +471,8 @@ function launch(args) {
 
 // Verified start of one profile; shared by the menu and by `usage` (Enter on its recommendation).
 async function start(p, args, source, from) {
-  const s = authStatus(p.configDir);
-  if (s.loggedIn !== true || s.email !== p.email) {
-    log('launch_refused', { profile_id: p.id, reason: s.loggedIn ? 'account_changed' : 'logged_out' });
-    console.log(`Profile ${p.id} 当前不是已登录的 ${p.email}，未启动 Claude。`);
-    process.exit(1);
-  }
+  let s;
+  try { s = await checkLaunch(p); } catch (e) { console.error(e.message); process.exitCode = 1; return; }
   ensureLinks(p.configDir);
   shareMemory([[p.configDir, projectFolder(process.cwd())]]);
   shareMcp(p.configDir); shareTrust(p.configDir);
@@ -1554,6 +1566,7 @@ function gemOn(g, running = agyRunning) {
 }
 async function gemSwitch(g, running) {
   const reg = load(), all = geminiAccounts(reg), n = all.findIndex((x) => x.id === g.id) + 1;
+  if (!n) throw new Error('选中的 Gemini 账号已移除，请刷新后重新选择');
   if (reg.geminiOn === g.id) return;
   if (await running()) throw new Error(`有 Gemini（agy）在运行：先结束它，才能换到 Gemini 账号 A${n}（同一时间只有一个 Gemini 账号在线）`);
   const was = all.find((x) => x.id === reg.geminiOn && x.id !== g.id);
@@ -2191,11 +2204,11 @@ function rename(id, name) {
 // n names (A2 or 2; the one on when none: its record is every account's)
 const agyPids = () => (WIN ? new Set(agyFrom(spawnSync('tasklist', ['/fi', `imagename eq ${agyImage()}`, '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout)) : new Set());
 // Account numbers belong to one snapshot of the list. Resolve a selection by its durable ID.
-function accountNo(list, b, fallback) {
-  if (b.accountId == null) return Number(b.acct) || fallback;
-  const i = list.findIndex((a) => a.id === b.accountId);
-  if (i < 0) throw new Error('选中的账号已移除，请刷新后重新选择');
-  return i + 1;
+function accountById(list, id) {
+  if (!id) throw new Error('缺少账号标识，请刷新网页后重新选择');
+  const account = list.find((a) => a.id === id);
+  if (!account) throw new Error('选中的账号已移除，请刷新后重新选择');
+  return account;
 }
 function resume(id, n) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id), gm = !s && listGemini(reg).find((x) => x.id === id);
@@ -2261,19 +2274,19 @@ async function untilFree(dir, pid, now, unknownMs = 30000, maxMs = 7200000) {
     if (st !== 'busy' && st !== 'shell') return;
   }
 }
-// Conversation s, running in a window here, to go on with account n; nothing is sent, it waits for you there.
-// 'tab' or 'new': where it went on.
-async function switchWindow(s, n, now, target) {
-  const reg = load(), own = reg.profiles[accountNo(reg.profiles, { accountId: s.accountId }, s.acct + 1) - 1], to = target ?? reg.profiles[n - 1]?.id;
-  if (!to || !reg.profiles.some((a) => a.id === to)) throw new Error('要换去的账号已经不在了');
+// Continue a conversation running in a window, in the same tab if it can take the handoff.
+async function switchWindow(s, to, now) {
+  const { profiles } = load(), own = accountById(profiles, s.accountId), dest = accountById(profiles, to);
   await untilFree(own.configDir, s.pid, now || atLimit(own));
-  // the account it was asked for, by its id: one removed while this waited (up to 2 h) moved the numbers after it
-  n = load().profiles.findIndex((p) => p.id === to) + 1;
+  await checkLaunch(dest);
+  const current = load();
+  const n = current.profiles.findIndex((p) => p.id === to) + 1;
   if (!n) throw new Error('要换去的账号已经不在了');
+  if (!listSessions(current).some((x) => x.id === s.id && x.pid === s.pid)) throw new Error('原对话已结束或换了终端，请重新打开');
   fs.mkdirSync(SWITCH, { recursive: true });
   const f = path.join(SWITCH, `${s.pid}.json`);
-  fs.writeFileSync(f, JSON.stringify({ id: s.id, n: Number(n), accountId: to }));
-  try { process.kill(s.pid); } catch {}
+  fs.writeFileSync(f, JSON.stringify({ id: s.id, n, accountId: to }));
+  try { process.kill(s.pid); } catch (e) { fs.rmSync(f, { force: true }); throw e; }
   for (let k = 0; k < 50 && fs.existsSync(f); k++) await sleep(100); // its tab picks the request up
   if (!fs.existsSync(f)) return 'tab';
   fs.rmSync(f, { force: true });
@@ -2302,7 +2315,7 @@ async function switchChat(id, n, now) {
     return console.log(r.ok ? `网页上的这个对话会换到账号 ${n} 接着` : `没换成：${j.err ?? r.status}`);
   }
   let where;
-  try { where = await switchWindow(s, n, now, reg.profiles[n - 1].id); } catch (e) { process.exitCode = 1; return console.log(`没换成：${e.message}`); }
+  try { where = await switchWindow(s, reg.profiles[n - 1].id, now); } catch (e) { process.exitCode = 1; return console.log(`没换成：${e.message}`); }
   console.log(where === 'tab' ? `已换到账号 ${n}，在原来的窗口里接着` : `已换到账号 ${n}，在新窗口里接着`);
 }
 // attach ID: this terminal joins a conversation running in the web service (one started or continued from
@@ -4274,6 +4287,7 @@ async function web() {
   const slashCache = new Map(); // `${configDir}|${folder}` -> { at, list }: / in a conversation's box
   // the quota as the page last got it, kept on disk: after a restart the page shows it at once (read again behind it)
   let usageCache = (() => { try { return JSON.parse(fs.readFileSync(WEB_USAGE, 'utf8')); } catch { return null; } })();
+  if (!Array.isArray(usageCache?.accounts) || !usageCache.accounts.every((a) => a?.id)) usageCache = null; // a pre-upgrade cache has only list positions
   let usageAt = 0, usageNow = null, sessCache = null, sessAt = 0;
   // API 额度 (sdk.js): conversations the Agent SDK runs here on an API account; a turn over, the list read again (a new
   // one's record is there by then)
@@ -4400,6 +4414,7 @@ async function web() {
   function gemMove(g, move) {
     const p = gemMoveQ.then(async () => {
       const reg = load();
+      accountById(geminiAccounts(reg), g.id); // the queued switch may outlive the selected account
       if (reg.geminiOn === g.id) return [];
       const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive();
       if (ours.length && !move) throw gemBusy(g, ours.length);
@@ -4418,9 +4433,10 @@ async function web() {
     gemMoveQ = p.catch(() => {});
     return p;
   }
-  // the ones gemMove ended, started again on account n (from 1): their pages follow; none (or one that won't start): ended
-  const gemRestart = (list, n, why) => {
-    for (const x of list) (n ? startGem(n, x.cwd, x.gem.id, x.w, x.h) : Promise.reject(new Error(why)))
+  // Restart the displaced terminals on the selected account and move their pages with them.
+  const gemRestart = (list, id, why) => {
+    const n = geminiAccounts().findIndex((x) => x.id === id) + 1;
+    for (const x of list) (n ? startGem(id, x.cwd, x.gem.id, x.w, x.h) : Promise.reject(new Error(why)))
       .then((t) => send(x, 'switched', { key: t.key, acct: n }), (e) => { send(x, 'swapfail', { err: `没换成：${e.message}` }); send(x, 'gone', {}); });
   };
   // Every agy.exe running (tasklist, every 10 s) and what each one's log says (read every 2 s, only what it added):
@@ -4447,20 +4463,17 @@ async function web() {
   };
   setInterval(() => gemPcScan().catch(() => {}), 10000);
   setTimeout(() => gemPcScan().catch(() => {}), 2000);
-  async function startGem(acct, cwd, resume, cols = 100, rows = 30, move = false, accountId) { // move: the others may go along (gemMove)
-    const all = geminiAccounts(), agy = agyCmd();
-    acct = accountNo(all, { accountId, acct });
-    const g = all[acct - 1];
-    if (!g) throw new Error('没有这个 Gemini 账号');
+  async function startGem(accountId, cwd, resume, cols = 100, rows = 30, move = false) {
+    const g = accountById(geminiAccounts(), accountId), agy = agyCmd();
     if (!agy) throw new Error(`没找到 agy，先装好 Antigravity 的命令行：${AGY_GET}`);
     if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     if (sameDir(cwd, BUTLER)) throw new Error('管家的文件夹里不开 Gemini 对话');
     let moved;
     try { moved = await gemMove(g, move); } catch (e) {
-      if (e.moved?.length) gemRestart(e.moved, e.back && load().geminiOn === e.back.id ? geminiAccounts().findIndex((x) => x.id === e.back.id) + 1 : 0, e.message);
+      if (e.moved?.length) gemRestart(e.moved, e.back && load().geminiOn === e.back.id ? e.back.id : null, e.message);
       throw e;
     }
-    gemRestart(moved, acct);
+    if (moved.length) gemRestart(moved, g.id);
     const twice = resume && gemLive().find((x) => x.gem.id === resume); // opened again while this one's switch ran: the first's
     if (twice) return twice;
     try { gemTrust(cwd); } catch {} // its folder trusted first, as a GPT one's (agy's question there isn't one 对话 can show)
@@ -4620,19 +4633,16 @@ async function web() {
     saveDozed(); sessCache = null;
   }
   setInterval(() => dozeIdle().catch((e) => log('web_doze_fail', { err: e.message })), 60000).unref();
-  // a GPT conversation started or continued here: codex in a pseudo-terminal, in its account's CODEX_HOME (acct from 1),
+  // a GPT conversation started or continued here: codex in a pseudo-terminal, in its account's CODEX_HOME,
   // the folder trusted there first (Codex asks of a new one, and the page has no card for its question yet)
-  function startGpt(acct, cwd, resume, cols = 100, rows = 30, accountId) {
-    const all = gptAccounts();
-    acct = accountNo(all, { accountId, acct });
-    const g = all[acct - 1];
-    if (!g) throw new Error('没有这个 GPT 账号');
+  function startGpt(accountId, cwd, resume, cols = 100, rows = 30) {
+    const g = accountById(gptAccounts(), accountId);
     if (!codex) throw new Error('没找到 codex，先装好 Codex：npm i -g @openai/codex');
     if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     gptTrust(g.home, cwd);
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
     const proc = pty.spawn(codex.file, [...codex.pre, ...gptNotifyArgs(g.home), ...(resume ? ['resume', resume] : [])], { name: 'xterm-256color', cols, rows, cwd, env: { ...codexEnv(codex, g.home), TERM: 'xterm-256color' } });
-    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { acct: acct - 1, home: g.home, id: resume ?? null, since: Date.now() } };
+    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { home: g.home, id: resume ?? null, since: Date.now() } };
     // its pid once the pseudo-terminal is ready (0 before): its marker, and the web-terms list the island reads
     proc.onData((d) => {
       if (!t.marked && proc.pid) { t.marked = proc.pid; markWeb(t); saveTerms(); }
@@ -5317,7 +5327,7 @@ async function web() {
     'POST /api/oai/send': (q, b) => oaiSend(b),
     'POST /api/oai/stop': (q, b) => oaiStop(String(b.id ?? '')),
     // API 额度 (sdk.js): one as it stands here (answering, a question waiting, why its last turn failed; the models offered
-    // are /api/state's sdkModels); a message ({id} one to go on with, else {acct, dir} a new one on that API account), its
+    // are /api/state's sdkModels); a message ({id} one to go on with, else {accountId, dir} a new one on that API account), its
     // pictures and files as 附件：path lines Claude reads; 停止; an answer to its question. Its record is read as any Claude
     // one's (/api/history)
     'GET /api/sdk': (q) => sdk.view(q.get('id') ?? ''),
@@ -5337,7 +5347,7 @@ async function web() {
         fresh = !!o;
         cwd = (s || o).cwd;
       } else {
-        p = reg.profiles[accountNo(reg.profiles, b) - 1];
+        p = accountById(reg.profiles, b.accountId);
         cwd = typeof b.dir === 'string' && b.dir.trim() && path.resolve(b.dir.trim());
       }
       if (!p?.api) throw new Error('API 额度要用 API 账号（申请接入来的，或者连着网关的）');
@@ -5348,8 +5358,8 @@ async function web() {
     },
     'POST /api/sdk/stop': (q, b) => sdk.stop(String(b.id ?? '')),
     'POST /api/sdk/answer': (q, b) => sdk.answer({ id: String(b.id ?? ''), n: b.n, allow: !!b.allow, answers: b.answers, text: b.text }),
-    // open a conversation's terminal: {id, acct?} continues one (its window here if it runs in one),
-    // {dir, acct} starts one. acct is 1-based; the page proposes it like the island does. One started (or starting) here
+    // Continue by session ID. Only an explicit move supplies a target account ID.
+    // A new terminal takes {dir, accountId}. One started (or starting) here
     // comes back with its Claude's pid, once the pseudo-terminal knows it (a moment): the 管家's chat new and say find
     // its Claude by that, not by its folder (two started in one folder at once got each other's)
     'POST /api/open': async (q, b) => {
@@ -5360,10 +5370,10 @@ async function web() {
       };
       const reg = load(), cols = Math.max(40, Math.min(300, b.cols | 0 || 100)), rows = Math.max(10, Math.min(200, b.rows | 0 || 30));
       if (b.dir != null) b.dir = String(b.dir).trim().replace(/^"(.*)"$/, '$1'); // a typed path, maybe as Explorer's 复制为路径 quotes it
-      if (b.gpt) { // a GPT one: {id} its Codex here, or continued here on its own account (a GPT one changes none); {dir, acct}
+      if (b.gpt) { // a GPT conversation always stays on its own account
         if (!b.id) {
           if (!isDir(b.dir)) throw new Error('文件夹不存在');
-          return { key: startGpt(Number(b.acct) || 1, b.dir, null, cols, rows, b.accountId).key, kind: 'pty' };
+          return { key: startGpt(b.accountId, b.dir, null, cols, rows).key, kind: 'pty' };
         }
         const t = gptLive().find((x) => x.gpt.id === b.id);
         if (t) return { key: t.key, kind: 'pty' };
@@ -5372,12 +5382,12 @@ async function web() {
         if (s.pid && !s.web) { const t = mirror(s.pid); t.codex = s.id; return { key: t.key, kind: t.kind }; } // in a terminal window: shown from there, as a Claude is (not a second Codex on it)
         if (b.live) throw new Error('这个对话已经不在运行了');
         if (doing.get(s.id) === 'change') throw new Error('这个对话正在改名或删除，稍等一下');
-        return { key: startGpt(s.acct + 1, s.cwd, s.id, cols, rows, s.accountId).key, kind: 'pty' };
+        return { key: startGpt(s.accountId, s.cwd, s.id, cols, rows).key, kind: 'pty' };
       }
-      if (b.gem) { // a Gemini one: {id} its agy here, or continued here (acct: on that account, else the one on); {dir, acct} a new one
+      if (b.gem) { // the shared Gemini history follows the active account unless another was selected
         if (!b.id) {
           if (!isDir(b.dir)) throw new Error('文件夹不存在');
-          return opened(await startGem(Number(b.acct) || 1, b.dir, null, cols, rows, !!b.move, b.accountId));
+          return opened(await startGem(b.accountId, b.dir, null, cols, rows, !!b.move));
         }
         const t = gemLive().find((x) => x.gem.id === b.id), s = gemSessions().find((x) => x.id === b.id), cwd = t?.cwd ?? s?.cwd;
         if (!t && s?.pid && s.web === false) { // in a terminal window: shown from there, as a Claude is (not a second agy on it)
@@ -5385,11 +5395,10 @@ async function web() {
           const w = mirror(s.pid);
           return { key: w.key, kind: w.kind };
         }
-        // {id, acct, swap}: 换账号继续. Its record is every account's: its agy here ended (an answer on its way cut short),
+        // {id, accountId, swap}: 换账号继续. Its record is every account's: its agy here ended (an answer on its way cut short),
         // started again on that one, the others running here going with it (gemMove); that switch failing: back on its own
         if (t && b.swap) {
-          const all = geminiAccounts(), g = all[accountNo(all, b) - 1];
-          if (!g) throw new Error('没有这个 Gemini 账号');
+          const g = accountById(geminiAccounts(), b.accountId);
           // an agy elsewhere (a terminal window's, the one that read the / menu): the switch would be refused once this one's ended
           if (g.id !== load().geminiOn && await gemForeign())
             throw new Error('电脑的终端窗口里还有 agy 在运行（或刚读过 / 命令的那个）：同一时间只能一个 Gemini 账号在线，等它们结束再换');
@@ -5400,11 +5409,11 @@ async function web() {
             require('child_process').execFile('taskkill', ['/pid', String(t.pid), '/t', '/f'], { windowsHide: true }, () => {});
             for (let k = 0; k < 50 && !t.gone; k++) await sleep(100);
             if (!t.gone) throw new Error('它的 agy 没能停下来，稍后再试');
-            try { return await opened(await startGem(Number(b.acct), cwd, b.id, cols, rows, !!b.move, g.id)); } catch (e) {
-              const back = geminiAccounts().findIndex((x) => x.id === load().geminiOn) + 1;
+            try { return await opened(await startGem(g.id, cwd, b.id, cols, rows, !!b.move)); } catch (e) {
+              const back = load().geminiOn;
               let on = false;
               if (back) try { await startGem(back, cwd, b.id, cols, rows); on = true; } catch {}
-              throw new Error(`没换成：${e.message}${on ? `（已在 A${back} 上接着开着）` : ''}`);
+              throw new Error(`没换成：${e.message}${on ? `（已用当前在线账号重新打开）` : ''}`);
             }
           } finally { free(); }
         }
@@ -5412,7 +5421,7 @@ async function web() {
         if (!s) throw new Error('找不到这个对话');
         if (b.live) throw new Error('这个对话已经不在运行了');
         if (doing.get(s.id) === 'change') throw new Error('这个对话正在改名或删除，稍等一下');
-        return opened(await startGem(s.acct + 1, s.cwd, s.id, cols, rows, !!b.move, b.accountId ?? s.accountId));
+        return opened(await startGem(b.swap ? b.accountId : b.accountId ?? s.accountId, s.cwd, s.id, cols, rows, !!b.move));
       }
       if (b.mac && !b.id) { // {mac: its id (true: the Mac mini), dir?}: one started on that Mac, for that folder here (its project folder there), or in the Mac's folder
         if (b.from) {
@@ -5445,12 +5454,16 @@ async function web() {
         if (doing.get(s.id) === 'switch') throw new Error('这个对话正在换账号，过一两秒再点开');
         if (sameDir(s.cwd, BUTLER) && !butlerOn()) throw new Error(BUTLER_SHUT);
         // Only an explicit move selects a different account. A stale numeric index cannot move a record.
-        const p = reg.profiles[accountNo(reg.profiles, { accountId: b.accountId ?? s.accountId }, s.acct + 1) - 1];
-        return resumePty(s, p, cols, rows);
+        const p = accountById(reg.profiles, b.accountId ?? s.accountId);
+        if (p.id === s.accountId) return resumePty(s, p, cols, rows);
+        const free = hold(s.id, 'switch');
+        try {
+          await checkLaunch(p);
+          return await resumePty(s, p, cols, rows);
+        } finally { free(); }
       }
       if (b.dir && sameDir(b.dir, BUTLER) && !butlerOn()) throw new Error(BUTLER_SHUT);
-      const p = reg.profiles[accountNo(reg.profiles, b) - 1];
-      if (!p) throw new Error('没有这个账号');
+      const p = accountById(reg.profiles, b.accountId);
       if (!isDir(b.dir)) throw new Error('文件夹不存在');
       // the 管家 is one: two screens starting it at once (it isn't listed before its first message) get the same
       const one = sameDir(b.dir, BUTLER) && [...terms.values()].find((t) => t.kind === 'pty' && !t.gone && sameDir(t.cwd, BUTLER));
@@ -5459,29 +5472,33 @@ async function web() {
       sessCache = null;
       return opened(startPty(p, b.dir, [], cols, rows));
     },
-    // 换账号继续 {id, acct, now}: the conversation goes on with account acct (nothing sent: it waits for you).
+    // 换账号继续 {id, accountId, now} continues the conversation (nothing sent: it waits for you).
     // Not running: started here like a continued one. Running here: ended once its answer is over (now: at once; at a
-    // usage limit: at once), started again on acct, and its pages moved to it (event switched). In a window: switchWindow.
+    // usage limit: at once), started again on the chosen account, and its pages moved to it (event switched). In a window: switchWindow.
     // Answers at once; the switch itself happens when it can.
     'POST /api/switch': async (q, b) => {
       sessCache = null;
-      const reg = load(), s = sessions().find((x) => x.id === b.id), n = accountNo(reg.profiles, b), p = reg.profiles[n - 1];
+      const reg = load(), s = sessions().find((x) => x.id === b.id);
       if (!s) throw new Error('找不到这个对话');
       if (s.mac) throw new Error('Mac 上的对话用的是 Mac 自己的账号，换不了');
       if (s.sdk || sdk.busy(s.id)) throw new Error('API 额度对话不能换账号');
-      if (!p) throw new Error('没有这个账号');
+      const p = accountById(reg.profiles, b.accountId);
       if (!s.pid && resuming(s.id)) throw new Error('这个对话还在启动，等它起来再换'); // a second Claude on the record, or the page told it switched
       if (!s.pid && doing.get(s.id) === 'switch') throw new Error('这个对话正在换账号，换好了再换'); // another's gap (F1): not started here too
       const free = hold(s.id, 'switch');
       let later = null; // a switch still to happen: held till it has
       try {
-        if (!s.pid) return await resumePty(s, p, b.cols | 0 || 100, b.rows | 0 || 30);
+        if (!s.pid) {
+          if (p.id !== s.accountId) await checkLaunch(p);
+          return await resumePty(s, p, b.cols | 0 || 100, b.rows | 0 || 30);
+        }
         const t = where(s);
-        if (t?.kind !== 'pty') { later = switchWindow(s, n, !!b.now, p.id).catch((e) => t && send(t, 'swapfail', { err: `没换成：${e.message}` })); return { window: true }; }
+        if (t?.kind !== 'pty') { later = switchWindow(s, p.id, !!b.now).catch((e) => t && send(t, 'swapfail', { err: `没换成：${e.message}` })); return { window: true }; }
         later = (async () => {
           await untilFree(t.dir, t.pid, b.now || atLimit(reg.profiles[s.acct]));
-          if (t.gone || t.switching) return; // a second request (the island and the page both): one new Claude, not two
-          // removed while it answered: not started there (its folder gone, no login), the old one left running
+          if (t.gone || t.switching) return;
+          await checkLaunch(p);
+          if (t.gone || t.switching) return; // another request can have switched while checking
           if (!load().profiles.some((x) => x.id === p.id)) throw new Error('要换去的账号已经移除了');
           t.switching = true;
           t.proc.kill();
@@ -5770,7 +5787,7 @@ async function web() {
       if (p && !s.sdk && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
     }
     // a Gemini one (gem:<id>): on the account on (its record is every account's: nothing to switch)
-    const on = geminiAccounts(reg).findIndex((g) => g.id === reg.geminiOn) + 1, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
+    const on = reg.geminiOn, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
     if (gl.length) await gemPcScan().catch(() => {}); // one opened in a terminal window meanwhile: not a second agy on it
     for (const x of ranBefore.filter((y) => String(y).startsWith('gem:'))) {
       const s = gl.find((g) => g.id === x.slice(4));

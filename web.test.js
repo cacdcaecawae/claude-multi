@@ -304,7 +304,8 @@ const press = async (key, shift = false) => {
   assert.equal(await evaluate("document.querySelectorAll('#sheetIn [data-sdk]').length"), 0);
   await evaluate("document.querySelector('#cancel').click()");
   delete state.usage.accounts[0].sdk;
-  state.usage.accounts[0].api = true; await evaluate('load()');
+  Object.assign(state.usage.accounts[0], { api: true, id: 'chosen' }); await evaluate('load()');
+  openBodies.length = 0;
   await evaluate("document.querySelector('[data-new]').click()");
   await evaluate("document.querySelector('[data-k=\"claude\"]').click()");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#sheetIn [data-sdk]')].map((b) => b.textContent + (b.classList.contains('on') ? ' on' : ''))"), ['Claude Code on', 'API 额度：Agent SDK，按用量计费']);
@@ -319,7 +320,7 @@ const press = async (key, shift = false) => {
   assert.deepEqual(await evaluate("[document.querySelector('.pane.on .bset').textContent, localStorage.getItem('cm-sdk-effort'), document.querySelector('.bPop .h b').textContent]"), ['Sonnet 5.5 · 中', 'medium', '中']);
   await evaluate("(() => { const t=document.querySelector('.pane.on .send textarea');t.value='整理一下';t.dispatchEvent(new Event('input'));document.querySelector('.pane.on .go').click(); })()");
   await until("document.querySelector('.pane.on .live .busy')?.textContent.startsWith('正在启动')");
-  assert.deepEqual(sdkPosts.shift(), ['send', { id: null, acct: 1, dir: 'C:/test', text: '整理一下', paths: [], model: 'claude-sonnet-5-5', effort: 'medium' }]);
+  assert.deepEqual(sdkPosts.shift(), ['send', { id: null, acct: 1, accountId: 'chosen', dir: 'C:/test', text: '整理一下', paths: [], model: 'claude-sonnet-5-5', effort: 'medium' }]);
   assert.deepEqual(await evaluate("[focusG.active.id, document.querySelector('.pane.on .go').dataset.m, document.querySelector('.pane.on .live .hm.user').textContent]"), ['S1', 'stop', '整理一下']);
   historyId = 'S1'; histFeed = [{ role: 'user', text: '整理一下', at: Date.now() }];
   const fullCommand = 'echo <内容>\n'.repeat(300) + '最后一行';
@@ -431,6 +432,7 @@ const press = async (key, shift = false) => {
   // a folder's ＋ and a conversation's ⋯ 新对话 on an API account: Claude, then Claude Code or API 额度 (a second sheet);
   // one whose gateway says no (sdk false): Claude Code at once
   state.usage.accounts[0].api = true; await evaluate('load()');
+  openBodies.length = 0;
   assert.equal(await evaluate(`(async () => {
     const out = [], wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
     const how = () => [...document.querySelectorAll('#sheetIn [data-s]')].map((b) => b.dataset.s + (b.textContent.includes('API 额度') ? 'api' : b.textContent.includes('Claude Code') ? 'cc' : '?')).join('/');
@@ -440,11 +442,14 @@ const press = async (key, shift = false) => {
     out.push([focusG.active.sdk === true, document.querySelector('.pane.on .path').textContent, document.querySelector('#sheet').classList.contains('on')].join());
     closeConv(focusG.active);
     const c = makeConv({ id: 'A' }, 'A'); addConv(focusG, c); c.fresh('claude'); out.push(how());
+    state.usage.accounts[0].id = 'replacement'; // another account now occupies that slot while the mode picker is open
     document.querySelector('#sheetIn [data-s=""]').click(); await wait(50); out.push(String(focusG.active !== c && !focusG.active.sdk));
     closeConv(focusG.active); closeConv(c);
     state.usage.accounts[0].sdk = false; plus(); await wait(50); out.push(String(document.querySelector('#sheet').classList.contains('on') || !!focusG.active.sdk));
     closeConv(focusG.active); delete state.usage.accounts[0].sdk;
     return out.join(' | '); })()`), '在「test」开新对话 | cc/1api | true,API 额度 · test,false | cc/1api | true | false');
+  assert.equal(openBodies.find((b) => b.dir === 'C:/test' && !b.id)?.accountId, 'chosen');
+  delete state.usage.accounts[0].id;
   delete state.usage.accounts[0].api; await evaluate('load()'); openBodies.length = 0;
   console.log('browser API 额度 entries ok');
   // a table's cell with math in it: the formula, not its stand-in

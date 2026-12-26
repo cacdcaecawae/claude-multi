@@ -1589,7 +1589,7 @@ if (SESSION0) {
     const sdk = require('./sdk').createSdk({ lib: async () => { throw Error('offline'); }, exe: 'stub', envOf: () => ({}) });
     const send = vm.runInNewContext(api('sdk/send', 'sdk/stop'), {
       path, load: () => reg, sdkParts: require('./claude-multi').sdkParts, sdk, sessCache: null, sessions: () => records,
-      isDir: () => true, accountNo: () => 1, shareMemory() { shared++; }, shareMcp() {}, projectFolder: () => 'work', resuming: () => false, doing
+      isDir: () => true, accountById: () => profile, shareMemory() { shared++; }, shareMcp() {}, projectFolder: () => 'work', resuming: () => false, doing
     });
     const { id } = send(null, { dir: 'work', text: 'first' });
     const retry = () => send(null, { id, text: 'second' });
@@ -1650,28 +1650,54 @@ if (SESSION0) {
   });
   await open(null, { id: 'A' }); assert.equal(mirrored.dir, 'acct');
   {
-    const profiles = [{ id: 'B' }, { id: 'C' }];
-    const ctx = { load: () => ({ profiles }), sessions: () => [{ id: 'S', acct: 0, accountId: 'B' }], sdk: { busy: () => false },
-      resuming: () => false, doing: new Map(), sameDir: () => false, BUTLER: '', resumePty: (s, p) => p.id };
-    const resume = vm.runInNewContext(fn(js, 'accountNo') + '\n' + api('open', 'switch'), ctx);
-    assert.equal(await resume(null, { id: 'S', acct: 2 }), 'B'); // A was removed after this page picked #2
-    assert.equal(await resume(null, { id: 'S', acct: 3, accountId: 'C' }), 'C');
-    await assert.rejects(resume(null, { id: 'S', acct: 1, accountId: 'A' }), /账号已移除/);
-    const { copyTo } = require('./claude-multi');
-    const id = 'test-move', file = path.join(TEST_HOME, 'src', 'project', id + '.jsonl'), configDir = path.join(TEST_HOME, 'dest');
-    const target = path.join(configDir, 'projects', 'project', id + '.jsonl');
-    const child = (p) => path.join(p.slice(0, -6), 'side');
-    for (const [f, data] of [[file, 'current'], [target, 'older']]) {
+    // A was removed while the page was open. Its old #2 (B) is now #1, #2 now means C.
+    const id = 'test-move', base = path.join(TEST_HOME, 'move');
+    const profiles = ['B', 'C'].map((id) => ({ id, configDir: path.join(base, id), email: id + '@example.com' }));
+    const [file, target] = profiles.map((p) => path.join(p.configDir, 'projects', 'project', id + '.jsonl'));
+    const child = (p) => path.join(p.slice(0, -6), 'side'), originals = [[file, 'current'], [target, 'older']];
+    for (const [f, data] of originals) {
       fs.mkdirSync(f.slice(0, -6), { recursive: true });
       fs.writeFileSync(f, data); fs.writeFileSync(child(f), data);
     }
-    for (const fail of [() => { throw Error('spawn'); }, async () => { throw Error('no PID'); }]) {
-      await assert.rejects(copyTo({ id, file }, { configDir }, fail), /spawn|no PID/);
-      for (const [f, data] of [[file, 'current'], [target, 'older']]) {
+    const unchanged = () => {
+      for (const [f, data] of originals) {
         assert.equal(fs.readFileSync(f, 'utf8'), data);
         assert.equal(fs.readFileSync(child(f), 'utf8'), data);
       }
-    }
+    };
+    const s = { id, file, cwd: base, acct: 0, accountId: 'B' }, starts = [], doing = new Map();
+    let auth = { loggedIn: false }, timeout = false, killed = 0;
+    const ctx = vm.createContext({ fs, path, load: () => ({ profiles }), sessions: () => [s], sdk: { busy: () => false },
+      resuming: () => false, doing, hold(k, op) { doing.set(k, op); return () => doing.delete(k); },
+      sameDir: (a, b) => a === b, BUTLER: '', copyTo: require('./claude-multi').copyTo, sleep: async () => {},
+      process: {}, console: { error() {} }, log() {}, claudeCmd: () => 'stub', childEnv: () => ({}),
+      execA: async () => ({ status: 0, stdout: JSON.stringify(auth) }),
+      startPty(p) {
+        starts.push(p.id);
+        if (p.id === 'B') return { key: 'B', kind: 'pty', pid: 123 };
+        assert.equal(fs.readFileSync(target, 'utf8'), 'current');
+        assert.equal(fs.readFileSync(child(file), 'utf8'), 'current');
+        if (!timeout) throw Error('spawn');
+        return { proc: { kill() { killed++; } } };
+      }
+    });
+    vm.runInContext([part(js, 'const AUTH_STATUS =', 'async function checkLaunch'), fn(js, 'checkLaunch'), fn(js, 'start'), fn(js, 'accountById'), fn(js, 'resumePty', '  ')].join('\n'), ctx);
+    const resume = vm.runInContext(api('open', 'switch'), ctx), move = { id, acct: 3, accountId: 'C' };
+    await assert.rejects(resume(null, { dir: base, acct: 2 }), /刷新网页/);
+    assert.throws(() => ctx.accountById(profiles, null), /缺少账号/);
+    assert.equal((await resume(null, { id, acct: 2 })).key, 'B');
+    await assert.rejects(resume(null, { id, acct: 1, accountId: 'A' }), /账号已移除/);
+    await ctx.start(profiles[1], [], 'resume', s);
+    assert.equal(ctx.process.exitCode, 1);
+    await assert.rejects(resume(null, move), /未启动/);
+    auth = { loggedIn: true, email: profiles[0].email };
+    await assert.rejects(resume(null, move), /未启动/);
+    assert.deepEqual(starts, ['B']); unchanged();
+    auth.email = profiles[1].email;
+    await assert.rejects(resume(null, move), /spawn/); unchanged();
+    timeout = true;
+    await assert.rejects(resume(null, move), /终端没有启动/); unchanged();
+    assert.deepEqual([starts, killed, doing.size], [['B', 'C', 'C'], 1, 0]);
   }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
