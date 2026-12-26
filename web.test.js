@@ -743,6 +743,25 @@ const press = async (key, shift = false) => {
   // service's, and one made in the page alone was gone with it (GEM1 not found, now and then)
   const both = (change, then = '') => { new Function('state', change)(state); return evaluate(`${change}; ${then}`); };
   openBodies.length = 0;
+  // On a Mac the local path also begins with /. A second machine can even have the very same folder.
+  await evaluate(`{
+    const dir = '/Users/test/work';
+    state.win = false; state.usage.accounts[0].id = 'stable'; state.usage.rec = 0;
+    state.sessions.push({ id: 'local', title: 'local', acct: 0, cwd: dir, at: Date.now() },
+      { id: 'remote', title: 'remote', acct: -1, cwd: dir, mac: 'other', macCwd: dir, at: Date.now() });
+    menuAt = 0; listMode = 'dirs'; renderChats();
+    document.querySelector('#view [data-newin="/Users/test/work"]:not([data-remote])').click();
+    if (document.querySelector('#sheet.on')) document.querySelector('#sheetIn [data-k="claude"]')?.click();
+  }`);
+  const local = await opened();
+  assert.deepEqual([local?.dir, local?.mac, local?.accountId], ['/Users/test/work', undefined, 'stable']);
+  await evaluate('closeConv(focusG.active)');
+  await evaluate("menuAt = 0; document.querySelector('#view [data-remote=remote]').click()");
+  const remote = await opened();
+  assert.deepEqual([remote?.mac, remote?.from, remote?.dir], ['other', 'remote', undefined]);
+  await evaluate('closeConv(focusG.active); load()');
+  openBodies.length = 0;
+  console.log('browser local and remote Mac folders ok');
   // 休眠: one ended after an hour left stays in 运行中, greyed; opened, it goes on at once on its own account (none asked).
   // A tab of one that went to rest out of sight: shown again, it goes on, once (a page reconnecting asks live: not counted)
   const fresh = async () => { for (let i = 0; i < 200; i++) { const k = openBodies.findIndex((b) => !b.live); if (k >= 0) return openBodies.splice(k, 1)[0]; await new Promise((r) => setTimeout(r, 50)); } };

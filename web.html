@@ -1268,7 +1268,7 @@ function gemAlong(acct, self, back) {
 function pickAcct(s) {
   if (s.gpt || s.gem) return Promise.resolve(s.acct + 1); // a GPT or Gemini one: its own account (it can't change)
   const u = state?.usage, a = u?.accounts?.[s.acct], b = u?.accounts?.[u?.rec];
-  if (!u || u.rec == null || u.rec === s.acct || !a || a.err || a.api || a.runway >= 1 || !b || b.runway <= a.runway) return Promise.resolve(s.acct + 1);
+  if (!u || (s.accountId && a?.id !== s.accountId) || u.rec == null || u.rec === s.acct || !a || a.err || a.api || a.runway >= 1 || !b || b.runway <= a.runway) return Promise.resolve(s.acct + 1);
   const own = s.acct + 1, other = u.rec + 1;
   return new Promise((done) => {
     $('#sheetIn').innerHTML = `<div class="stitle">换个账号继续？</div>
@@ -1570,12 +1570,16 @@ function renderChats() {
         || '<div class="empty">还没有项目：建一个，把不同文件夹里的对话放进去</div>');
   } else {
     const dirs = new Map(), oai = S.filter((x) => x.oai); // the GPT 聊天 ones, folder-less: a group of their own on top
-    for (const x of S) if (!x.oai) dirs.set(x.cwd, [...(dirs.get(x.cwd) ?? []), x]);
+    for (const x of S) if (!x.oai) {
+      const remote = x.mac && x.cwd === x.macCwd, key = remote ? x.mac + ':' + x.cwd : x.cwd;
+      if (!dirs.has(key)) dirs.set(key, { cwd: x.cwd, remote, list: [] });
+      dirs.get(key).list.push(x);
+    }
     $('#view').html = kindBar + (oai.length ? sec('oai', `<i class="mk" style="color:var(--gpt)">${OPENAI}</i><span class="t">GPT 聊天</span>${groupDot(oai)}
         <button class="ico fnew" data-newoai title="新的 GPT 聊天">${svg(I.plus)}</button>`, oai.map(line).join(''), 'dir') : '')
-      + (dirs.size ? [...dirs].map(([cwd, list]) => sec('d:' + cwd,
-      `<i class="fc">${svg(I.folder)}</i><i class="fo">${svg(I.folderOpen)}</i><span class="t" title="${esc(cwd)}">${esc(base(cwd) || cwd)}</span>${groupDot(list)}
-        <button class="ico fnew" data-newin="${esc(cwd)}" title="在这里开新对话">${svg(I.plus)}</button>`,
+      + (dirs.size ? [...dirs].map(([key, { cwd, remote, list }]) => sec('d:' + key,
+      `<i class="fc">${svg(I.folder)}</i><i class="fo">${svg(I.folderOpen)}</i><span class="t" title="${esc(cwd)}">${remote ? esc(macName(list[0].mac)) + ' · ' : ''}${esc(base(cwd) || cwd)}</span>${groupDot(list)}
+        <button class="ico fnew" data-newin="${esc(cwd)}"${remote ? ` data-remote="${esc(list[0].id)}"` : ''} title="在这里开新对话">${svg(I.plus)}</button>`,
       list.map(line).join(''), 'dir')).join('') : oai.length ? '' : '<div class="empty">还没有对话</div>');
   }
   markRows();
@@ -1695,13 +1699,14 @@ $('#side').onclick = (e) => {
   if (b.matches('[data-newin]')) { // a folder's ＋ (not its fold): which of them, then started there at once, on that kind's first account
     e.preventDefault();
     const dir = b.dataset.newin;
-    if (dir.startsWith('/')) { // a Mac's folder: one there, on the Mac its conversations here are on
-      const mac = state.sessions.find((x) => x.mac && x.cwd === dir)?.mac ?? 'mac';
-      return addConv(focusG, makeConv({ mac, open: true }, macName(mac)));
+    if (b.dataset.remote) {
+      const mac = state.sessions.find((x) => x.id === b.dataset.remote)?.mac;
+      if (!mac) return toast('这个远程文件夹已不在列表中，请刷新');
+      return addConv(focusG, makeConv({ mac, from: b.dataset.remote, open: true }, macName(mac)));
     }
     const title = `在「${base(dir) || dir}」开新对话`;
     return kindSheet(title, (k) => {
-      const acct = kindAcct(k), start = (sdk) => addConv(focusG, sdk ? makeSdk({ acct, dir }, base(dir) || '新对话') : makeConv({ dir, acct, gpt: k === 'gpt', gem: k === 'gem' }, base(dir) || '新对话'));
+      const acct = kindAcct(k), accountId = chosenId(k, acct), start = (sdk) => addConv(focusG, sdk ? makeSdk({ acct, accountId, dir }, base(dir) || '新对话') : makeConv({ dir, acct, accountId, gpt: k === 'gpt', gem: k === 'gem' }, base(dir) || '新对话'));
       return k === 'claude' ? sdkPick(title, acct, start) : start(false);
     }, true);
   }
@@ -1788,10 +1793,10 @@ $('#deskAdd').onsubmit = async (e) => {
 };
 // A conversation looked at in 管家 mode: a pane of its own in the 管家's place (one open in a tab too gets a second view
 // of it), till 「← 回到管家」, the 管家 tapped, or the mode left. Its Claude goes on either way.
-function peekAt(s, acct) {
+function peekAt(s, acct, accounts) {
   if (peek?.id === s.id) return;
   if (peek) peek.close(); else bConv?.sleep();
-  peek = convFor(s, acct);
+  peek = convFor(s, acct, accounts);
   $('#butler').classList.add('peeking'); $('#peekBar .t').textContent = s.title;
   $('#butler').append(peek.el); peek.wake(); if (FINE) peek.focus(); drawBDot();
 }
@@ -2268,6 +2273,7 @@ function sdkPick(title, acct, then) {
 }
 // the account a new one of that kind starts on: Claude's recommended, GPT's first, Gemini's the one on
 const kindAcct = (k) => (k === 'gpt' ? 1 : k === 'gem' ? (state.gemini ?? []).findIndex((g) => g.on) + 1 || 1 : (state.usage.rec ?? 0) + 1);
+const chosenId = (kind, acct) => (kind === 'gpt' ? state?.gpt : kind === 'gem' ? state?.gemini : state?.usage?.accounts)?.[acct - 1]?.id;
 function newSheet(kind) {
   if (!state) return toast('还在加载，稍等');
   if (!kind) return kindSheet('新对话', newSheet);
@@ -2347,7 +2353,8 @@ function newSheet(kind) {
       const go = gemOn && !mac ? await gemAlong(acct, null, draw) : {};
       if (!go) return;
       sheetOff();
-      addConv(focusG, oai ? makeOai(null, '新对话') : api && sdk ? makeSdk({ acct, dir }, base(dir) || '新对话') : mac ? makeConv({ mac: mac.id, open: true, dir }, base(dir) || mac.label) : makeConv({ dir, acct, gpt, gem: gemOn, ...(go.move && { move: true }) }, base(dir) || '新对话'));
+      const accountId = (gemOn ? gm : gpt ? gp : u.accounts)[acct - 1]?.id;
+      addConv(focusG, oai ? makeOai(null, '新对话') : api && sdk ? makeSdk({ acct, accountId, dir }, base(dir) || '新对话') : mac ? makeConv({ mac: mac.id, open: true, dir }, base(dir) || mac.label) : makeConv({ dir, acct, accountId, gpt, gem: gemOn, ...(go.move && { move: true }) }, base(dir) || '新对话'));
     };
   };
   draw(); $('#sheet').classList.add('on');
@@ -2612,13 +2619,14 @@ async function openSession(id, where) {
   if (s && s === state.sessions.find(isButler)) return butler ? unpeek() : setButler(true); // the 管家 itself: its mode, not a second pane of it
   if (!s) return toast('这个对话已经不在列表里了');
   // a running one stays where it runs (a GPT 聊天 one, a Mac's: no account here; an API 额度 one: on its own)
+  const accounts = state.usage?.accounts; // the list displayed when a switch was offered
   const fixed = s.pid || s.oai || s.mac || s.sdk || s.doze; // (休眠: on its own account again, at once)
-  if (butler) { const acct = fixed ? s.acct + 1 : await pickAcct(s); if (acct || s.oai || s.mac) peekAt(s, acct); return; } // in 管家 mode it stays: the conversation in the 管家's place
+  if (butler) { const acct = fixed ? s.acct + 1 : await pickAcct(s); if (acct || s.oai || s.mac) peekAt(s, acct, accounts); return; } // in 管家 mode it stays: the conversation in the 管家's place
   if (have) return where && where !== 'aside' && where !== have.g ? moveConv(have, where) : activate(have.g, have); // open already: that tab
   const acct = fixed ? s.acct + 1 : await pickAcct(s);
   if ((!acct && !s.oai && !s.mac) || convOf(id)) return;
   const g = where === 'aside' ? sideGroup() : where ?? focusG;
-  if (groups.includes(g)) addConv(g, convFor(s, acct));
+  if (groups.includes(g)) addConv(g, convFor(s, acct, accounts));
 }
 // the tabs open before a reload, once the list is in: each group's shown one wakes (a running one reconnects; one
 // that isn't running shows its record and waits for 接着聊, nothing is started)
@@ -2697,10 +2705,13 @@ const SEND_BOX = () => `<div class="send"><button class="toEnd" hidden></button>
 // a listed conversation's pane: a GPT 聊天 one's, or one with a terminal behind it
 // (a Mac's has no account here: open, when you opened it, as an account given means for one of this PC's; a tab back
 // after a reload has none, and only attaches to it if it runs)
-const convFor = (s, acct) => (s.oai ? makeOai(s.id, s.title) : s.sdk ? makeSdk({ id: s.id }, s.title) : makeConv({ id: s.id, acct: s.mac ? null : acct, gpt: s.gpt, gem: s.gem, mac: s.mac, open: s.mac && acct !== undefined }, s.title));
+const moveId = (s, acct, accounts) => !s.gpt && !s.gem && !s.mac && acct && acct !== s.acct + 1 ? accounts?.[acct - 1]?.id : undefined;
+const convFor = (s, acct, accounts) => (s.oai ? makeOai(s.id, s.title) : s.sdk ? makeSdk({ id: s.id }, s.title)
+  : makeConv({ id: s.id, acct: s.mac ? null : acct, accountId: moveId(s, acct, accounts), gpt: s.gpt, gem: s.gem, mac: s.mac, open: s.mac && acct !== undefined }, s.title));
 // body: {id, acct?} continues one, {dir, acct} starts one, {id} alone (a tab back after a reload) only attaches to it
 // if it runs. started: /api/open asked; ended: its Claude is gone (or couldn't start).
 function makeConv(body, title) {
+  if (!body.id && !body.mac) body.accountId ??= chosenId(body.gpt ? 'gpt' : body.gem ? 'gem' : 'claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, gpt: !!body.gpt, gem: !!body.gem, mac: body.mac === true ? 'mac' : body.mac || null, g: null, started: false, ended: false, closed: false, live: '' }; // gpt: a GPT one (Codex); mac: on the Mac mini
   let term = null, fit = null, es = null, key = null, kind = null, mine = null, ptySize = null, q = Promise.resolve(), shown = false;
   let view = 'hist', histTimer = null, histEnd = null, histOldest = null, histBusy = false, histNow = false, histGen = 0;
@@ -3260,9 +3271,9 @@ function makeConv(body, title) {
       $('#cancel').onclick = sheetOff;
       $('#swapGo').onclick = async () => {
         sheetOff();
-        if (!key || c.ended) { body = { id: c.id, acct }; c.acct = acct; return start(); }
+        if (!key || c.ended) { body = { id: c.id, acct, accountId: accts[acct - 1].id }; c.acct = acct; return start(); }
         try {
-          const r = await post('/api/switch', { id: c.id, acct, now, cols: term?.cols, rows: term?.rows });
+          const r = await post('/api/switch', { id: c.id, acct, accountId: accts[acct - 1].id, now, cols: term?.cols, rows: term?.rows });
           switching = acct;
           if (r.key) { ({ key, kind } = r); switched(); connect(); return; }
           toast(busyNow && !now ? `这一轮答完后，换到账号 ${acct} 接着` : `正在换到账号 ${acct}…`, 4000);
@@ -3291,11 +3302,11 @@ function makeConv(body, title) {
         const go = await gemAlong(acct, { id: c.id, title: c.title, busy: busyNow, run: !!key && !c.ended }, draw);
         if (!go) return; // (the sheet stays: another account, or 取消)
         sheetOff();
-        if (!key || c.ended) { body = { id: c.id, acct, gem: true, move: go.move }; c.acct = acct; return start(); }
+        if (!key || c.ended) { body = { id: c.id, acct, accountId: gm[acct - 1].id, gem: true, move: go.move }; c.acct = acct; return start(); }
         toast(`正在换到 Gemini 账号 A${acct}…`, 8000);
         gen++; es?.close(); es = null; // (its old agy's end isn't this tab's)
         try {
-          const r = await post('/api/open', { id: c.id, gem: true, swap: true, acct, move: go.move, cols: term?.cols, rows: term?.rows });
+          const r = await post('/api/open', { id: c.id, gem: true, swap: true, acct, accountId: gm[acct - 1].id, move: go.move, cols: term?.cols, rows: term?.rows });
           switching = acct; ({ key, kind } = r); switched(); connect();
         } catch (e) { switching = 0; toast(e.message, 6000); body = { id: c.id, gem: true }; start(); } // (on as it was, or again where the service put it)
       };
@@ -3415,9 +3426,10 @@ function makeConv(body, title) {
   async function resume() { // 接着聊: like opening it from the list
     const s = state?.sessions.find((x) => x.id === c.id);
     if (!s) return toast('这个对话已经不在列表里了');
+    const accounts = state.usage?.accounts;
     const acct = s.pid || s.mac || s.doze ? s.acct + 1 : await pickAcct(s);
     if ((!acct && !s.mac) || c.closed) return;
-    body = { id: s.id, acct, gpt: c.gpt, gem: c.gem, mac: c.mac }; c.acct = s.mac ? null : acct; start();
+    body = { id: s.id, acct, accountId: moveId(s, acct, accounts), gpt: c.gpt, gem: c.gem, mac: c.mac }; c.acct = s.mac ? null : acct; start();
   }
   // The live stream, while the tab is shown. It is opened again when it goes quiet (a computer waking up, a phone back
   // from the background, a network change: a browser never notices a dead connection itself; the server pings every
@@ -3479,7 +3491,7 @@ function makeConv(body, title) {
       if (n) { c.id = session.id = n.id; markRows(); save(); if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [n.id] }).catch(() => {}); c.joins = null; } }
     }
     const s = c.id ? state?.sessions.find((x) => x.id === c.id) : null;
-    if (s) { c.title = s.title; c.acct = s.pid ? s.acct + 1 : body.acct ?? s.acct + 1; if (!s.doze) c.waking = false; }
+    if (s) { c.title = s.title; c.acct = s.acct + 1; if (!s.doze) c.waking = false; }
     // its folder: a button, what's in it shown while the mouse is on it (dirPop), a click opens it in 预览; a Mac's own
     // folder (not one of this PC's: its files are there), its name only
     const cwd = s?.cwd ?? body.dir ?? '', name = isButler({ cwd }) ? '管家' : base(cwd) || cwd, pc = /^[A-Za-z]:[\\/]/.test(cwd) && !isButler({ cwd });
@@ -3515,12 +3527,12 @@ function makeConv(body, title) {
   c.dir = () => (c.id && state?.sessions.find((x) => x.id === c.id)?.cwd) || body.dir || '';
   // (sdk: Claude Code or API 额度 asked on an API account, sdkPick)
   c.fresh = (k, sdk) => {
-    const s = c.id ? state?.sessions.find((x) => x.id === c.id) : null, cwd = c.dir(), mac = c.mac || s?.mac, here = cwd && !cwd.startsWith('/');
+    const s = c.id ? state?.sessions.find((x) => x.id === c.id) : null, cwd = c.dir(), mac = c.mac || s?.mac, here = cwd && cwd !== s?.macCwd;
     const title = `在「${base(cwd) || cwd}」开新对话`;
     if (!mac && !k) return kindSheet(title, c.fresh, true);
     const same = k === (c.gem ? 'gem' : c.gpt ? 'gpt' : 'claude'), acct = same ? c.acct ?? (s ? s.acct + 1 : 1) : kindAcct(k);
     if (!mac && k === 'claude' && sdk === undefined) return sdkPick(title, acct, (x) => c.fresh(k, x));
-    const n = mac ? makeConv({ mac, open: true, ...(here && { dir: cwd }) }, here ? base(cwd) : macName(mac)) // not for a folder here: the Mac's own folder
+    const n = mac ? makeConv({ mac, open: true, ...(here ? { dir: cwd } : { from: s?.id }) }, here ? base(cwd) : macName(mac)) // not for a folder here: the Mac's own folder
       : sdk ? makeSdk({ acct, dir: cwd }, base(cwd) || '新对话') : makeConv({ dir: cwd, acct, gpt: k === 'gpt', gem: k === 'gem' }, base(cwd) || '新对话');
     n.joins = (state?.projects ?? []).filter((p) => c.id && p.ids.includes(c.id)).map((p) => p.id); // added once it has a record
     addConv(c.g, n);
@@ -3667,6 +3679,7 @@ function makeOai(id, title) {
 // written while it asks you something, the words are the answer. No terminal. body: {id} a listed one, {acct, dir} a
 // new one, its id from its first message. The model is the button's by the box (kept in this browser), as GPT 聊天's mode.
 function makeSdk(body, title) {
+  const accountId = body.accountId ?? chosenId('claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, sdk: true, g: null, started: false, ended: false, closed: false, live: '' };
   const el = c.el = document.createElement('div');
   el.className = 'pane hist sdk';
@@ -3831,7 +3844,7 @@ function makeSdk(body, title) {
     if (text == null) { going = v; line.value = ''; atts = []; grow(); drawAtts(); }
     sent = [v, ...files.map((a) => `附件：${a.name ?? '图片'}`)].filter(Boolean).join('\n'); sentQ = into; drawLive(); hist.scrollTop = hist.scrollHeight;
     try {
-      const r = await post('/api/sdk/send', { id: c.id, acct: c.acct, dir: body.dir, text: v, paths: await Promise.all(files.map((a) => a.up)), model, effort });
+      const r = await post('/api/sdk/send', { id: c.id, acct: c.acct, accountId, dir: body.dir, text: v, paths: await Promise.all(files.map((a) => a.up)), model, effort });
       if (!c.id) { c.id = r.id; c.title = (v.split('\n')[0] || title || '新对话').slice(0, 40); save(); markRows(); if (c.g) drawTabs(c.g); c.sync(); }
       sending = false;
       files.forEach(release);

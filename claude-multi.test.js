@@ -589,6 +589,7 @@ if (SESSION0) {
   // timed from idle, not from the start: these timers wait for the rest of this file's tests, all run first (it took 4.4 s)
   assert.ok(idleAt && Date.now() - idleAt < 2500, `out ${idleAt && Date.now() - idleAt} ms after idle`); // through busy and shell, out at idle (a 1 s poll)
   status('busy'); t = Date.now(); await untilFree(dir, process.pid, true);
+  await assert.rejects(untilFree(dir, process.pid, false, 30000, 0), /超时.*没有换账号/);
   assert.ok(Date.now() - t < 200);                                        // now: at once
   status('waiting'); t = Date.now(); await untilFree(dir, process.pid, false);
   assert.ok(Date.now() - t < 200);                                        // waiting on you: nothing to cut
@@ -1577,6 +1578,30 @@ if (SESSION0) {
     where: () => null, mirror: (pid, dir) => (mirrored = { key: 'w11', kind: 'pc', pid, dir }), sdk: { busy: (id) => id === 'S' }
   });
   await open(null, { id: 'A' }); assert.equal(mirrored.dir, 'acct');
+  {
+    const profiles = [{ id: 'B' }, { id: 'C' }];
+    const ctx = { load: () => ({ profiles }), sessions: () => [{ id: 'S', acct: 0, accountId: 'B' }], sdk: { busy: () => false },
+      resuming: () => false, doing: new Map(), sameDir: () => false, BUTLER: '', resumePty: (s, p) => p.id };
+    const resume = vm.runInNewContext(fn(js, 'accountNo') + '\n' + api('open', 'switch'), ctx);
+    assert.equal(await resume(null, { id: 'S', acct: 2 }), 'B'); // A was removed after this page picked #2
+    assert.equal(await resume(null, { id: 'S', acct: 3, accountId: 'C' }), 'C');
+    await assert.rejects(resume(null, { id: 'S', acct: 1, accountId: 'A' }), /账号已移除/);
+    const { copyTo } = require('./claude-multi');
+    const id = 'test-move', file = path.join(TEST_HOME, 'src', 'project', id + '.jsonl'), configDir = path.join(TEST_HOME, 'dest');
+    const target = path.join(configDir, 'projects', 'project', id + '.jsonl');
+    const child = (p) => path.join(p.slice(0, -6), 'side');
+    for (const [f, data] of [[file, 'current'], [target, 'older']]) {
+      fs.mkdirSync(f.slice(0, -6), { recursive: true });
+      fs.writeFileSync(f, data); fs.writeFileSync(child(f), data);
+    }
+    for (const fail of [() => { throw Error('spawn'); }, async () => { throw Error('no PID'); }]) {
+      await assert.rejects(copyTo({ id, file }, { configDir }, fail), /spawn|no PID/);
+      for (const [f, data] of [[file, 'current'], [target, 'older']]) {
+        assert.equal(fs.readFileSync(f, 'utf8'), data);
+        assert.equal(fs.readFileSync(child(f), 'utf8'), data);
+      }
+    }
+  }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
   await assert.rejects(openS(null, { id: 'S' }), /API 额度/);
