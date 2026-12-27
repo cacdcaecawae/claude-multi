@@ -726,9 +726,15 @@ function Render-Gpt($gs, $names) {
 }
 
 # --- launching ----------------------------------------------------------------------------------
+function Start-AccountId([string]$n) {
+  if ($n -match '^G(\d+)$') { return @($script:data.gpt)[[int]$Matches[1] - 1].id }
+  @($script:data.accounts)[[int]$n - 1].id
+}
 function Show-Projects([string]$n) { # n: an account's number, a GPT one's G1 (Codex then), or a Mac's id (mac: the Mac mini)
   $mm = @($script:data.macs) | Where-Object { $_ -and $_.id -ceq $n } | Select-Object -First 1 # (before G*: an id may begin with g)
   $who = if ($mm) { $mm.label } elseif ($n -like 'G*') { "GPT $n · $(@($script:data.gpt)[[int]$n.Substring(1) - 1].label)" } else { $script:data.accounts[[int]$n - 1].label }
+  $target = if ($mm) { $mm.id } else { Start-AccountId $n }
+  if (-not $target) { Say '账号列表有变化，请刷新后再选'; return }
   $ProjTitle.Text = "用 $($who.Split('@')[0]) 启动到："
   $ProjList.Children.Clear()
   $list = @($script:data.projects) + ''
@@ -736,7 +742,7 @@ function Show-Projects([string]$n) { # n: an account's number, a GPT one's G1 (C
   foreach ($p in $list) {
     $b = New-Object Windows.Controls.Button
     $b.Style = $win.FindResource('Item')
-    $b.Tag = @($n, $p)
+    $b.Tag = @($target, $p)
     $b.Content = if ($p -eq 'mac:') {
       X "<StackPanel $ns Orientation='Horizontal'><TextBlock Text='$(Esc (Split-Path $mm.dir -Leaf))' FontSize='13' FontWeight='SemiBold' MinWidth='120'/><TextBlock Text='就在 $(Esc $mm.label) 上，不对应这里的文件夹' FontSize='11' Foreground='#8CFFFFFF' Margin='14,1,0,0' VerticalAlignment='Center'/></StackPanel>"
     } elseif ($p) {
@@ -758,7 +764,7 @@ function Show-Projects([string]$n) { # n: an account's number, a GPT one's G1 (C
   $Rows.Visibility = 'Collapsed'; $ProjView.Visibility = 'Visible'; Pop
 }
 function Show-Rows { $ProjView.Visibility = 'Collapsed'; $Rows.Visibility = 'Visible' }
-function Launch([string]$n, [string]$dir) { Open-Terminal $dir "start $n"; Collapse } # start 2, or start G1 (Codex)
+function Launch([string]$n, [string]$dir) { Open-Terminal $dir "start $n"; Collapse }
 function Open-Terminal([string]$dir, [string]$cmdArgs) { # a new Windows Terminal window running claude-multi in $dir
   if ($dir.EndsWith('\')) { $dir += '.' } # "D:\" would escape its closing quote
   Start-Process wt.exe -ArgumentList "-d `"$dir`" node `"$js`" $cmdArgs"
@@ -984,10 +990,13 @@ function Day([double]$ms) {
 # dialog offer the switch. Returns the account number, 0 when cancelled.
 function Pick-Account($s) {
   $own = [int]$s.acct + 1; $u = $script:data
-  if (-not $u -or $null -eq $u.rec -or [int]$u.rec -eq [int]$s.acct) { return $own }
+  if ($s.gpt -or $s.gem -or $s.sdk -or -not $u -or $null -eq $u.rec -or [int]$u.rec -eq [int]$s.acct) { return '' }
   $a = $u.accounts[$s.acct]; $b = $u.accounts[$u.rec]
-  if ($a.err -or $a.api -or $a.runway -ge 1 -or $b.runway -le $a.runway) { return $own } # an API one never runs out
-  Ask-Account $s $own ([int]$u.rec + 1)
+  if (-not $b.id -or $a.id -ne $s.accountId -or $a.err -or $a.api -or $a.runway -ge 1 -or $b.runway -le $a.runway) { return '' }
+  $choice = Ask-Account $s $own ([int]$u.rec + 1)
+  if (-not $choice) { return $null }
+  if ($choice -eq $own) { return '' }
+  $b.id
 }
 # Accounts don't share their prompt cache, so the other one reads the whole conversation in again on its
 # first reply: worth a question. The choice comes back through the dialog's Tag.
@@ -1153,6 +1162,7 @@ function Draw-NewBar {
   $rec = if ($u -and $null -ne $u.rec) { [int]$u.rec + 1 } else { 1 }
   $n = if ($script:newAcct) { "$($script:newAcct)" } else { "$rec" } # an account's number, or a GPT one's G1
   $cNewGo.Content = if ($n -like 'G*') { "＋ 新建 GPT 对话 · $n" } else { "＋ 新建对话 · 账号 $n$(if ($n -eq "$rec") { '（推荐）' })" }
+  $cNewGo.Tag = Start-AccountId $n
   $cNewAccts.Children.Clear()
   if ($accs.Count + $gs.Count -lt 2) { return }
   $chips = @(for ($i = 0; $i -lt $accs.Count; $i++) {
@@ -1175,7 +1185,8 @@ function New-Chat {
   $dir = $script:folder
   $n = if ($script:newAcct) { "$($script:newAcct)" } elseif ($script:data -and $null -ne $script:data.rec) { [int]$script:data.rec + 1 } else { 1 }
   if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Say "这个文件夹已经不在了：$dir"; return }
-  Open-Terminal $dir "start $n"
+  if (-not $cNewGo.Tag) { Say '账号列表有变化，请刷新后再选'; return }
+  Open-Terminal $dir "start $($cNewGo.Tag)"
   $what = if ("$n" -like 'G*') { "GPT 账号 $n 打开 Codex" } else { "账号 $n 打开 Claude" }
   Say "正在新窗口里用$what（$(Split-Path $dir -Leaf)），发出第一句话后它会出现在这个列表里"
 }
@@ -1194,6 +1205,7 @@ function Render-List {
   if ($q) { $items = @($items | Where-Object { "$($_.title) $($_.prompt) $($_.cwd)".IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
   $cHeading.Text = switch ($script:folder) { '' { '全部对话' } '*' { '运行中' } default { Split-Path $script:folder -Leaf } }
   $cSubHeading.Text = (@(if ($script:folder -and $script:folder -ne '*') { $script:folder }) + "$($items.Count) 个对话") -join '   ·   '
+  if ($script:data.sqliteWarning) { Say $script:data.sqliteWarning }
   $cList.Children.Clear()
   $running = $script:folder -eq '*'
   if ($running -and $items.Count) { [void]$cList.Children.Add((Arrange-Cta)) }
@@ -1793,7 +1805,7 @@ function New-Chip([string]$id, [string]$spot) {
   $on = $script:arr.sel -eq $id
   $el = X ("<Border $ns CornerRadius='8' Background='#1FFFFFFF' BorderBrush='$(if ($on) { 'White' } else { 'Transparent' })' BorderThickness='1' Padding='10,6' Margin='0,0,0,6' Cursor='Hand'>" +
     "<StackPanel><TextBlock Text='$(Esc $s.title)' FontSize='13' FontWeight='SemiBold' TextTrimming='CharacterEllipsis'/>" +
-    "<TextBlock Text='$(Esc (Split-Path $s.cwd -Leaf)) · 账号 $([int]$s.acct + 1)' FontSize='11' Foreground='#80FFFFFF' TextTrimming='CharacterEllipsis' Margin='0,2,0,0'/></StackPanel></Border>")
+    "<TextBlock Text='$(Esc (Split-Path $s.cwd -Leaf)) · $(Esc (Chat-AccountName $s))' FontSize='11' Foreground='#80FFFFFF' TextTrimming='CharacterEllipsis' Margin='0,2,0,0'/></StackPanel></Border>")
   $el.Tag = @{ id = $id; spot = $spot }
   $el.ToolTip = $s.title
   $el.Add_MouseEnter({ param($x) $x.Background = '#2EFFFFFF' })
@@ -1889,11 +1901,12 @@ function Save-Name($ed) {
 # 换账号继续: you pick the account, and the rest as below. Not running: a new tab opens it with that account. Running:
 # claude-multi swap ends its Claude (once the answer is over, unless 立即换) and its own tab goes on with the account.
 function Switch-Chat($s) {
+  if ($s.mac -or $s.gpt -or $s.sdk -or ($s.gem -and $s.pid)) { return }
   $c = Pick-Switch $s
-  if (-not $c) { return }
-  if (-not $s.pid) { Open-Terminal $s.cwd "resume $($s.id) $($c.n)"; return }
+  if (-not $c.id) { return }
+  if (-not $s.pid) { Open-Terminal $s.cwd "resume $($s.id) $($c.id)"; return }
   Say $(if ($s.busy -and -not $c.now) { "这一轮答完后，换到账号 $($c.n) 接着…" } else { "正在换到账号 $($c.n)…" })
-  Run-Node "swap $($s.id) $($c.n)$(if ($c.now) { ' --now' })" {
+  Run-Node "swap $($s.id) $($c.id)$(if ($c.now) { ' --now' })" {
     param($out)
     $msg = "$out".Trim(); if (-not $msg) { $msg = '换账号时出错了' }
     Add-Alert @{ kind = 'done'; info = $true; project = '换账号继续'; msg = $msg }
@@ -1915,15 +1928,18 @@ function Paint-Chips($panel, [string]$sel) {
   }
 }
 function Pick-Switch($s) {
-  $u = $script:data; $accs = @($u.accounts); $own = [int]$s.acct
+  $u = $script:data; $own = [int]$s.acct
+  $accs = if ($s.gem) { @($u.gemini) } else { @($u.accounts) }
   if ($accs.Count -lt 2) { return $null }
-  $rec = if ($null -ne $u.rec) { [int]$u.rec } else { -1 }
+  if ($s.accountId -ne $accs[$own].id) { Say '账号列表有变化，请刷新后再选'; return $null }
+  $prefix = if ($s.gem) { 'Gemini A' } else { '账号 ' }
+  $rec = if (-not $s.gem -and $null -ne $u.rec) { [int]$u.rec } else { -1 }
   $first = if ($rec -ge 0 -and $rec -ne $own) { $rec + 1 } else { ($own + 1) % $accs.Count + 1 }
   $chips = @(for ($i = 0; $i -lt $accs.Count; $i++) {
     $a = $accs[$i]
-    $note = if ($i -eq $own) { '当前' } elseif ($a.api) { '按用量计费' } elseif ($a.err) { '读不到额度' } elseif ($a.runway -gt 0) { "可用 $($a.runway)h" } else { '已用满' }
+    $note = if ($i -eq $own) { '当前' } elseif ($s.gem) { $a.label } elseif ($a.api) { '按用量计费' } elseif ($a.err) { '读不到额度' } elseif ($a.runway -gt 0) { "可用 $($a.runway)h" } else { '已用满' }
     if ($i -eq $rec -and $i -ne $own) { $note += ' · 推荐' }
-    Chip-Xaml ($i + 1) "账号 $($i + 1)" $note ($i -eq $own)
+    Chip-Xaml ($i + 1) "$prefix$($i + 1)" $note ($i -eq $own)
   }) -join ''
   $modes = if ($s.busy) { "<TextBlock Text='它正在回答' FontSize='12' Foreground='#8CFFFFFF' Margin='0,8,0,8'/><WrapPanel x:Name='Modes'>$(Chip-Xaml 0 '答完再换' '' $false)$(Chip-Xaml 1 '立即换' '' $false)</WrapPanel>" } else { '' }
   $d = X @"
@@ -1948,12 +1964,12 @@ function Pick-Switch($s) {
  </Grid>
 </Window>
 "@
-  $d.Tag = @{ n = $first; now = $false; ok = $false } # the handlers reach it through the dialog: no locals of ours
-  $d.FindName('Go').Content = "换到账号 $first"
+  $d.Tag = @{ n = $first; prefix = $prefix; now = $false; ok = $false } # the handlers reach it through the dialog: no locals of ours
+  $d.FindName('Go').Content = "换到$prefix$first"
   $accPanel = $d.FindName('Accs'); Paint-Chips $accPanel $first
   foreach ($chip in @($accPanel.Children)) {
     $chip.Add_MouseLeftButtonDown({ param($x, $e) $e.Handled = $true }) # not the dialog's drag
-    $chip.Add_MouseLeftButtonUp({ param($x) $w = [Windows.Window]::GetWindow($x); $w.Tag.n = [int]$x.Tag; Paint-Chips $w.FindName('Accs') $w.Tag.n; $w.FindName('Go').Content = "换到账号 $($w.Tag.n)" })
+    $chip.Add_MouseLeftButtonUp({ param($x) $w = [Windows.Window]::GetWindow($x); $w.Tag.n = [int]$x.Tag; Paint-Chips $w.FindName('Accs') $w.Tag.n; $w.FindName('Go').Content = "换到$($w.Tag.prefix)$($w.Tag.n)" })
   }
   $modePanel = $d.FindName('Modes')
   if ($modePanel) {
@@ -1970,7 +1986,11 @@ function Pick-Switch($s) {
   if ($script:cw -and $script:cw.IsVisible) { $d.Owner = $script:cw } else { $d.WindowStartupLocation = 'CenterScreen' }
   [void]$d.ShowDialog()
   if (-not $d.Tag.ok) { return $null }
-  @{ n = $d.Tag.n; now = $d.Tag.now }
+  @{ id = $accs[[int]$d.Tag.n - 1].id; n = $d.Tag.n; now = $d.Tag.now }
+}
+function Chat-AccountName($s) {
+  $n = [int]$s.acct + 1
+  if ($s.mac) { $s.who } elseif ($s.gpt) { "GPT G$n" } elseif ($s.gem) { "Gemini A$n" } elseif ($s.sdk) { "API · 账号 $n" } else { "账号 $n" }
 }
 function Add-Chat($s) {
   $n = [int]$s.acct + 1 # its own account; a switch is only ever offered on click (Pick-Account)
@@ -1980,11 +2000,11 @@ function Add-Chat($s) {
   $rest = if ($s.web) { "<Border Background='#2E0A84FF' CornerRadius='8' Padding='8,2'><TextBlock Text='网页上' FontSize='11' FontWeight='SemiBold' Foreground='#64B5FF'/></Border>" }
     elseif ($s.pid) { "<Border Background='#2E30D158' CornerRadius='8' Padding='8,2'><TextBlock Text='运行中' FontSize='11' FontWeight='SemiBold' Foreground='#30D158'/></Border>" }
     else { "<TextBlock Text='$(Ago $s.at)' FontSize='12' Foreground='#66FFFFFF'/>" }
-  # a GPT one (Codex): its own account always (G1, G2…), no switching nor renaming here; deleted is archived
-  $acctName = if ($s.mac) { $s.who } elseif ($s.gpt) { "GPT G$n" } else { "账号 $n" } # a Mac's: no account here, no switching or renaming (deleted into the Mac's Trash)
-  $act = if ($s.web) { '在电脑上打开' } elseif ($s.pid) { '切回窗口' } else { "继续 · $acctName" }
-  $who = if (-not $script:data -or $s.mac) { '' } elseif ($s.gpt) { "（$(@($script:data.gpt)[$n - 1].label)）" } else { "（$($script:data.accounts[$n - 1].label)）" }
-  $tip = if ($s.web) { '在网页上运行：点击开一个终端标签接上它，两边同步，关掉标签不会结束对话' } elseif ($s.pid) { '还开着，点击切回它的终端标签' } else { "用$acctName$who 在 $($s.cwd) 继续" }
+  $acctName = Chat-AccountName $s
+  $act = if ($s.sdk) { '在网页上打开' } elseif ($s.web) { '在电脑上打开' } elseif ($s.pid) { '切回窗口' } else { "继续 · $acctName" }
+  $a = if ($s.gem) { @($script:data.gemini)[$n - 1] } elseif ($s.gpt) { @($script:data.gpt)[$n - 1] } elseif (-not $s.mac) { @($script:data.accounts)[$n - 1] }
+  $who = if ($a.label -and $s.accountId -eq $a.id) { "（$($a.label)）" } else { '' }
+  $tip = if ($s.sdk) { 'API 额度对话在网页上继续' } elseif ($s.web) { '在网页上运行：点击开一个终端标签接上它，两边同步，关掉标签不会结束对话' } elseif ($s.pid) { '还开着，点击切回它的终端标签' } else { "用$acctName$who 在 $($s.cwd) 继续" }
   # one folder can hold conversations of several accounts
   $sub = @(@(if ($mixed) { "<Run Text='$(Esc (Split-Path $s.cwd -Leaf))' Foreground='#99FFFFFF'/>" }) +
     $(if ($s.gpt) { "<Run Text='$(Esc $acctName)' Foreground='#19C37D'/>" } else { "<Run Text='$(Esc $acctName)'/>" }) +
@@ -2005,7 +2025,7 @@ function Add-Chat($s) {
     "<Button.Template><ControlTemplate TargetType='Button'><Border Background='#FF453A' CornerRadius='10' Padding='11,3'><ContentPresenter/></Border></ControlTemplate></Button.Template>" +
     "<TextBlock Text='$(if ($s.gpt) { '确认归档' } else { '确认删除' })' FontSize='12' FontWeight='SemiBold' Foreground='White'/></Button>" +
     "$(if (-not $s.pid) { "<Border Style='{DynamicResource OnHover}' VerticalAlignment='Center' Margin='0,0,2,0'><Button x:Name='Del' Content='&#xE74D;' ToolTip='$(if ($s.gpt) { '归档' } else { '删除' })'/></Border>" })" +
-    "$(if (-not $s.gpt -and -not $s.mac) { "<Border Style='{DynamicResource OnHover}' VerticalAlignment='Center' Margin='0,0,2,0'><Button x:Name='Sw' Content='&#xE8AB;' ToolTip='换账号继续'/></Border>" })" +
+    "$(if (-not $s.gpt -and -not $s.mac -and -not $s.sdk -and (-not $s.gem -or (-not $s.pid -and @($script:data.gemini).Count -gt 1))) { "<Border Style='{DynamicResource OnHover}' VerticalAlignment='Center' Margin='0,0,2,0'><Button x:Name='Sw' Content='&#xE8AB;' ToolTip='换账号继续'/></Border>" })" +
     "$(if (-not $s.gpt -and -not $s.mac) { "<Border Style='{DynamicResource OnHover}' VerticalAlignment='Center' Margin='0,0,6,0'><Button x:Name='Ren' Content='&#xE70F;' ToolTip='改名'/></Border>" })<Grid VerticalAlignment='Center'>" +
     "<ContentControl Style='{DynamicResource OffHover}' HorizontalAlignment='Right' VerticalAlignment='Center'>$rest</ContentControl>" +
     "<Border Style='{DynamicResource OnHover}' Background='$(if ($s.pid) { '#30D158' } else { '#E6FFFFFF' })' CornerRadius='10' Padding='11,3' HorizontalAlignment='Right'>" +
@@ -2050,11 +2070,12 @@ function Add-Chat($s) {
   $b.Add_Click({
     param($x)
     $s = $x.Tag
-    if ($s.web) { Open-WebChat $s.id $(if ($s.mac) { $env:USERPROFILE } else { $s.cwd }) } # a Mac's folder isn't one here
+    if ($s.sdk) { Run-Node "resume $($s.id)" { param($out) if ("$out".Trim()) { Say "$out".Trim() } } }
+    elseif ($s.web) { Open-WebChat $s.id $(if ($s.mac) { $env:USERPROFILE } else { $s.cwd }) } # a Mac's folder isn't one here
     elseif ($s.mac) { Open-Terminal $env:USERPROFILE "resume $($s.id)" } # continued on the Mac by the web service (one in a terminal there: it says so)
     elseif ($s.pid) { Focus-Claude $s.pid }
-    elseif ($s.gpt) { Open-Terminal $s.cwd "resume $($s.id)" } # on its own account
-    else { $n = Pick-Account $s; if ($n) { Open-Terminal $s.cwd "resume $($s.id) $n" } }
+    elseif ($s.gpt -or $s.gem) { Open-Terminal $s.cwd "resume $($s.id)" }
+    else { $target = Pick-Account $s; if ($null -ne $target) { Open-Terminal $s.cwd "resume $($s.id) $target".TrimEnd() } }
   })
   [void]$cList.Children.Add($b)
 }

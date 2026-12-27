@@ -52,7 +52,7 @@ function askView({ tool, input = {} }) {
     question: String(q?.question ?? ''), header: String(q?.header ?? ''), multi: !!q?.multiSelect,
     options: (Array.isArray(q?.options) ? q.options : []).map((o) => ({ label: String(o?.label ?? ''), desc: String(o?.description ?? '') })) })) };
   const what = input.command ?? input.plan ?? input.file_path ?? input.notebook_path ?? input.url ?? input.pattern ?? JSON.stringify(input);
-  return { tool, what: String(what).slice(0, 2000), why: String(input.description ?? '').slice(0, 300) };
+  return { tool, what: String(what), why: String(input.description ?? '').slice(0, 300) };
 }
 // the answers as Claude asked them: each one of its questions, a label or several (or words typed for it)
 function answersOf(input, answers) {
@@ -84,8 +84,9 @@ function feed() {
   const q = [], wake = [];
   let over = false;
   const kick = () => wake.splice(0).forEach((f) => f());
-  return { push: (m) => { q.push(m); kick(); }, end: () => { over = true; kick(); }, over: () => over,
-    async *[Symbol.asyncIterator]() { for (;;) { while (q.length) yield q.shift(); if (over) return; await new Promise((ok) => wake.push(ok)); } } };
+  return { push: (msg, drafts) => { q.push({ msg, drafts }); kick(); }, end: () => { over = true; kick(); }, over: () => over,
+    drain: () => q.splice(0).flatMap((x) => x.drafts),
+    async *[Symbol.asyncIterator]() { for (;;) { while (q.length) yield q.shift().msg; if (over) return; await new Promise((ok) => wake.push(ok)); } } };
 }
 
 function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill = killTree }) {
@@ -102,36 +103,43 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
   });
   // {id} one to go on with (null: a new one; fresh: one whose first message made no record, started anew), on the account
   // in configDir, in folder cwd: the turn starts, answered at once
-  function send({ id, fresh = false, configDir, cwd, text, images = [], model, effort }) {
+  function send({ id, fresh = false, accountId, configDir, cwd, text, images = [], model, effort, drafts }) {
     text = String(text ?? '').trim();
     if (!text && !images.length) throw new Error('消息是空的');
+    drafts ??= [{ text, paths: [] }];
     const was = id && runs.get(id);
     if (was?.busy) { // 插入
       if (was.stopping) throw new Error('正在停止，停下来再发');
-      if (was.input.over()) was.later.push({ text, images }); else was.input.push(said(text, 'next', images));
+      if (accountId && (was.accountId !== accountId || was.configDir !== configDir)) throw new Error('会话账号已变化，请刷新');
+      if (!fresh) was.fresh = false; // the service has already seen its transcript
+      if (was.input.over()) was.later.push({ text, images, drafts }); else was.input.push(said(text, 'next', images), drafts);
       return { id };
     }
     const m = MODELS.find((x) => x[0] === model)?.[0] ?? MODELS[0][0], e = EFFORTS.includes(effort) ? effort : EFFORT;
     fresh ||= !id; id ??= crypto.randomUUID();
-    const run = { id, model: m, effort: e, busy: true, since: Date.now(), at: 0, asks: [], err: '', note: '正在启动', ac: new AbortController(), input: feed(), later: [], configDir, cwd };
+    const run = { id, fresh, accountId, model: m, effort: e, busy: true, since: Date.now(), at: 0, asks: [], err: '', note: '正在启动', ac: new AbortController(), input: feed(), later: [], configDir, cwd };
     runs.set(id, run);
-    run.input.push(said(text, null, images));
+    run.input.push(said(text, null, images), drafts);
     (async () => {
       // the SDK's install (its first use: under a minute) not waited for by 停止: the turn ends at once, the install goes on
       // for the next one
       const { query } = await Promise.race([lib(), new Promise((_, no) => run.ac.signal.addEventListener('abort', () => no(new Error('stopped')), { once: true }))]);
       for await (const msg of query({ prompt: run.input, options: {
-        pathToClaudeCodeExecutable: exe, env: envOf(configDir), cwd, abortController: run.ac, spawnClaudeCodeProcess: (o) => (run.proc = spawn(o)),
+        pathToClaudeCodeExecutable: exe, env: envOf(configDir, accountId), cwd, abortController: run.ac, spawnClaudeCodeProcess: (o) => (run.proc = spawn(o)),
         model: `${API}/${m}`, effort: e, settings: { env: tierEnv() }, ...(fresh ? { sessionId: id } : { resume: id }),
         canUseTool: (tool, input, o) => asked(run, tool, input, o?.signal) } })) {
-        if (msg.type === 'system' && msg.subtype === 'init') run.note = '';
+        if (msg.type === 'system' && msg.subtype === 'init') { run.note = ''; run.fresh = false; }
+        if (msg.type === 'result' && !msg.is_error) run.fresh = false;
         if (msg.type === 'result' && !run.stopping) run.err = msg.is_error ? String(msg.result || (msg.errors ?? []).join('；') || msg.subtype).slice(0, 500) : '';
         if (msg.type === 'result') run.input.end();
       }
     })().catch((e) => { if (!run.stopping) run.err = String(e?.message ?? e).slice(0, 500); }) // (停止's: no error)
       .finally(() => {
-        run.input.end(); for (const a of [...run.asks]) a.answer({ behavior: 'deny', message: 'The conversation stopped.' }); Object.assign(run, { busy: false, note: '', at: Date.now() }); done(run);
-        if (run.later.length && !run.stopping) try { send({ id, configDir, cwd, text: run.later.map((x) => x.text).filter(Boolean).join('\n\n'), images: run.later.flatMap((x) => x.images), model: m, effort: e }); } catch {}
+        run.input.end(); for (const a of [...run.asks]) a.answer({ behavior: 'deny', message: 'The conversation stopped.' }); Object.assign(run, { busy: false, input: null, proc: null, note: '', at: Date.now() }); done(run);
+        if (run.later.length && !run.stopping) try {
+          send({ id, accountId, configDir, cwd, text: run.later.map((x) => x.text).filter(Boolean).join('\n\n'),
+            images: run.later.flatMap((x) => x.images), drafts: run.later.flatMap((x) => x.drafts), model: m, effort: e });
+        } catch {}
       });
     return { id };
   }
@@ -152,12 +160,14 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
   // ask the model again (5 s at most, whatever the kill did)
   function stop(id) {
     const r = runs.get(id);
-    if (!r?.busy || r.stopping) return {};
+    if (!r?.busy || r.stopping) return { unsent: [] };
     r.stopping = true;
+    const unsent = [...r.input.drain(), ...r.later.splice(0).flatMap((x) => x.drafts)];
+    r.input.end();
     const p = r.proc, abort = () => r.ac.abort();
     if (!p || p.exitCode != null || p.signalCode != null) abort();
     else { p.once('exit', abort); setTimeout(abort, 5000).unref?.(); kill(p); }
-    return {};
+    return { unsent };
   }
   // for the page: how it stands (none: idle, nothing asked since the service started); later: sent after its input ended,
   // waiting here (what waits in claude's own queue is in its record)
@@ -165,10 +175,12 @@ function createSdk({ lib, exe, envOf, done = () => {}, spawn = spawnClaude, kill
     const r = runs.get(id), a = r?.asks[0];
     return r ? { busy: r.busy, since: r.since, model: r.model, effort: r.effort, err: r.err, note: r.note, ask: a ? { ...askView(a), n: a.n } : null, later: r.busy ? r.later.map((x) => x.text).filter(Boolean) : [] } : { busy: false };
   }
-  // where one started here runs (its account's folder, its folder): for one whose record isn't there (yet, or ever: its
-  // first message failed before claude wrote it), till this service ends
-  const origin = (id) => { const r = runs.get(id); return r ? { configDir: r.configDir, cwd: r.cwd } : null; };
-  return { send, answer, stop, view, busy, origin, waits: (id) => !!runs.get(id)?.asks.length };
+  // Only a first launch that hasn't initialized yet can be retried without an existing record.
+  const origin = (id) => {
+    const r = runs.get(id);
+    return r?.fresh ? { accountId: r.accountId, configDir: r.configDir, cwd: r.cwd } : null;
+  };
+  return { send, answer, stop, view, busy, origin, forget: (id) => runs.delete(id), waits: (id) => !!runs.get(id)?.asks.length };
 }
 
 module.exports = { createSdk, loader, askView, answersOf, tierEnv, MODELS, API, VER };
