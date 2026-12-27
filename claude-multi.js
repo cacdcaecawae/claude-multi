@@ -2279,15 +2279,23 @@ async function untilFree(dir, pid, now, unknownMs = 30000, maxMs = 7200000) {
     if (st !== 'busy' && st !== 'shell') return;
   }
 }
+// The destination login check can take seconds. The same PID may now be answering, or on another conversation.
+function checkSwitchSource(s, dir, now) {
+  const live = readJson(path.join(dir, 'sessions', `${s.pid}.json`));
+  if (live?.sessionId !== s.id || live.pid !== s.pid) throw new Error('原对话已结束或换了终端，请重新打开');
+  if (!now && !['idle', 'waiting'].includes(live.status)) throw new Error('原对话不再空闲，没有换账号，请稍后重试');
+}
 // Continue a conversation running in a window, in the same tab if it can take the handoff.
 async function switchWindow(s, to, now) {
   const { profiles } = load(), own = accountById(profiles, s.accountId), dest = accountById(profiles, to);
-  await untilFree(own.configDir, s.pid, now || atLimit(own));
+  now ||= atLimit(own);
+  await untilFree(own.configDir, s.pid, now);
   await checkLaunch(dest);
   const current = load();
   const n = current.profiles.findIndex((p) => p.id === to) + 1;
   if (!n) throw new Error('要换去的账号已经不在了');
   if (!listSessions(current).some((x) => x.id === s.id && x.pid === s.pid)) throw new Error('原对话已结束或换了终端，请重新打开');
+  checkSwitchSource(s, own.configDir, now);
   fs.mkdirSync(SWITCH, { recursive: true });
   const f = path.join(SWITCH, `${s.pid}.json`);
   fs.writeFileSync(f, JSON.stringify({ id: s.id, n, accountId: to }));
@@ -5512,17 +5520,25 @@ async function web() {
         const t = where(s);
         if (t?.kind !== 'pty') { later = switchWindow(s, p.id, !!b.now).catch((e) => t && send(t, 'swapfail', { err: `没换成：${e.message}` })); return { window: true }; }
         later = (async () => {
-          await untilFree(t.dir, t.pid, b.now || atLimit(reg.profiles[s.acct]));
+          const now = b.now || atLimit(reg.profiles[s.acct]);
+          await untilFree(t.dir, t.pid, now);
           if (t.gone || t.switching) return;
           await checkLaunch(p);
           if (t.gone || t.switching) return; // another request can have switched while checking
-          if (!load().profiles.some((x) => x.id === p.id)) throw new Error('要换去的账号已经移除了');
+          if (!load().profiles.some((x) => x.id === p.id && sameDir(x.configDir, p.configDir))) throw new Error('要换去的账号已经移除或变更');
+          checkSwitchSource(s, t.dir, now);
           t.switching = true;
-          t.proc.kill();
-          while (!t.gone) await sleep(100); // it has stopped writing its record: the copy is whole
+          try {
+            t.proc.kill();
+            for (let k = 0; k < 50 && !t.gone; k++) await sleep(100);
+            if (!t.gone) throw new Error('原终端没能停下来，稍后再试');
+          } finally { t.switching = false; }
           const next = await resumePty(s, p, t.w, t.h);
           send(t, 'switched', { key: next.key });
-        })().catch((e) => send(t, 'swapfail', { err: `没换成：${e.message}` })); // its pages stop waiting
+        })().catch((e) => {
+          send(t, 'swapfail', { err: `没换成：${e.message}` });
+          if (t.gone) send(t, 'gone', {});
+        });
         return { pty: true };
       } finally { if (later) later.finally(free); else free(); }
     },

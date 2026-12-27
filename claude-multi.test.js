@@ -1702,7 +1702,7 @@ if (SESSION0) {
         return { proc: { kill() { killed++; } } };
       }
     });
-    vm.runInContext([part(js, 'const AUTH_STATUS =', 'async function checkLaunch'), fn(js, 'checkLaunch'), fn(js, 'start'), fn(js, 'accountById'), fn(js, 'resumePty', '  ')].join('\n'), ctx);
+    vm.runInContext([part(js, 'const AUTH_STATUS =', 'async function checkLaunch'), fn(js, 'checkLaunch'), fn(js, 'checkSwitchSource'), fn(js, 'start'), fn(js, 'accountById'), fn(js, 'resumePty', '  ')].join('\n'), ctx);
     const resume = vm.runInContext(api('open', 'switch'), ctx), move = { id, acct: 3, accountId: 'C' };
     await assert.rejects(resume(null, { dir: base, acct: 2 }), /刷新网页/);
     assert.throws(() => ctx.accountById(profiles, null), /缺少账号/);
@@ -1739,6 +1739,45 @@ if (SESSION0) {
     configure({ env: { ...env, ANTHROPIC_AUTH_TOKEN: 'test' } });
     await assert.rejects(swap(null, move), /spawn/); unchanged();
     assert.deepEqual([starts.length, doing.size], [6, 0]);
+
+    // While the destination was being checked this terminal started a turn or changed conversations.
+    s.pid = 42;
+    const t = { kind: 'pty', dir: profiles[0].configDir, pid: s.pid, proc: { kill() { killed++; throw Error('kill'); } } };
+    const live = path.join(t.dir, 'sessions', '42.json'), errors = [];
+    fs.mkdirSync(path.dirname(live));
+    const status = (sessionId, status) => fs.writeFileSync(live, JSON.stringify({ sessionId, status, pid: t.pid }));
+    Object.assign(ctx, { where: () => t, atLimit: () => false, untilFree: async () => status(id, 'idle'),
+      send: (t, event, data) => errors.push(data.err || event), readJson: (f) => JSON.parse(fs.readFileSync(f, 'utf8')) });
+    const running = async (sessionId, st, now = false) => {
+      ctx.checkLaunch = async () => status(sessionId, st);
+      await swap(null, { ...move, now });
+      await new Promise(setImmediate);
+      assert.equal(doing.size, 0); unchanged();
+      return errors.pop();
+    };
+    assert.match(await running(id, 'busy'), /原对话/);
+    assert.match(await running('another', 'idle', true), /原对话/);
+    assert.equal(killed, 1);
+    assert.match(await running(id, 'busy', true), /kill/);
+    assert.ok(!t.switching);
+    t.proc.kill = () => { killed++; };
+    assert.match(await running(id, 'idle'), /没能停下来/);
+    assert.ok(!t.switching);
+    assert.equal(killed, 3);
+    t.proc.kill = () => { t.gone = true; };
+    assert.equal(await running(id, 'waiting'), 'gone'); // failed to spawn after the old one had stopped
+    assert.match(errors.pop(), /spawn/);
+
+    vm.runInContext(fn(js, 'switchWindow'), ctx);
+    Object.assign(ctx, { listSessions: () => [s], SWITCH: path.join(base, 'switch') });
+    ctx.process.kill = (pid) => {
+      const f = path.join(ctx.SWITCH, pid + '.json');
+      assert.deepEqual(JSON.parse(fs.readFileSync(f)), { id, n: 2, accountId: dest.id });
+      fs.rmSync(f);
+    };
+    ctx.checkLaunch = async () => status(id, 'shell');
+    await assert.rejects(ctx.switchWindow(s, dest.id, false), /原对话/);
+    assert.equal(await ctx.switchWindow(s, dest.id, true), 'tab');
   }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
