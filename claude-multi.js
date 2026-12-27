@@ -4297,6 +4297,11 @@ async function web() {
   const codex = codexCmd(); // GPT conversations: none started without it
   const sshExe = whereIs('ssh') || 'ssh'; // the Mac's
   const terms = new Map(); // key -> { kind: 'pty' | 'pc', sid, pid, proc, clients: Set, buf, w, h, gone }
+  // The terminal is already running. A log failure must not undo its transcript move.
+  function logSession(profile_id, cwd, args) {
+    try { log('web_session', { profile_id, cwd, args }); }
+    catch (e) { console.warn('无法记录终端启动：', e.message); }
+  }
   // 休眠 (dozable, dozeIdle): the ones ended for it, id → when, a day at most; one continued here is off it at once
   const DOZED = path.join(ROOT, 'dozed.json');
   const dozed = (() => { try { return JSON.parse(fs.readFileSync(DOZED, 'utf8')); } catch { return {}; } })();
@@ -4513,7 +4518,7 @@ async function web() {
     proc.onExit(() => { t.gone = true; saveTerms(); gemCache = null; if (!t.switching) send(t, 'gone', {}); saveRun(); setTimeout(() => terms.delete(key), 60000); });
     terms.set(key, t); gemCache = null; unDoze(resume);
     if (!resume) gemIdle(t); // (a page that never connects: its tab closed while this started)
-    log('web_session', { profile_id: g.id, cwd, args: resume ? `--conversation ${resume}` : '' });
+    logSession(g.id, cwd, resume ? `--conversation ${resume}` : '');
     return t;
   }
   // a new one nothing was ever sent to, unwatched 30 s on: ended (the list couldn't find it again, and it would hold up
@@ -4625,7 +4630,7 @@ async function web() {
     // ended to go on with another account (switching): its pages are sent to the new one instead of told it's gone
     proc.onExit(() => { t.gone = true; saveTerms(); saveRun(); if (!t.switching) send(t, 'gone', {}); setTimeout(() => terms.delete(key), 60000); });
     terms.set(key, t); unDoze(t.resume);
-    log('web_session', { profile_id: p.id, cwd, args: args.join(' ') });
+    logSession(p.id, cwd, args.join(' '));
     return t;
   }
   async function resumePty(s, p, cols, rows) {
@@ -4676,7 +4681,7 @@ async function web() {
     });
     proc.onExit(() => { t.gone = true; gptCache = null; if (t.marked) gptUnmark(t.marked); saveTerms(); send(t, 'gone', {}); setTimeout(() => terms.delete(key), 60000); });
     terms.set(key, t); gptCache = null; unDoze(resume);
-    log('web_session', { profile_id: g.id, cwd, args: resume ? `resume ${resume}` : '' });
+    logSession(g.id, cwd, resume ? `resume ${resume}` : '');
     return t;
   }
   // A conversation on the Mac (resume: its id), started, continued or joined here: ssh in a pseudo-terminal, its Claude
@@ -4727,7 +4732,7 @@ async function web() {
     };
     go();
     terms.set(key, t);
-    log('web_session', { profile_id: m.id, cwd: t.cwd, args: resume ? `--resume ${resume}` : '' });
+    logSession(m.id, t.cwd, resume ? `--resume ${resume}` : '');
     return t;
   }
   // The copy here of the Mac's records and of which of its conversations run (MAC_WATCH there, one ssh connection

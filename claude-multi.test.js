@@ -1778,6 +1778,17 @@ if (SESSION0) {
     ctx.checkLaunch = async () => status(id, 'shell');
     await assert.rejects(ctx.switchWindow(s, dest.id, false), /原对话/);
     assert.equal(await ctx.switchWindow(s, dest.id, true), 'tab');
+
+    // A log failure after spawn must not roll back the copy under the new terminal.
+    Object.assign(ctx, { ptys: 0, terms: new Map(), require, claudeExe: 'stub', projectFolder: () => 'project',
+      shareMemory() {}, shareMcp() {}, shareTrust() {}, unDoze() {}, log() { throw Error('log busy'); },
+      pty: { spawn: () => ({ pid: 64, onExit() {}, onData() {} }) } });
+    ctx.console.warn = () => {};
+    vm.runInContext([fn(js, 'copyTo'), fn(js, 'logSession', '  '), fn(js, 'startPty', '  ')].join('\n'), ctx);
+    const active = await ctx.resumePty(s, dest, 80, 25);
+    assert.equal(ctx.terms.get(active.key).pid, 64);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'current');
+    assert.equal(fs.readFileSync(child(target), 'utf8'), 'current');
   }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });
