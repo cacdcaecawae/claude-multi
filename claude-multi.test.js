@@ -1719,6 +1719,26 @@ if (SESSION0) {
     timeout = true;
     await assert.rejects(resume(null, move), /终端没有启动/); unchanged();
     assert.deepEqual([starts, killed, doing.size], [['B', 'C', 'C'], 1, 0]);
+
+    // Local proxies can use apiKeyHelper. A joined gateway needs its own token.
+    const dest = profiles[1], swap = vm.runInContext(api('switch', 'input'), ctx);
+    dest.api = { baseURL: 'http://127.0.0.1:9' };
+    const env = { ANTHROPIC_BASE_URL: dest.api.baseURL };
+    const configure = (v) => fs.writeFileSync(path.join(dest.configDir, 'settings.json'), JSON.stringify(v));
+    timeout = false;
+    configure({ env, apiKeyHelper: 'test-helper' });
+    await assert.rejects(resume(null, move), /spawn/); unchanged();
+    await assert.rejects(swap(null, move), /spawn/); unchanged();
+    for (const config of [{ env }, { env, apiKeyHelper: ' ' }, { apiKeyHelper: 'test-helper' }]) {
+      configure(config);
+      await assert.rejects(swap(null, move), /配置不完整/); unchanged();
+    }
+    dest.api.join = 'joined';
+    configure({ env, apiKeyHelper: 'test-helper' });
+    await assert.rejects(swap(null, move), /配置不完整/); unchanged();
+    configure({ env: { ...env, ANTHROPIC_AUTH_TOKEN: 'test' } });
+    await assert.rejects(swap(null, move), /spawn/); unchanged();
+    assert.deepEqual([starts.length, doing.size], [6, 0]);
   }
   // an API 额度 one answering here (its Claude the Agent SDK's) isn't opened in a terminal beside it: two writers on one record
   const openS = vm.runInNewContext(api('open', 'switch'), { load: () => ({ profiles: [] }), sessions: () => [{ id: 'S', pid: 12, acct: 0, sdk: true }], sdk: { busy: (id) => id === 'S' } });

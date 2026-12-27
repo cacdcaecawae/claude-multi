@@ -222,8 +222,10 @@ function authStatus(r) {
 async function checkLaunch(p) {
   if (!p || !fs.existsSync(p.configDir)) throw new Error('账号目录不存在，请刷新后重新选择');
   if (p.api) {
-    const { env } = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8'));
-    if (!env?.ANTHROPIC_AUTH_TOKEN || !env.ANTHROPIC_BASE_URL) throw new Error('API 账号配置不完整，请重新接入');
+    const { env, apiKeyHelper } = JSON.parse(fs.readFileSync(path.join(p.configDir, 'settings.json'), 'utf8'));
+    const present = (v) => typeof v === 'string' && v.trim();
+    const auth = present(env?.ANTHROPIC_AUTH_TOKEN) || (!p.api.join && present(apiKeyHelper));
+    if (!auth || !present(env?.ANTHROPIC_BASE_URL)) throw new Error('API 账号配置不完整，请重新接入');
     return {};
   }
   const s = authStatus(await execA(claudeCmd(), AUTH_STATUS, { env: childEnv(p.configDir), timeout: 15000 }));
