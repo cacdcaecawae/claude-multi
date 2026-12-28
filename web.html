@@ -92,6 +92,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   #act svg { width: 24px; height: 24px; }
   #act .label { display: none; }
   #act #gear { margin-top: auto; } /* at the bottom, as VS Code's (#act button set its margin) */
+  #gear.hasUpdates::after { content: ''; position: absolute; top: 4px; left: calc(50% + 7px); width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--act); }
   /* 设置 as your avatar: your name's first character in a circle (no name: the gear) */
   .av { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #b68a5a; color: #fff; font-size: 14px; font-weight: 600; line-height: 1; }
   #meIn { width: 140px; }
@@ -143,6 +144,20 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .when { font-size: 12px; color: var(--fg3); flex: none; font-variant-numeric: tabular-nums; }
   /* 设置: a setting a line, its words left, its control right */
   .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; color: var(--fgHi); }
+  #cliTools { margin-top: 16px; }
+  #cliTools h3 { margin: 0 0 2px; }
+  #cliTools .btn { flex: none; padding-inline: 10px; font-size: 13px; }
+  #cliTools .m { white-space: normal; overflow-wrap: anywhere; }
+  #cliList { margin-top: 9px; padding: 0 12px; background: var(--tint); border-radius: 12px; }
+  #cliList .setting { padding: 10px 0; gap: 8px; }
+  #cliList .setting + .setting { border-top: 1px solid var(--border); }
+  #cliList .mk { margin-right: 0; width: 19px; height: 19px; }
+  #cliList [data-cli=claude] .mk { color: #d97757; }
+  #cliList [data-cli=codex] .mk { color: var(--gpt); }
+  #cliList .grow { min-width: 0; font-weight: 500; }
+  #cliList .m { margin-top: 2px; font-weight: 400; font-variant-numeric: tabular-nums; }
+  #cliList .target { color: var(--link); font-weight: 600; }
+  #cliList .issue { color: var(--orange); }
   .switch { width: 36px; height: 20px; flex: none; border-radius: 10px; background: var(--split); position: relative; transition: background .15s; }
   .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: left .15s; }
   .switch.on { background: var(--ink); }
@@ -690,6 +705,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   #here .ok { color: var(--green); } #here .warn { color: var(--orange); } #here .bad { color: var(--red); }
   #sAcct:hover { background: var(--tint); }
   #sUpd { color: #fff; background: var(--accent); font-weight: 600; } #sUpd[hidden] { display: none; } /* 有新版本 */
+  #sCli { color: var(--link); font-weight: 600; } #sCli:hover { background: var(--tint); } #sCli[hidden] { display: none; }
 
   /* a computer: as the Codex app, the activity bar on the window frame itself (a faint blue, as Codex), the side bar and each group of tabs a
      card with a thin border and round corners on it (the side bar a shade off white); the gaps between them are the sashes */
@@ -943,7 +959,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   <div id="deskBg"></div>
 </div>
 <footer id="status"><span class="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg><span id="host">…</span></span>
-  <button id="sUpd" hidden>有更新</button><span id="conn"></span><span class="grow"></span><span id="here"></span><button id="sAcct" title="看额度"></button></footer>
+  <button id="sUpd" hidden>有更新</button><button id="sCli" hidden></button><span id="conn"></span><span class="grow"></span><span id="here"></span><button id="sAcct" title="看额度"></button></footer>
 <div class="sheet" id="sheet"><div class="in" id="sheetIn" role="dialog" aria-modal="true" aria-label="对话框" tabindex="-1"></div></div>
 <div class="toast" id="toast"></div>
 <div id="zoom" hidden tabindex="-1" role="dialog" aria-modal="true" aria-label="图片（点一下或按 Esc 关闭）"><img alt=""></div>
@@ -2034,10 +2050,43 @@ NARROW.addEventListener('change', () => { narrow(); drawSide(); });
 const LOOKS = { auto: '跟随系统', light: '亮色', dark: '暗色' };
 // its button: your avatar (your name's first character), or the gear while there's no name
 const GEAR = $('#gear').innerHTML;
+const CLI = { codex: ['Codex', OPENAI, 'codex update'], agy: ['Gemini · agy', AGY_LOGO, 'agy update'], claude: ['Claude Code', SPARK, 'claude update'] };
+let cliChecking = false;
+function drawCli() {
+  const v = state?.cliUpdates, items = v?.items ?? [], fresh = items.filter((x) => x.status === 'available');
+  const note = fresh.length ? `${fresh.length} 个工具可更新` : '';
+  $('#sCli').hidden = !note; $('#sCli').textContent = note;
+  $('#gear').classList.toggle('hasUpdates', !!note);
+  $('#gear').setAttribute('aria-label', note ? '设置，' + note : '设置');
+  const panel = $('#cliTools');
+  if (!panel || !v) return;
+  const checking = cliChecking || v.checking, check = panel.querySelector('[data-cli-check]');
+  check.disabled = checking; check.textContent = checking ? '检查中…' : '检查更新';
+  $('#cliTime').textContent = '每小时自动检查' + (v.at ? ' · ' + ago(v.at) : '');
+  $('#cliList').html = items.map(({ id, status, version, latest, channel }) => {
+    if (!Object.hasOwn(CLI, id)) return '';
+    const [name, logo, command] = CLI[id], newer = status === 'available';
+    const label = { current: '已是最新', ahead: '本机版本更高', missing: '未检测到', unreadable: '版本读取失败', offline: '检查失败' }[status];
+    const detail = newer ? `<span class="target">→ ${esc(latest)}</span>`
+      : `<span class="${['unreadable', 'offline'].includes(status) ? 'issue' : ''}">${esc(label)}</span>`;
+    return `<div class="setting" data-cli="${id}"><i class="mk" aria-hidden="true">${logo}</i><div class="grow">${name}${channel === 'stable' ? ' · 稳定版' : ''}
+      <div class="m">${version ? esc(version) + (newer ? ' ' : ' · ') : ''}${detail}</div></div>
+      ${newer ? `<button class="btn" data-cli-copy="${id}" title="${command}" aria-label="复制 ${name} 更新命令">复制命令</button>` : ''}</div>`;
+  }).join('');
+}
+async function checkCli() {
+  if (cliChecking || state?.cliUpdates?.checking) return;
+  cliChecking = true; drawCli();
+  try { state.cliUpdates = await post('/api/cli-updates/check'); }
+  catch (e) { toast('暂时无法检查工具更新，请稍后再试'); }
+  finally { cliChecking = false; drawCli(); }
+}
+$('#sCli').onclick = () => { openSettings(); $('#cliTools')?.scrollIntoView({ block: 'center' }); };
 function drawMe() {
   const n = state?.user;
   $('#gear').html = n ? `<span class="av">${esc([...n][0])}</span><span class="label">设置</span>` : GEAR;
   $('#gear').title = n ? `${n} · 设置` : '设置';
+  drawCli();
 }
 const JOIN_STATE = { pending: '等待批准', rejected: '未通过', removed: '已撤销', gone: '申请已失效' };
 function openSettings() {
@@ -2062,11 +2111,16 @@ function openSettings() {
       <div class="setting"><span>备注</span><input type="text" id="joinNote" maxlength="100" placeholder="选填，比如微信名"></div>
       <div class="setting"><span></span><button class="btn primary" data-joinsend>提交申请</button></div>`
       : '<div class="setting"><span>申请接入</span><button class="btn" data-join>申请…</button></div>'}
+      ${state?.cliUpdates ? `<section id="cliTools" aria-label="工具更新">
+        <div class="setting"><div><h3>工具更新</h3><div class="m" id="cliTime"></div></div><button class="btn" data-cli-check>检查更新</button></div>
+        <div id="cliList" aria-live="polite"></div>
+      </section>` : ''}
       <h3>网页服务</h3>
       <div class="setting"><span>重启网页服务</span><button class="btn" data-restart>重启</button></div>
       <h3>开发功能</h3>
       <div class="setting"><span>管家</span><button class="switch${state?.butlerOn ? ' on' : ''}" data-butler title="${state?.butlerOn ? '关闭：正在运行的管家会停下，菊花图标收起' : '打开'}"></button></div>
       <div class="m" style="white-space:normal">还在开发中：替你看着所有对话、给它们派工单。打开后长按菊花图标进入。</div>`;
+    drawCli();
     for (const [k, v] of Object.entries(typed)) { const x = document.getElementById(k); if (x) x.value = v; }
   };
   fetch('/api/island').then((r) => r.json()).then((j) => { island = j.on; draw(); }).catch(() => {});
@@ -2090,6 +2144,11 @@ function openSettings() {
     }
     if (b.matches('[data-push]')) return (pushOn ? pushDisable() : pushEnable()).then(draw); // enabling asks the permission: straight from this tap
     if (b.matches('[data-pushtest]')) return pushTest();
+    if (b.matches('[data-cli-check]')) return checkCli();
+    if (b.dataset.cliCopy) {
+      const cmd = CLI[b.dataset.cliCopy][2];
+      return copyText(cmd, `已复制 ${cmd}，请在运行网页服务的电脑上执行`, () => prompt('请在运行网页服务的电脑上执行', cmd));
+    }
     if (b.matches('[data-restart]')) return restartWeb();
     if (b.matches('[data-island]')) return post('/api/island', { on: !island }).then((j) => { island = j.on; draw(); }).catch((err) => toast(`没改成：${err.message}`));
     if (b.matches('[data-butler]')) return post('/api/butler', { on: !state?.butlerOn }).then((j) => { state.butlerOn = j.on; butlerShown(); draw(); }).catch((err) => toast(`没改成：${err.message}`));
@@ -2101,6 +2160,7 @@ function openSettings() {
     }
   };
   draw(); $('#sheet').classList.add('on', 'mid');
+  if (state?.cliUpdates && !state.cliUpdates.at) checkCli();
 }
 $('#gear').onclick = openSettings;
 
@@ -4418,7 +4478,7 @@ document.addEventListener('contextmenu', (e) => {
   popMenu(pvName(p), dir ? [['pv', '预览'], ['open', `在${fm}中打开`, away, true], ['copy', '复制路径']]
     : [['pv', '预览'], ['open', '在电脑上打开', away, true], win() && ['with', '打开方式…'], ['reveal', `在${fm}中显示`], ['-'], ['dl', '下载'], ['copy', '复制路径'], ['text', '复制文件内容']].filter(Boolean), e.clientX, e.clientY);
 });
-const copyText = (t, said = '已复制') => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast(said, 1200), () => toast('复制失败', 2000));
+const copyText = (t, said = '已复制', fail = () => toast('复制失败', 2000)) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast(said, 1200), fail);
 async function fileAct(k, { p }) {
   const q = `/api/peek/${encodeURIComponent(pvName(p))}?` + new URLSearchParams({ path: p });
   if (k === 'pv') return preview(p);

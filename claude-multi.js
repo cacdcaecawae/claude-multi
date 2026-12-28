@@ -4290,11 +4290,22 @@ async function web() {
   let upd = null, updBusy = false, updErr = null, rst = {};
   const up = Date.now();
   const head = spawnSync('git', ['-C', __dirname, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8', windowsHide: true }).stdout?.trim() || null;
-  const checkUpd = () => updateCheck().then((u) => { upd = u; }, () => {});
-  setTimeout(checkUpd, 60000); setInterval(checkUpd, 3600000);
   const http = require('http'), pty = require('@lydell/node-pty');
   const claudeExe = claudeCmd();
   const codex = codexCmd(); // GPT conversations: none started without it
+  const versions = require('./cli-updates').createCliUpdates({
+    programs: {
+      codex: codex ?? { file: whereIs(WIN ? 'codex.exe' : 'codex') },
+      agy: { file: WIN ? agyCmd() : whereIs('agy') },
+      claude: { file: claudeExe === CLAUDE ? null : claudeExe },
+    },
+    run: execA, settings: () => readJson(path.join(SHARED, 'settings.json')),
+  });
+  const checkUpd = () => {
+    versions.check();
+    updateCheck().then((u) => { upd = u; }, () => {});
+  };
+  setTimeout(checkUpd, 60000); setInterval(checkUpd, 3600000);
   const sshExe = whereIs('ssh') || 'ssh'; // the Mac's
   const terms = new Map(); // key -> { kind: 'pty' | 'pc', sid, pid, proc, clients: Set, buf, w, h, gone }
   // The terminal is already running. A log failure must not undo its transcript move.
@@ -5066,6 +5077,7 @@ async function web() {
     // claude-multi web restart: this service ends, as any stop ends it (a conversation answering is cut; wakeUp takes it up
     // on the next start), with its exit handlers run: the tunnel's ssh goes too. The command starts the next one
     'POST /api/quit': () => { log('web_quit', {}); setTimeout(() => process.exit(0), 200); return { ok: true }; },
+    'POST /api/cli-updates/check': () => versions.check(),
     'POST /api/update': () => {
       if (updBusy) return { ok: true };
       alone(['update'], 'update', (code, last) => { updBusy = false; updErr = code ? last || `更新退出了（${code}）` : null; checkUpd(); });
@@ -5142,7 +5154,7 @@ async function web() {
       const shown = (read) => { try { return read(); } catch (e) { warnings.push(e.message); return []; } };
       return { user: reg.user ?? null, usage: usageCache, sdkModels: SDK.MODELS, gpt: gptState(), gemini: geminiAccounts(reg).map((g) => ({ id: g.id, label: g.label, on: g.id === reg.geminiOn, ...gemUsage(g) })), oai: fs.existsSync(OAI_KEY), quota: quotaOn(reg), macs, sessions: list, notes: unreadNotes([...all, ...gemSessions()]).map((n) => ({ ...n, by: noteBy(n) })), me: os.hostname(), butler: BUTLER, butlerOn: butlerOn(), butlerModel: butlerSet('model'), butlerEffort: butlerSet('effortLevel'), pc: pcNow(),
         warnings, tickets: shown(() => ticketsNow([...all, ...gptSessions(), ...gemSessions()])), timeline: timeline(), waits: waitsNow(), projects: shown(readProjects), win: WIN,
-        head, update: upd || updBusy || updErr ? { ...upd, busy: updBusy, err: updErr } : null, up, restartErr: rst.err ?? null };
+        head, update: upd || updBusy || updErr ? { ...upd, busy: updBusy, err: updErr } : null, cliUpdates: versions.state(), up, restartErr: rst.err ?? null };
     },
     'POST /api/project': (q, b) => editProjects((all) => projectOp(all, b)),
     'GET /api/dirs': (q) => dirsIn(q.get('path') ?? ''),

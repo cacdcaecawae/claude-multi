@@ -209,6 +209,16 @@ claude-multi web-link   :: 打印带钥匙的网页链接，用它打开网页
 - 在列表里的对话上点右键（手机上按住半秒）：在右侧打开、重命名、换账号继续、删除。删除是移到电脑的回收站，可以找回。正在运行的对话不能在这里重命名或删除：重命名在对话里发 `/rename 新名字`，删除要先结束它。
 - **休眠**：在网页上运行的对话，一小时没人看、没打字，而且它自己也空着（没在回答、没在等你回答、没在跑命令，包括后台命令），网页服务就把它结束掉，省下内存（一个 Claude 大约 300 到 450 MB）。它还留在「运行中」，显示成灰色，一天内点开会直接用原来的账号接着运行，不用点「接着聊」。管家、Mac 上的对话和你自己终端窗口里的对话不会休眠。记在 `dozed.json`。
 
+**检查工具更新**
+
+「设置 → 工具更新」显示网页服务所在电脑的 Codex、Gemini（`agy`）和 Claude Code 版本。服务启动一分钟后自动检查，之后每小时检查一次，也可以点「检查更新」。有新版时，设置图标会出现提示点，电脑底部的状态栏会显示可更新的工具数量。
+
+<img src="docs/cli-updates.png" width="376" alt="工具更新示例，Codex 和 Claude Code 有新版，Gemini 已是最新">
+
+检查只读取本机的 `--version` 和公开的发布信息，不发送对话、不调用模型，也不会自动安装。Claude Code 按 `~/.claude/settings.json` 中的 [`autoUpdatesChannel`](https://code.claude.com/docs/en/setup) 选择发布通道。某个工具检查失败时，可以稍后重试，其余工具仍会显示结果。
+
+点「复制命令」，等相关任务结束后，在运行网页服务的电脑上执行 [`codex update`](https://developers.openai.com/codex/cli/reference/)、[`agy update`](https://antigravity.google/docs/cli/reference/) 或 [`claude update`](https://code.claude.com/docs/en/setup#update-manually)，再点「检查更新」核对。旧版 Codex 没有 `update` 命令时，按原安装方式升级。新装工具或更改 PATH 后，如果网页还没识别到，请重启网页服务。
+
 **GPT 对话**（Codex）
 
 - 先在电脑上运行 `claude-multi new gpt`：会打开浏览器用 ChatGPT 登录，用的是你的订阅额度，不用 API key。每个 GPT 账号有自己的目录（`accounts\gpt-…`），你现在 `~/.codex` 里的设置（模型、MCP、信任过的文件夹、AGENTS.md）会复制一份进去；`~/.codex` 本身和里面原来的对话不动，也不显示在这里。
@@ -402,6 +412,7 @@ server {
 | `island.ps1` | 灵动岛（WPF）。必须保存为带 BOM 的 UTF-8，否则 PowerShell 5.1 会读错中文 |
 | `console-bridge.ps1` | 读取电脑上 Claude 窗口的画面并转发按键，网页的终端视图靠它 |
 | `web.html` | 网页，单个文件，每次刷新直接读取，改完不用重启服务 |
+| `cli-updates.js` | 网页服务检查本机命令行工具的版本，所有设备共用检查结果 |
 | `screen.js` | 从 Claude 的终端画面认出「正在回复」和选择题，网页和管家的命令共用 |
 | `delta.js` | 申请接入的账号经它发请求，只传变了的部分（见上面「申请接入」）；网关那头的接收端用它导出的 `rebuild`、`keep` 拼回请求。`delta.log` 是它的报错，不进 git |
 | `quota-panel.js` | 代理额度的服务端：一分钟缓存、手动刷新 30 秒一次，只把额度字段交给网页（邮箱打码，凭据和原始报错不出去）。数据来源二选一：`profiles.json` 的 `localQuota.source`（你自己的脚本，导出 `read()` 和 `refresh(target)`，各返回 `{ quotas: [...] }`），否则是申请接入的网关的 `/_quota` |
@@ -421,6 +432,7 @@ server {
 node claude-multi.test.js
 node --test delta.test.js quota-panel.test.js sdk.test.js
 node quota-panel.browser.test.js
+node --test cli-updates.test.js
 ```
 
 每一项通过会打印一行 `… ok`（`delta.test.js`、`quota-panel.test.js`、`sdk.test.js` 是 Node 自带的测试格式，只连 127.0.0.1，`sdk.test.js` 用一个假的 `query()`，不起 claude 也不装 SDK；`quota-panel.browser.test.js` 用无头 Chrome 或 Edge 打开 `web.html`，接的是假的服务，设 `QUOTA_SCREENSHOTS=<文件夹>` 会留截图）。测试在临时目录里另建一个用户目录运行，不读也不改你真正的 `.claude-multi`（账号列表、正在用的对话都不受影响）。
