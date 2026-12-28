@@ -429,6 +429,13 @@ if (SESSION0) {
   assert.deepEqual(full.items.map((m) => [m.call, m.status, m.script, m.output]), [['x', 'failed', 'npm test', 'test\nfailed']]);
   assert.deepEqual(delta.items.map((m) => [m.role, m.call, m.status]), [['result', 'x', 'failed']]);
   assert.doesNotMatch(JSON.stringify(delta.items), /hidden/);
+  for (const [r, content, expected] of [['Error: Exit code 1\nFAIL sum.test.js', 'short', 'Error: Exit code 1\nFAIL sum.test.js'],
+    [null, 'missing executable', 'missing executable'], [{}, [{ type: 'text', text: 'bad option' }], 'bad option']]) {
+    fs.truncateSync(f, before.end);
+    fs.appendFileSync(f, JSON.stringify(res(r, { message: { content: [{ type: 'tool_result', tool_use_id: 'x', is_error: true, content }] } })) + '\n');
+    assert.equal(history(f).items[0].output, expected);
+    assert.equal(history(f, { from: before.end }).items[0].output, expected);
+  }
   fs.rmSync(f);
   // Codex's: an update's diff (its lines after @@), a new file's whole text, a deleted one's
   assert.deepEqual(codexEdit({ path: 'a.py', kind: { type: 'update' }, diff: '@@ -1,3 +1,3 @@\n a\n-b\n+c\n+d\n' }), { text: 'a.py', add: 2, del: 1 });
@@ -1682,30 +1689,110 @@ if (SESSION0) {
   assert.equal(binding, 'B'); assert.deepEqual(written, ['B', 'B']);
 
   // A structured worker can report while /api/agent is still responding. Only a successful send binds it.
-  for (const kind of ['gpt', 'gem']) for (const fail of [false, true]) {
+  for (const kind of ['gpt', 'gem']) for (const fail of ['refused', 'uncertain', 'reported', false]) {
     const { ticketOp, stageOf } = require('./claude-multi'), all = [], op = (b) => ticketOp(all, b);
     const ticket = op({ op: 'new', name: 'test', ask: 'check' });
-    const say = vm.runInNewContext(fn(js, 'chatSay') + ';chatSay;', {
+    let polls = 0;
+    const agent = { state: () => ({ id: 'worker' }), send: async () => {
+      assert.equal(polls, 2);
+      assert.equal(ticket.sending.conv, 'worker');
+      if (!fail || fail === 'reported') op({ op: 'report', id: '1-1', k: 'ask', text: 'ready?' });
+      if (fail) throw Object.assign(Error('send failed'), { uncertain: fail === 'uncertain' });
+    } };
+    const post = vm.runInNewContext(api('agent', 'input'), { ticketOp, terms: new Map([['web', { agent }]]), editTickets: (f) => f(all) });
+    const say = vm.runInNewContext(fn(js, 'gptUntilReady') + '\n' + fn(js, 'chatSay') + ';chatSay;', {
+      sleep: async (ms) => assert.equal(ms, 2000),
       findChat: () => ({ id: 'worker', [kind]: true, title: 'existing' }), blog() {}, console: { log() {} },
       webPost: async (url, b) => {
         if (url === '/api/open') return { key: 'web', kind: 'agent' };
-        if (url === '/api/agent') {
-          op({ ...b.give, op: 'reserve', conv: b.id });
-          if (fail) throw Error('send failed');
-          op({ op: 'report', id: '1-1', k: 'ask', text: 'ready?' });
-          return;
-        }
+        if (url === `/api/${kind}?id=worker`) return { pid: 33, busy: ++polls === 1 };
+        if (url === '/api/agent') return post(null, b);
         assert.equal(url, '/api/ticket');
         return op(b);
       }
     });
     const sent = say('worker', 'check', { id: 1, n: 1, title: 'existing' });
-    if (fail) { await assert.rejects(sent, /send failed/); assert.equal(stageOf(ticket)[0], '待核实'); }
+    if (fail) {
+      await assert.rejects(sent, /send failed/);
+      if (fail === 'refused') { assert.equal(ticket.sending, undefined); assert.equal(ticket.conv, null); }
+      else assert.equal(stageOf(ticket)[0], '待核实');
+      if (fail === 'reported') assert.equal(ticket.sending.ev[0].text, 'ready?');
+    }
     else {
       await sent;
       assert.deepEqual([ticket.conv, ticket.n, ticket.sending], ['worker', 1, undefined]);
       assert.deepEqual(ticket.ev.map((e) => e.k), ['give', 'ask']);
     }
+  }
+
+  // Only the agy instances which actually stopped are restarted. Reconnect retries through the gap.
+  {
+    const old = { id: 'old' }, next = { id: 'next' };
+    const live = { kind: 'agent', key: 'k', pid: 1, gem: { id: 'active' } }, other = { pid: 2, gem: { id: 'moved' } };
+    const ctx = { load: () => ({ geminiOn: old.id }), accountById() {}, geminiAccounts: () => [old, next], gemMoveQ: Promise.resolve(),
+      gemLive: () => [live, other].filter((t) => !t.gone), gemForeign: async () => false, sleep: async () => {}, gemSessions: () => [],
+      require: () => ({ execFile: () => { other.gone = true; } }), terms: new Map([['a', live], ['b', other]]), doing: new Map() };
+    const move = vm.runInNewContext(fn(js, 'gemMove', '  ') + ';gemMove;', ctx);
+    await assert.rejects(move(next, true), (e) => e.back === old && e.moved.length === 1 && e.moved[0] === other);
+    assert.equal(live.switching, false);
+    const open = vm.runInNewContext(api('open', 'switch'), ctx);
+    const request = (id) => open(null, { id, gem: true, live: true });
+    assert.equal((await request('active')).key, 'k');
+    await assert.rejects(request('moved'), (e) => e.retry === true);
+    ctx.doing.set('active', 'swap');
+    await assert.rejects(request('active'), (e) => e.retry === true);
+    ctx.doing.clear();
+    assert.equal((await request('active')).pid, 1);
+  }
+
+  // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
+  for (const gem of [true, false]) {
+    const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
+    let fail = false, closed = false, account = g.id;
+    const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: () => proc }),
+      terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
+      gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
+      listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
+      connectAgent: (_, { emit }) => ({ title: 'first prompt', emit, state: () => ({ id: fail ? null : 'id' }),
+        ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
+    };
+    const start = vm.runInNewContext(part(js, '  const GEM_QUOTA = /', '\n  const gemFrom') + '\n' + fn(js, 'startAgent', '  ') + ';startAgent;', ctx);
+    const t = await start(g, 'work', 'id', agy);
+    const done = (m) => t.agent.emit({ busy: false, items: [{ role: 'done', status: 'interrupted', ...m }] });
+    done({ stopped: true }); done({ continuing: true, status: 'completed' });
+    assert.equal(notes.length, 0);
+    done({ status: 'failed', error: '429 quota exceeded\nextra' });
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].title, gem ? 'Gemini 对话' : 'GPT 对话');
+    assert.match(notes[0].msg, /quota exceeded/);
+    if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
+    fail = true;
+    const fallback = () => { assert.ok(closed); return { kind: 'pty' }; };
+    assert.equal((await start(g, 'work', 'id', agy, fallback)).kind, 'pty');
+    if (gem) {
+      account = 'different';
+      await assert.rejects(start(g, 'work', 'id', agy, fallback), /unsupported/);
+    }
+  }
+
+  // Keep quota snapshots on the active account. A delayed usage response cannot overwrite a different account.
+  {
+    const g = { id: 'g1' }, saved = [], buckets = [{ id: 'gemini-5h', remaining_fraction: 0.4 }, { id: 'gemini-weekly', remaining_fraction: 0.9 }];
+    let on = g.id, switchDuringRead = false;
+    const refresh = vm.runInNewContext(fn(js, 'refreshGemQuota') + ';refreshGemQuota;', {
+      load: () => ({ geminiOn: on }), gemUsage: () => ({ plan: 'Pro' }), saveGemQuota: (q) => saved.push(q),
+      execA: async (file, args) => {
+        assert.equal(file, 'agy'); assert.equal(args.join(' '), 'usage --json');
+        if (switchDuringRead) on = 'g2';
+        return { status: 0, stdout: JSON.stringify({ status: 'SUCCESS', command: { data: { groups: [{ buckets }] } } }) };
+      }
+    });
+    await refresh(g, 'agy');
+    assert.equal(saved[0].quota['gemini-5h'].remaining_fraction, 0.4);
+    assert.equal(saved[0].plan_tier, 'Pro');
+    switchDuringRead = true;
+    await refresh(g, 'agy');
+    assert.equal(saved.length, 1);
   }
 
   // Existing streams lose access on key rotation, and the close handler releases the client and heartbeat.
@@ -2941,6 +3028,7 @@ if (process.platform === 'win32') {
   const hd = (id, o) => gemHistory(id, o).items.map((m) => [m.role, m.text]);
   const tail = [['user', '再跑一遍'], ['claude', '在跑'], ['tool', 'Bash  npm test']];
   assert.deepEqual(hd('c-new', { live: true }), [['user', '加一个测试\n第二行'], ['tool', 'Bash  npm test'], ['tool', 'Bash  npm run dev'], ['claude', '测试加好了'], ['done', '9000'], ...tail]);
+  assert.equal(gemHistory('c-new').items.find((m) => m.text === 'Bash  npm run dev').status, 'background');
   assert.deepEqual([gemHistory('c-new', { live: true }).end, gemHistory('c-new').end, hd('c-new', { from: 6, live: true })], [9, 9, tail]);
   const { agentSavedThrough } = require('./claude-multi');
   assert.equal(agentSavedThrough(null, 'c-new', 0, true, 2), 0); // still executing the last tool

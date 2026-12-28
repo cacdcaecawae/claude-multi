@@ -17,7 +17,7 @@ let termGem = '', gemRes = null; // one whose screen shows agy's (these rows), a
 let claudeRes = null; // the last Claude terminal's stream, to show more on it later
 const inputs = []; // what was typed into the terminals (/api/input), in order
 const openBodies = []; // what each open asked for
-let chat, chatStream, failSend = false;
+let chat, chatStream, failSend = false, retryOpen = false, failHistory = false;
 const chatPosts = [], frame = (data) => chatStream.write(`event: agent\ndata: ${JSON.stringify({ id: 'thread', busy: true, token: data.busy === false ? null : 'turn', items: [], ...data })}\n\n`);
 let histHang = false, hung = null; // the next history read never answered (a phone's request left hanging); that one
 // set: the record, each read given what's past its from (as the service's: a read thrown away, or a closed one's still on
@@ -44,6 +44,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/api/input') { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { try { inputs.push(JSON.parse(b).data); } catch {} }); }
   if (url.pathname === '/api/open') { opens++; let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { try { openBodies.push(JSON.parse(b)); } catch {} }); }
+  if (url.pathname === '/api/open' && retryOpen) { retryOpen = false; res.statusCode = 503; return res.end('{"err":"对话正在切换","retry":true}'); }
   if (url.pathname === '/api/agent') {
     let b = ''; req.on('data', (d) => (b += d));
     return req.on('end', () => {
@@ -57,6 +58,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/restart') restarts++;
   if (url.pathname === '/api/history') { histReads.push(Date.now()); histUrls.push(url.search); if (histUrls.length > 50) histUrls.shift(); }
   if (url.pathname === '/api/history' && histHang) { histHang = false; hung = res; return; } // left open, never answered
+  if (url.pathname === '/api/history' && failHistory && url.searchParams.has('end')) { failHistory = false; return res.end('{"err":"读不到历史"}'); }
   if (url.pathname.startsWith('/api/peek') && /missing/.test(url.searchParams.get('path'))) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('没有这个文件：' + url.searchParams.get('path')); }
   if (url.pathname.startsWith('/api/peek') && /oldsvc/.test(url.searchParams.get('path'))) { res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{"err":"没有这个地址"}'); } // a service before 预览
   if (url.pathname.startsWith('/api/peek') && !url.searchParams.has('warm')) return setTimeout(() => { res.setHeader('content-type', 'text/plain'); res.end('the file'); }, 1500); // (an Office one's PDF takes a while)
@@ -728,7 +730,15 @@ const press = async (key, shift = false) => {
     const run = { role: 'tool', call: 'c', text: 'Bash  npm test', status: 'running' };
     chat = { items: [user, { role: 'tool', call: 'r', text: 'Read  src/PostList.tsx', status: 'completed' }, run], before: 2, commands: gem ? [{ name: 'compact', desc: '整理' }] : [] };
     const typed = inputs.length;
+    if (gem) {
+      failHistory = true;
+      await evaluate("window.OriginalEvents = EventSource; window.EventSource = class extends OriginalEvents { constructor(url) { super(url); if (url.includes('key=native')) window.nativeEvents = this; } };");
+    }
     await evaluate(`window.ha = makeConv({ acct: 1, dir: 'C:/test', gem: ${gem}, gpt: ${!gem} }, '排序文章'); addConv(focusG, ha); window.findAgent = s => ha.el.querySelector(s);`);
+    if (gem) {
+      await until("findAgent('.hTop')?.textContent.includes('重试')");
+      await new Promise((r) => setTimeout(r, 1000));
+    }
     await until("ha.live === 'busy' && !!findAgent('.hOld .hm.claude') && !!findAgent('.tools[data-status=running]')");
     assert.equal(openBodies.at(-1).chat, true);
     assert.equal(openBodies.at(-1).gem, gem);
@@ -756,7 +766,9 @@ const press = async (key, shift = false) => {
     const ask = { key: 'q1', title: '允许执行命令？', detail: 'npm test <img src=x onerror=alert(1)>', options: [{ label: '允许一次', value: 'ok', allow: true }, { label: '拒绝', value: 'no' }] };
     if (gem) {
       ask.title = '修改文件';
-      ask.detail = 'src/PostList.tsx\n-const posts = data;\n+const posts = sortByDate(data);\n<img src=x onerror=alert(1)>';
+      ask.detail = 'src/PostList.tsx\n-const posts = data;\n+const posts = sortByDate(data);\n' + '+long patch\n'.repeat(3000) + '<img src=x onerror=alert(1)>';
+    } else {
+      ask.options.splice(1, 0, { label: '本次会话都允许', value: 'acceptForSession', allow: true });
     }
     frame({ ask, items: [{ role: 'chunk', text: '测试' }] });
     await until("ha.live === 'ask' && !!findAgent('[data-decision]')");
@@ -792,7 +804,14 @@ const press = async (key, shift = false) => {
     frame({ items: tail, busy: false });
     await until("!findAgent('.chunk') && !!findAgent('.took')?.textContent.includes('已停止')");
     chat = { items: [user, result, change, ...tail], before: 2, busy: false };
-    await evaluate('ha.sleep(); ha.wake()');
+    if (gem) {
+      retryOpen = true;
+      await evaluate('nativeEvents.close(); nativeEvents.onerror()');
+      await until("!ha.ended && nativeEvents.readyState === EventSource.OPEN");
+      assert.equal(retryOpen, false);
+      assert.equal(openBodies.at(-1).live, true);
+      await evaluate('window.EventSource = OriginalEvents');
+    } else await evaluate('ha.sleep(); ha.wake()');
     await until("ha.el.querySelectorAll('.hm.tool').length === 1");
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.hm.user').length, ha.el.querySelectorAll('.hm.claude').length, ha.el.querySelectorAll('.chg').length]"), [2, 2, 1]);
     failSend = true;
@@ -803,11 +822,28 @@ const press = async (key, shift = false) => {
     await until("!findAgent('.send textarea').value && !localStorage.getItem('cm-draft:thread')");
     assert.deepEqual(chatPosts.at(-1), { op: 'send', id: 'thread', key: 'native', text: '请修复测试' });
     assert.equal(inputs.length, typed);
-    await evaluate("window.saveConfirm = window.confirm; window.confirm = () => true; findAgent('[data-v=term]').click(); window.confirm = window.saveConfirm;");
+    await evaluate("findAgent('[data-v=term]').click()");
+    await until("$('#sheet').classList.contains('on') && document.activeElement.id === 'stayChat'");
+    await evaluate("$('#stayChat').click()");
+    assert.ok(!chatPosts.some((m) => m.op === 'terminal'));
+    await evaluate("findAgent('[data-v=term]').click(); $('#toTerminal').click()");
     await until("!ha.el.classList.contains('hist')");
     assert.equal(await evaluate("!!findAgent('.xterm')"), true);
     assert.equal(chatPosts.at(-1).op, 'terminal');
-    await evaluate('closeConv(ha)'); chat = histFeed = null; historyId = 'A';
+    await evaluate('closeConv(ha)');
+    if (gem) {
+      chat = { busy: false, before: 0, items: [user, { role: 'note', text: '保留这条报错' }] };
+      await evaluate("ha = makeConv({ acct: 1, gem: true, dir: 'C:/test' }, '已退出'); addConv(focusG, ha)");
+      await until("findAgent('.hNew')?.textContent.includes('保留这条报错')");
+      chatStream.write('event: gone\ndata: {}\n\n');
+      await until('ha.ended');
+      const before = opens;
+      await evaluate("findAgent('[data-v=term]').click()");
+      assert.equal(await evaluate("ha.ended && findAgent('.hNew')?.textContent.includes('保留这条报错')"), true);
+      assert.equal(opens, before);
+      await evaluate('closeConv(ha)');
+    }
+    chat = histFeed = null; historyId = 'A';
   }
   console.log('browser structured chat, streaming, permissions, reconnect and terminal handoff ok');
   // 排队中: what the record says waits in Claude's queue: one sent from here marked so, one from its window shown too, in

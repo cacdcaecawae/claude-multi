@@ -657,6 +657,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .ask .choices input { border: 1px solid var(--border); background: var(--bg); color: var(--fg); padding: 9px; border-radius: 7px; width: 100%; }
   .ask .choices .pick[aria-pressed=true] { background: var(--tint); border-color: var(--accent); }
   .ask .btns { flex-wrap: wrap; }
+  .ask [data-decision] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .busy button { color: var(--fg2); text-decoration: underline; }
   .ask pre.sdkWhat { margin: 0; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px var(--mono); padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); } /* API 额度's: what a tool would do */
   .row.doze { opacity: .5; } /* 休眠: still in 运行中, its Claude ended for now */
@@ -1075,7 +1076,7 @@ const ACCT = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', '
 const post = async (url, body) => {
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const j = await r.json().catch(() => null);
-  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403 });
+  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403, retry: j?.retry === true });
   return j;
 };
 // el.html = markup: innerHTML, but only when it changed, and not while the mouse is held on something in it. The tabs
@@ -3050,12 +3051,8 @@ function makeConv(body, title) {
     const b = e.target.closest('[data-v], [data-kb], [data-act], [data-pick], [data-key]');
     if (!b) return;
     const d = b.dataset;
-    if (d.v === 'term' && kind === 'agent' && !c.ended) handoff();
-    else if (d.v === 'term' && c.ended && (c.gpt || c.gem)) {
-      view = 'term';
-      if (c.id) body = { id: c.id, gpt: c.gpt, gem: c.gem };
-      start();
-    }
+    if (d.v === 'term' && c.ended && !term) toast('对话已结束。点「接着聊」重新打开。');
+    else if (d.v === 'term' && kind === 'agent') handoff();
     else if (d.v) setView(d.v);
     else if (d.kb) input(KEYS[+d.kb][1]);
     else if (d.act === 'more') paneMenu(c, b);
@@ -3089,7 +3086,7 @@ function makeConv(body, title) {
     el.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
     clearInterval(histTimer); goMode(); fitLine(); endBtn();
     if (!shown) return;
-    if (v === 'hist' && kind === 'agent') return;
+    if (v === 'hist' && kind === 'agent') { if (!$p('.hOld')?.childElementCount) loadOlder(); return; }
     if (v === 'hist') { loadHist(); histTimer = setInterval(() => { if (document.visibilityState === 'visible') loadHist(); }, 1000); }
     else if (term) { if (kind === 'pc') sizeFont(); else claim(); if (FINE) term.focus(); } // shown: measure again
     drawTxt();
@@ -3165,7 +3162,7 @@ function makeConv(body, title) {
     if (t) t.textContent = histOldest > 0 ? '往上划，加载更早的记录' : $p('.hOld').childElementCount || $p('.hNew').childElementCount ? '对话开头' : '还没有消息，在下面发一条开始';
   }
   // on again by itself only once it got further back; a failed read waits 5 s (it was asked again at once, without end)
-  let olderAfter = 0;
+  let olderAfter = 0, olderRetry;
   async function loadOlder() {
     if (histBusy || !histOldest || view !== 'hist' || !shown || Date.now() < olderAfter) return;
     histBusy = true;
@@ -3177,7 +3174,15 @@ function makeConv(body, title) {
       addItems(tmp, r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac })); $p('.hOld').prepend(...tmp.childNodes);
       histOldest = r.start; topNote();
       hist.scrollTop += hist.scrollHeight - h; // what you were reading stays where it was
-    } catch { olderAfter = Date.now() + 5000; } finally { histBusy = false; }
+    } catch {
+      if (g !== histGen) return;
+      olderAfter = Date.now() + 5000;
+      if (kind === 'agent' && !$p('.hOld')?.childElementCount) {
+        $p('.hTop').textContent = '暂时读不到历史记录，正在重试…';
+        clearTimeout(olderRetry);
+        olderRetry = setTimeout(() => { if (g === histGen) { olderAfter = 0; loadOlder(); } }, 5000);
+      }
+    } finally { if (g === histGen) histBusy = false; }
     if (g === histGen && histOldest < from && hist.scrollTop < 300 && histOldest > 0) loadOlder();
   }
   let pinned = true; // at the last message: kept there when the text rewraps (a split, a sash) or the tab comes back
@@ -3246,7 +3251,7 @@ function makeConv(body, title) {
         ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
         ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="填写回答" maxlength="8192">` : ''}</div>`).join('');
       live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questions ?? ''}
-        <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')
+        <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow && i === 0 ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')
           : '<button class="btn primary" data-submit>提交回答</button>'}</div>${a.options ? '' : `<div class="row2">${cancel}</div>`}</div>`;
       for (const field of live.querySelectorAll('.choices')) {
         const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
@@ -3284,13 +3289,23 @@ function makeConv(body, title) {
     }
     connect();
   }
-  async function handoff() {
+  function handoff() {
     if (handingOff || !agent) return;
     if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
-    if (!confirm('切换后，这个对话将在终端里继续。你仍可以用「对话」查看和发送消息。')) return;
-    handingOff = true;
-    try { moved(await action('terminal')); } catch (e) { toast(e.message, 5000); }
-    finally { handingOff = false; }
+    const current = key;
+    $('#sheetIn').innerHTML = `<div class="stitle">切换到终端？</div>
+      <p>这个对话将在终端里继续。你仍可以用「对话」查看和发送消息。</p>
+      <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">切换到终端</button></div>`;
+    $('#stayChat').onclick = sheetOff;
+    $('#toTerminal').onclick = async () => {
+      sheetOff();
+      if (c.closed || c.ended || current !== key || !agent || handingOff) return;
+      if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
+      handingOff = true;
+      try { moved(await action('terminal')); } catch (e) { toast(e.message, 5000); }
+      finally { handingOff = false; }
+    };
+    $('#sheet').classList.add('on');
   }
   function drawLive(toEnd) {
     const live = $p('.live');
@@ -3587,16 +3602,25 @@ function makeConv(body, title) {
     agent = null; activity.clear(); busyNow = menuNow = false; cmds = asking = null; slashNote = '';
     gen++; es?.close(); es = null; term?.dispose(); term = txt = null; scr.innerHTML = '';
     mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
-    histEnd = histOldest = null; histNow = false; histGen++; sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
+    histEnd = histOldest = null; histNow = histBusy = false; histGen++; sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
     const chat = (c.gem || c.gpt) && view === 'hist';
     clearInterval(histTimer);
     if (!chat) { openTerminal(); setView(view); }
     redraw();
-    try { ({ key, kind } = await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 })); }
-    catch (e) { if (!c.closed) { c.ended = true; notice('gone', e.message + (chat ? '。也可点「终端」打开' : '')); if (chat) setView(view); redraw(); } return; }
+    let terminal;
+    try { ({ key, kind, terminal } = await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 })); }
+    catch (e) {
+      if (c.closed) return;
+      if (e.retry) {
+        c.started = false;
+        setTimeout(() => { if (shown && !c.started && !c.closed) start(); }, 2000);
+        return;
+      }
+      c.ended = true; notice('gone', e.message); if (chat) setView(view); redraw(); return;
+    }
     if (c.closed) return;
     if (kind === 'agent') { histGen++; histNow = false; setView('hist'); }
-    else if (!term) { openTerminal(); setView(view); }
+    else if (!term) { openTerminal(); setView(terminal ? 'term' : view); }
     redraw(); connect();
     if (FINE && shown) line.focus(); // a phone would pop its keyboard over the screen
   }
@@ -3623,7 +3647,7 @@ function makeConv(body, title) {
       try { r = await post('/api/open', { id: c.id, live: true, gpt: c.gpt, gem: c.gem, cols: term?.cols, rows: term?.rows }); }
       catch (e) { // the service saying it no longer runs ends it; no network, or the PC away (a phone just woken): again soon
         if (me !== gen) return;
-        if (e instanceof TypeError || e.away) setTimeout(() => { if (me === gen) connect(true); }, 5000); else end();
+        if (e instanceof TypeError || e.away || e.retry) setTimeout(() => { if (me === gen) connect(true); }, e.retry ? 2000 : 5000); else end();
         return;
       }
       if (me !== gen || !key) return;
@@ -3712,7 +3736,7 @@ function makeConv(body, title) {
   // works). false, and why in a bubble, when it can't go now: the words stay where they were written. Taken, a step that
   // fails later puts them back in this box, as for one typed here
   c.say = (text) => send(text);
-  c.close = () => { c.closed = true; c.releasePreviews(); c.sleep(); ro.disconnect(); clearTimeout(liveT); clearTimeout(fitT); term?.dispose(); term = null; key = null; switching = 0; el.remove(); };
+  c.close = () => { c.closed = true; c.releasePreviews(); c.sleep(); ro.disconnect(); clearTimeout(olderRetry); clearTimeout(liveT); clearTimeout(fitT); term?.dispose(); term = null; key = null; switching = 0; el.remove(); };
   c.claim = claim; c.swap = swap; c.end = endIt;
   // ⋯'s 新对话: another one beside it, in its folder: which of them first, then on its account if it's the same kind, else
   // that kind's first (a Mac's: that Mac, its folder here if it has one, Claude only)

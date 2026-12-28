@@ -2,15 +2,16 @@
 
 // One CLI per web conversation. Only the CLI speaks to the provider. No RPC forwarding to the browser.
 const { randomUUID } = require('crypto');
+const path = require('path');
 const limit = (s, n = 8192) => typeof s !== 'string' ? '' : s.length <= n ? s : s.slice(0, n) + '\n…（已截断）';
 const lineCount = (s) => (s ? s.split('\n').length - (s.endsWith('\n') ? 1 : 0) : 0);
 const signed = (s, sign) => s ? s.replace(/\n$/, '').split('\n').map((l) => sign + l).join('\n') : '';
-function codexEdit(c, preview = false) {
+function codexEdit(c, preview = false, full = false) {
   const diff = String(c?.diff ?? ''), kind = c?.kind?.type;
   let add = 0, del = 0, hunk = false, patch = diff;
   if (kind === 'add' || kind === 'delete') {
     if (kind === 'add') add = lineCount(diff); else del = lineCount(diff);
-    if (preview) patch = signed(limit(diff), kind === 'add' ? '+' : '-');
+    if (preview) patch = signed(full ? diff : limit(diff), kind === 'add' ? '+' : '-');
   } else {
     for (const l of diff.split('\n')) { if (l.startsWith('@@')) hunk = true; else if (hunk && l[0] === '+') add++; else if (hunk && l[0] === '-') del++; }
   }
@@ -19,13 +20,14 @@ function codexEdit(c, preview = false) {
   const edit = { text: String(moved ?? c?.path ?? ''), add, del };
   if (preview) {
     edit.action = moved ? '移动到' : { add: '创建', delete: '删除', update: '修改' }[kind];
-    edit.patch = limit(patch);
-    if (typeof c?.diff !== 'string' || patch.length > 8192 || kind === 'update' && !moved && !diff) edit.clipped = true;
+    edit.patch = full ? patch : limit(patch);
+    if (typeof c?.diff !== 'string' || typeof c.path !== 'string' || !c.path.trim()
+      || !full && patch.length > 8192 || kind === 'update' && !moved && !diff) edit.clipped = true;
   }
   return edit;
 }
 // Trim the common ends, then find matching lines inside the change. Bound the work for large rewrites.
-function textEdit(file, before, after) {
+function textEdit(file, before, after, full = false) {
   const lines = (s) => s ? s.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : [];
   const a = lines(before), b = lines(after);
   let lo = 0, i = a.length, j = b.length;
@@ -46,16 +48,32 @@ function textEdit(file, before, after) {
     const minus = x < i && (y === j || (match ? match[k + w] >= match[k + 1] : i - x >= j - y));
     const line = minus ? a[x++] : b[y++];
     if (minus) del++; else add++;
-    if (add + del > 200 || patch.length + line.length + 1 > 8192) clipped = true;
+    if (!full && (add + del > 200 || patch.length + line.length + 1 > 8192)) clipped = true;
     if (!clipped) patch += (minus ? '-' : '+') + line + '\n';
   }
   if (clipped) patch += '…（已截断）\n';
+  if (full && before && after && before.endsWith('\n') !== after.endsWith('\n')) patch += after.endsWith('\n') ? '+（文件末尾换行）\n' : '-（文件末尾换行）\n';
   return { text: file, add, del, patch: patch.slice(0, -1), ...(clipped && { clipped }) };
 }
-function acpEdits(content) {
-  return content.filter((c) => c?.type === 'diff').map((c) =>
-    typeof c.path === 'string' && typeof c.newText === 'string' && (c.oldText == null || typeof c.oldText === 'string')
-      ? textEdit(c.path, c.oldText, c.newText) : { text: '', patch: '', clipped: true });
+function acpDiffs(t) {
+  const diffs = t.content?.filter((c) => c?.type === 'diff') ?? [];
+  const raw = t.rawInput;
+  if (t.content == null && typeof raw?.Path === 'string' && typeof raw.Content === 'string') {
+    diffs.push({ path: raw.Path, newText: raw.Content });
+  }
+  return diffs;
+}
+function acpEdit(c, full = false) {
+  return typeof c.path === 'string' && typeof c.newText === 'string' && (c.oldText == null || typeof c.oldText === 'string')
+    ? textEdit(c.path, c.oldText, c.newText, full) : { text: '', patch: '', clipped: true };
+}
+function acpPath(cwd, file) {
+  if (typeof file !== 'string' || !file.trim()) return '';
+  // agy reports both C:\dir\file and /C:/dir/file for the same edit.
+  const clean = (s) => s.replace(/^\/(?=[a-z]:[\\/])/i, '');
+  if (process.platform === 'win32' || /^\/?[a-z]:[\\/]/i.test(file) || /^\/?[a-z]:[\\/]/i.test(cwd))
+    return path.win32.resolve(clean(cwd), clean(file)).toLowerCase();
+  return path.posix.resolve(cwd, file);
 }
 // Codex often wraps even a short command in a long PowerShell invocation. Keep it intact in the expanded row.
 function codexCommand(raw, actions) {
@@ -73,25 +91,25 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
   // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
   let followUp, sleeping, steering;
   let lastTurn, saved = 0;
-  const processes = new Map(), editLocations = new Map();
+  const processes = new Map(), acpTools = new Map(), childEdits = new Map();
   let draining;
-  const current = () => questions.values().next().value?.card ?? (sleeping && followUp || null);
+  const current = () => questions.size ? questions.values().next().value.card ?? null : sleeping && followUp || null;
   const state = () => ({ id, token, busy: !!started, stopping, ask: current() });
   const publish = (...items) => emit({ ...state(), items });
   function write(message) {
     if (closed || !proc.stdin.writable) throw new Error('对话进程已退出');
     proc.stdin.write(JSON.stringify(gem ? { ...message, jsonrpc: '2.0' } : message) + '\n');
   }
-  function request(method, params, timeout = 30000) {
+  function request(method, params, timeout = 30000, onResult) {
+    const id = ++seq;
+    write({ id, method, params });
     return new Promise((resolve, reject) => {
-      const id = ++seq;
-      write({ id, method, params });
       const timer = timeout && setTimeout(() => {
         pending.delete(id);
-        reject(new Error(`${method} 等待超时，请重新打开对话`));
-        if (!method.startsWith('thread/backgroundTerminals/')) close(); // the CLI could still be writing this turn
+        reject(Object.assign(new Error(`${method} 等待超时，请重新打开对话`), { uncertain: true }));
+        if (!method.startsWith('thread/backgroundTerminals/') && !(method === 'thread/resume' && id)) close(); // the CLI could still be writing this turn
       }, timeout);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { method, resolve, reject, timer, onResult });
     });
   }
   const size = (m) => m.text.length + (m.patch?.length ?? 0) + (m.output?.length ?? 0);
@@ -136,7 +154,10 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     dirty.delete(m);
     if (m.status !== 'running') m.ms ??= Date.now() - m.at;
     if (prev) { bytes += size(m) - oldSize; publish(m); } else { calls.set(key, m); record(m); }
-    if (m.status === 'completed') for (const e of changes.get(key) ?? []) if (e.text) record({ role: 'edit', ...e });
+    if (m.status === 'completed') for (const c of changes.get(key) ?? []) {
+      const e = gem ? acpEdit(c) : codexEdit(c, true);
+      if (e.text) record({ role: 'edit', ...e });
+    }
     if (m.status !== 'running' && key !== '$plan') { changes.delete(key); calls.set(key, null); }
   }
   function finish(status, error) {
@@ -148,10 +169,12 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     }
     const ms = Date.now() - started;
     lastTurn = status === 'completed' && (gem || turn);
-    followUp = sleeping = steering = null; processes.clear(); editLocations.clear();
+    const stopped = stopping;
+    followUp = sleeping = steering = null; processes.clear(); acpTools.clear(); childEdits.clear();
     token = started = turn = null; stopping = false; questions.clear(); calls.clear(); changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
-    record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0 });
+    record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0,
+      ...(stopped && { stopped }), ...(error && { error: limit(error, 1000) }) });
     if (queue.length) {
       // Never run a follow-up after an interrupted/failed prompt.
       const next = status === 'completed' && queue.shift();
@@ -160,26 +183,34 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       if (next) send(next.text).catch((e) => record({ role: 'note', text: '未发送：' + e.message + '\n' + next.text }));
     }
   }
-  function ask(rpc, p, method, child) {
+  function ask(rpc, p, method, child, childPatch) {
     const card = { key: randomUUID() };
     const m = child ?? calls.get(gem ? p.toolCall?.toolCallId : p.itemId);
-    let decide, incomplete;
+    let decide, incomplete, patch;
     if (method === 'session/request_permission' && gem) {
-      const t = p.toolCall ?? {};
+      const t = { ...acpTools.get(p.toolCall?.toolCallId), ...p.toolCall };
       card.title = t.title || m?.text || 'Gemini 请求授权';
       // ACP can attach the diff to the permission itself or to the preceding tool call.
-      const edits = t.content == null ? changes.get(t.toolCallId) ?? [] : acpEdits(t.content);
-      const locations = t.locations ?? editLocations.get(t.toolCallId);
-      const file = edits.length || ['edit', 'delete', 'move'].includes(t.kind) || editLocations.has(t.toolCallId)
-        || /^(edit|write|delete|move|modify|patch)\b/i.test(t.title) || !t.kind && t.locations?.length;
-      card.detail = [t.rawInput && JSON.stringify(t.rawInput, null, 2), locations?.length && JSON.stringify(locations, null, 2),
+      const diffs = acpDiffs(t), edits = diffs.map((c) => acpEdit(c, true));
+      const { locations, rawInput: raw } = t;
+      const command = raw?.CommandLine ?? raw?.command ?? raw?.Command;
+      const hasCommand = typeof command === 'string' && command.trim();
+      const unknown = !t.kind || t.kind === 'other';
+      const file = edits.length || ['edit', 'delete', 'move'].includes(t.kind)
+        || unknown && (locations?.length || raw?.Path || /^(edit|write|delete|move|modify|patch|create|replace|update|remove|rename)\b/i.test(t.title));
+      patch = edits.length > 0;
+      card.detail = [raw && JSON.stringify(raw, null, 2), locations?.length && JSON.stringify(locations, null, 2),
         ...edits.map((e) => e.text + '\n' + e.patch)].filter(Boolean).join('\n');
-      incomplete = !t.toolCallId || (file ? !edits.length || edits.some((e) => !e.text.trim() || !e.patch || e.clipped)
-        || locations?.some((l) => !edits.some((e) => e.text === l.path)) : !t.title && !m && !card.detail);
+      incomplete = !t.toolCallId || !t.title && !m && !card.detail || t.kind === 'execute' && !hasCommand;
+      if (file) {
+        const targets = new Set(edits.map((e) => acpPath(cwd, e.text)));
+        incomplete ||= !patch || edits.some((e) => !e.text.trim() || !e.patch || e.clipped)
+          || locations?.some((l) => !targets.has(acpPath(cwd, l?.path))) || raw?.Path != null && !targets.has(acpPath(cwd, raw.Path));
+      } else if (unknown && !hasCommand) incomplete = true;
       const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
       card.options = options.map((o) => ({ value: o.optionId, label: o.name, allow: o.kind === 'allow_once' }));
       decide = (v) => {
-        if (edits.length && options.some((o) => o.optionId === v && o.kind === 'allow_once')) changes.set(t.toolCallId, edits);
+        if (patch && options.some((o) => o.optionId === v && o.kind === 'allow_once')) changes.set(t.toolCallId, diffs);
         return { outcome: v == null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: v } };
       };
     } else if (method === 'item/tool/requestUserInput' && !gem) {
@@ -191,28 +222,51 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         return [q.id, { answers: [text] }];
       })) });
     } else if (method === 'mcpServer/elicitation/request' && !gem) {
-      const form = p.requestedSchema;
+      const form = p.requestedSchema, args = p._meta?.tool_params;
       const confirm = p.mode === 'form' && form?.type === 'object' && form.properties && !Object.keys(form.properties).length && !form.required?.length;
       card.title = `MCP · ${p.serverName} 请求确认`;
-      card.detail = [p.message, confirm ? '' : '此请求需要在终端里处理。请先拒绝，再切换到终端重试。'].filter(Boolean).join('\n');
-      card.options = [{ value: 'decline', label: '拒绝' }];
-      if (confirm && p.message?.trim()) card.options.unshift({ value: 'accept', label: '确认一次', allow: true });
-      decide = (action) => ({ action, content: action === 'accept' ? {} : null });
+      const visible = args && typeof args === 'object' && !Array.isArray(args);
+      card.detail = [p.message, p._meta?.tool_name, visible ? JSON.stringify(args, null, 2) : '未收到工具参数，无法确认。',
+        confirm ? '' : '此请求需要在终端里处理。请先拒绝，再切换到终端重试。'].filter(Boolean).join('\n');
+      card.options = [];
+      if (confirm && visible && p.message?.trim()) {
+        card.options.push({ value: 'accept', label: '确认一次', allow: true });
+        if (p._meta.tool_name && Array.isArray(p._meta.persist)) {
+          if (p._meta.persist.includes('session')) card.options.push({ value: 'session', label: '本次会话允许此工具', allow: true });
+          if (p._meta.persist.includes('always')) card.options.push({ value: 'always', label: '始终允许此工具', allow: true });
+        }
+      }
+      card.options.push({ value: 'decline', label: '拒绝' });
+      decide = (v) => v === 'decline' ? { action: v, content: null }
+        : { action: 'accept', content: {}, ...(v !== 'accept' && { _meta: { persist: v } }) };
     } else if (!gem && ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'].includes(method)) {
       const permission = method === 'item/permissions/requestApproval', file = method === 'item/fileChange/requestApproval';
-      const edits = file && !child ? changes.get(p.itemId) : null;
-      card.title = permission ? 'GPT 请求本轮权限' : file ? '允许修改文件？' : p.kind === 'writeStdin' ? '允许向终端输入？' : '允许执行命令？';
+      const edits = file ? (child ? childPatch : changes.get(p.itemId))?.map((c) => codexEdit(c, true, true)) : null;
+      patch = file;
+      card.title = permission ? 'GPT 请求权限' : file ? '允许修改文件？' : p.kind === 'writeStdin' ? '允许向终端输入？' : '允许执行命令？';
       const scope = permission ? JSON.stringify(p.permissions, null, 2) : file ? edits?.map((e) => e.action + ' ' + e.text + '\n' + e.patch).join('\n')
         : [p.command, p.networkApprovalContext && JSON.stringify(p.networkApprovalContext)].filter(Boolean).join('\n');
-      incomplete = !scope?.trim() || file && edits.some((e) => e.clipped || !e.action || !e.text);
+      incomplete = !scope?.trim() || file && edits.some((e) => e.clipped || !e.action || !e.text.trim());
       card.detail = [p.reason, p.environmentId, p.cwd, p.grantRoot && '请求在本次会话中写入目录 ' + p.grantRoot,
         p.additionalPermissions && JSON.stringify(p.additionalPermissions, null, 2), scope].filter(Boolean).join('\n');
-      card.options = [{ value: 'accept', label: permission ? '本轮允许' : '允许一次', allow: true }, { value: 'decline', label: '拒绝' }];
-      if (p.availableDecisions) card.options = card.options.filter((o) => p.availableDecisions.includes(o.value));
-      decide = (v) => permission ? { permissions: v === 'accept' ? p.permissions : {}, scope: 'turn' } : { decision: v ?? 'cancel' };
+      const offered = p.availableDecisions ?? (file || permission ? ['accept', 'acceptForSession', 'decline'] : ['accept', 'decline']);
+      card.options = [{ value: 'accept', label: permission ? '本轮允许' : '允许一次', allow: true },
+        { value: 'acceptForSession', label: file ? '本次会话允许修改这些文件' : '本次会话都允许', allow: true },
+        { value: 'decline', label: '拒绝' }].filter((o) => offered.includes(o.value));
+      if (!file && !permission) for (const [i, d] of offered.entries()) {
+        const argv = d?.acceptWithExecpolicyAmendment?.execpolicy_amendment;
+        const net = d?.applyNetworkPolicyAmendment?.network_policy_amendment;
+        if (Array.isArray(argv) && argv.length && argv.every((v) => typeof v === 'string' && v))
+          card.options.push({ value: i, label: '始终允许此前缀 ' + JSON.stringify(argv), allow: true });
+        if (typeof net?.host === 'string' && net.host && ['allow', 'deny'].includes(net.action))
+          card.options.push({ value: i, label: (net.action === 'allow' ? '始终允许访问 ' : '始终拒绝访问 ') + net.host, allow: true });
+      }
+      if (offered.includes('cancel')) card.options.push({ value: null, label: '取消本轮' });
+      decide = (v) => permission ? { permissions: v === 'accept' || v === 'acceptForSession' ? p.permissions : {}, scope: v === 'acceptForSession' ? 'session' : 'turn' }
+        : { decision: typeof v === 'number' ? offered[v] : v ?? 'cancel' };
     } else return write({ id: rpc, error: { code: -32601, message: 'Unsupported client request' } });
     if (card.options) {
-      if (incomplete || card.detail.length > 32768 || card.title.length > 4096) {
+      if (incomplete || !patch && card.detail.length > 32768 || card.title.length > 4096) {
         card.options = card.options.filter((o) => !o.allow);
         card.title = '无法完整显示授权范围，请拒绝或停止本轮';
         card.detail = limit(card.detail, 32768);
@@ -288,19 +342,21 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         else if (i.processId && i.id && i.source !== 'unifiedExecInteraction') processes.set(i.id, i.processId);
         ({ text, script } = codexCommand(i.command, i.commandActions)); output = i.aggregatedOutput; break;
       case 'fileChange':
-        edits = Array.isArray(i.changes) ? i.changes.map((c) => codexEdit(c, true)) : [];
-        text = 'Edit  ' + edits.map((e) => e.text).join(', '); break;
+        edits = Array.isArray(i.changes) ? i.changes : [];
+        text = 'Edit  ' + edits.map((c) => c?.kind?.move_path ?? c?.path).join(', '); break;
       case 'webSearch': text = 'WebSearch  ' + i.query; break;
       case 'imageView': text = 'Read  ' + i.path; break;
       case 'mcpToolCall': text = `MCP  ${i.server}.${i.tool}`; output = i.error?.message; break;
       case 'dynamicToolCall': text = 'Tool  ' + i.tool; break;
       case 'subAgentActivity':
         if (!i.agentThreadId) return;
+        const key = '$agent:' + i.agentThreadId;
         if (i.kind === 'completed' || i.kind === 'interrupted') {
+          childEdits.delete(calls.get(key));
           for (const [rpc, q] of questions) if (q.thread === i.agentThreadId) resolved(rpc);
-        }
+        } else if (calls.get(key) === null && ['started', 'interacted'].includes(i.kind)) calls.delete(key);
         const agentPath = limit(i.agentPath || i.agentThreadId, 200);
-        return tool('$agent:' + i.agentThreadId, { text: 'Agent  ' + agentPath, agentPath,
+        return tool(key, { text: 'Agent  ' + agentPath, agentPath,
           status: i.kind === 'completed' ? 'completed' : i.kind === 'interrupted' ? 'stopped' : 'running' });
       case 'collabAgentToolCall':
         text = 'Agent  ' + [i.tool, i.prompt].filter(Boolean).join(' · ');
@@ -318,18 +374,34 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     if (event !== 'tool_call' && event !== 'tool_call_update') return;
     const key = u.toolCallId, prev = calls.get(key);
     const name = { read: 'Read', edit: 'Edit', delete: 'Edit', move: 'Edit', execute: 'Bash', search: 'Grep', fetch: 'WebFetch', think: 'Plan' }[u.kind] ?? prev?.text.split(' ')[0] ?? 'Tool';
-    const content = u.content ?? [], edits = acpEdits(content);
+    const content = u.content ?? [], edits = acpDiffs(u);
     const done = ['completed', 'failed'].includes(u.status);
-    if (done) editLocations.delete(key);
+    if (done) acpTools.delete(key);
     else {
       // ACP can update kind, locations and content separately, then ask with just the tool ID.
-      if (name === 'Edit' || edits.length || name === 'Tool' && u.locations?.length || editLocations.has(key))
-        editLocations.set(key, u.locations ?? editLocations.get(key) ?? []);
+      acpTools.set(key, { ...acpTools.get(key), ...u });
       if (u.content != null && !edits.length) changes.delete(key);
     }
     const output = name === 'Bash' || u.status === 'failed' ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
     tool(key, { text: limit(u.title || !prev ? name + '  ' + (u.title ?? '') : prev.text, 512),
       status: done ? u.status : 'running', ...(output && { output: limit(output) }) }, edits);
+  }
+  async function childApproval(rpc, p, method, child) {
+    const { threadId, turnId, itemId } = p;
+    if (method !== 'item/fileChange/requestApproval' || !turnId || !itemId) return ask(rpc, p, method, child);
+    const edits = childEdits.get(child)?.get(turnId + ':' + itemId);
+    if (edits?.length) return ask(rpc, p, method, child, edits);
+    // Only resume includes pending changes in 0.177.4. It may replay the same approval RPC.
+    const loading = { thread: threadId };
+    questions.set(rpc, loading);
+    let patch;
+    try {
+      const { thread } = await request('thread/resume', { threadId }, 5000);
+      const live = thread.id === threadId && thread.turns?.find((t) => t.id === turnId && t.status === 'inProgress');
+      const item = live?.items?.find((i) => i.id === itemId && i.type === 'fileChange' && i.status === 'inProgress');
+      if (Array.isArray(item?.changes)) patch = item.changes;
+    } catch {} // without a complete patch the only available decision is to decline
+    if (questions.get(rpc) === loading) ask(rpc, p, method, child, patch);
   }
   function receive(message) {
     const { id: rpc, method, params: p, result, error } = message;
@@ -337,11 +409,13 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       const req = pending.get(rpc);
       if (!req) return;
       clearTimeout(req.timer); pending.delete(rpc);
-      if (gem && error?.code === -32000) req.reject(new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号'));
-      else if (error) req.reject(new Error(limit(error.message, 500) || '请求失败'));
-      else req.resolve(result);
+      if (gem && error?.code === -32000 && (!error.message || /authentication|login|sign.?in|登录/i.test(error.message)))
+        req.reject(new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号'));
+      else if (error) req.reject(Object.assign(new Error(limit(error.message, 500) || '请求失败'), { uncertain: req.method === 'turn/start' && !!turn }));
+      else { req.onResult?.(result); req.resolve(result); }
       return;
     }
+    if (rpc != null && questions.has(rpc)) return;
     // The command list can arrive in the same read as session/new, before init resumes.
     if (gem && method === 'session/update' && !id && p?.update?.sessionUpdate === 'available_commands_update') {
       initialCommands = message;
@@ -354,13 +428,21 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         return emit({ ...state(), items: [], commands });
       }
       if (u.sessionUpdate === 'config_option_update') model = u.configOptions.find((o) => o.category === 'model')?.currentValue ?? model;
+      if (u.sessionUpdate === 'session_info_update' && u.title) title = limit(u.title, 100);
       if (u.sessionUpdate === 'usage_update' && u.size > 0) ctx = Math.round(100 * u.used / u.size);
     }
     // Only a child explicitly announced in this turn may ask. Its messages never join the parent transcript.
     if (!gem && started && p?.threadId && p.threadId !== id) {
       const child = calls.get('$agent:' + p.threadId);
       if (child?.agentPath && child.status === 'running') {
-        if (rpc != null) return ask(rpc, p, method, child);
+        if (rpc != null) return childApproval(rpc, p, method, child).catch(close);
+        if (p.item?.type === 'fileChange' && p.item.id) {
+          const k = p.turnId + ':' + p.item.id;
+          if (method === 'item/started' && Array.isArray(p.item.changes)) {
+            if (!childEdits.has(child)) childEdits.set(child, new Map());
+            childEdits.get(child).set(k, p.item.changes);
+          } else if (method === 'item/completed') childEdits.get(child)?.delete(k);
+        }
         if (method === 'serverRequest/resolved' && questions.get(p.requestId)?.thread === p.threadId) return resolved(p.requestId);
       }
     }
@@ -379,12 +461,13 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
   function failed(e) {
     if (closed) return;
     closed = true;
-    for (const p of pending.values()) { clearTimeout(p.timer); p.reject(e); }
+    for (const p of pending.values()) { clearTimeout(p.timer); p.reject(Object.assign(e, { uncertain: true })); }
     pending.clear();
     finish('failed', e.message);
   }
-  function close() {
+  function close(byUser = false) {
     if (!closed) {
+      if (byUser === true && started) { stopping = true; finish('interrupted'); }
       failed(new Error('对话进程已退出'));
       proc.stdin.end();
       const kill = setTimeout(() => proc.kill(), 2500);
@@ -433,7 +516,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     return id;
   }
   async function send(text, active) {
-    if (closed || !id) throw new Error('对话还没连接好');
+    if (closed || !id || !proc.stdin.writable) throw new Error('对话还没连接好');
     if (typeof text !== 'string' || !text.trim() || text.length > 1 << 20) throw new Error('消息为空或过长');
     if (active && token !== active) throw new Error('对话轮次已变化，请确认后再发');
     if (started) {
@@ -447,10 +530,15 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         const asked = followUp;
         steering = active;
         try {
-          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] });
-          if (token !== active) return;
-          if (asked === followUp) followUp = null;
-          record({ role: 'user', text });
+          let recorded = false;
+          // The ACK and turn/completed can share one stdout read. Record before consuming the next frame.
+          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] }, 30000, () => {
+            if (token !== active) return;
+            if (asked === followUp) followUp = null;
+            record({ role: 'user', text });
+            recorded = true;
+          });
+          if (!recorded) throw new Error('本轮已结束，无法确认补充消息是否送达，请核实后再发');
         } finally { if (steering === active) steering = null; }
       }
       return;
@@ -472,7 +560,10 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         }).catch((e) => finish('failed', e.message));
       } else {
         const r = await request('turn/start', { threadId: id, input: [{ type: 'text', text, text_elements: [] }] });
-        if (token === key) { turn = r.turn.id; publish(); }
+        if (token === key) {
+          if (!r?.turn?.id) throw Object.assign(new Error('未收到轮次编号，请核实消息是否送达'), { uncertain: true });
+          turn = r.turn.id; publish();
+        }
       }
     } catch (e) { if (token === key) finish('failed', e.message); throw e; }
   }
