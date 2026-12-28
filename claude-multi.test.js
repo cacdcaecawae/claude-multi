@@ -436,6 +436,13 @@ if (SESSION0) {
     assert.equal(history(f).items[0].output, expected);
     assert.equal(history(f, { from: before.end }).items[0].output, expected);
   }
+  for (const interrupted of [false, true]) {
+    fs.truncateSync(f, before.end);
+    const result = res({ stdout: '', stderr: '', interrupted }, { message: { content: [{ type: 'tool_result', tool_use_id: 'x', content: 'cancelled' }] } });
+    fs.appendFileSync(f, JSON.stringify(result) + '\n');
+    assert.equal(history(f).items[0].output, interrupted ? 'cancelled' : undefined);
+    assert.equal(history(f, { from: before.end }).items[0].output, interrupted ? 'cancelled' : undefined);
+  }
   fs.rmSync(f);
   // Codex's: an update's diff (its lines after @@), a new file's whole text, a deleted one's
   assert.deepEqual(codexEdit({ path: 'a.py', kind: { type: 'update' }, diff: '@@ -1,3 +1,3 @@\n a\n-b\n+c\n+d\n' }), { text: 'a.py', add: 2, del: 1 });
@@ -1725,16 +1732,60 @@ if (SESSION0) {
     }
   }
 
+  {
+    const session = { gpt: true, id: 'external', acct: 0, title: 'GPT' };
+    const run = { pid: 12, web: false };
+    const look = vm.runInNewContext(fn(js, 'chatLook') + ';chatLook;', {
+      findChat: () => session, webPost: async () => run, gptLast: () => 'ok', console: { log: (s) => s }
+    });
+    assert.match(await look(), /终端窗口里的权限审批/);
+    run.web = true;
+    assert.doesNotMatch(await look(), /终端窗口里的权限审批/);
+  }
+  // Diff only the edits returned to this page. Polling a saved record cannot repeat the work.
+  {
+    const steps = [];
+    for (const file of ['one', 'two']) {
+      steps.push({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: file, step_index: steps.length });
+      steps.push({ type: 'PLANNER_RESPONSE', step_index: steps.length, tool_calls: [{ name: 'write_file', args: { Path: file, Content: 'body' } }] });
+      steps.push({ type: 'GENERIC', status: 'DONE', step_index: steps.length });
+      steps.push({ type: 'PLANNER_RESPONSE', content: 'done', step_index: steps.length });
+    }
+    const diffs = [];
+    const read = vm.runInNewContext(part(js, 'const GEM_EDIT = ', '\n// A newer row') + ';gemHistory;', {
+      gemSteps: () => steps, gemTime: () => 1, gemCalls: (s) => s.tool_calls ?? [], gemTool: () => 'Edit', gemSaid: String,
+      gemArg: (s) => s ?? '', textEdit: (p) => { diffs.push(p); return { patch: '+body' }; }
+    });
+    assert.equal(read('id', { from: 8 }).items.length, 0);
+    const tail = read('id', { keep: 2 });
+    assert.doesNotMatch(JSON.stringify(tail), /"args"|"result"/);
+    assert.equal(tail.items.find((m) => m.role === 'edit').patch, '+body');
+    read('id', { from: 6 });
+    assert.deepEqual(diffs, ['two']);
+    read('id', { end: tail.start });
+    assert.deepEqual(diffs, ['two', 'one']);
+  }
   // Only the agy instances which actually stopped are restarted. Reconnect retries through the gap.
   {
     const old = { id: 'old' }, next = { id: 'next' };
-    const live = { kind: 'agent', key: 'k', pid: 1, gem: { id: 'active' } }, other = { pid: 2, gem: { id: 'moved' } };
-    const ctx = { load: () => ({ geminiOn: old.id }), accountById() {}, geminiAccounts: () => [old, next], gemMoveQ: Promise.resolve(),
-      gemLive: () => [live, other].filter((t) => !t.gone), gemForeign: async () => false, sleep: async () => {}, gemSessions: () => [],
+    const frames = [], snapshot = { reset: true, busy: false, items: [{ role: 'done' }] };
+    const live = { kind: 'agent', key: 'k', pid: 1, gem: { id: 'active' }, busy: true,
+      agent: { sent: 1, state: () => ({ id: 'active' }), snapshot: () => snapshot } }, other = { pid: 2, gem: { id: 'moved' } };
+    const blank = { pid: 3, gem: { id: 'empty' }, agent: { sent: 0, state: () => ({ busy: false }), close: () => { blank.gone = true; } } };
+    const ctx = { load: () => ({ geminiOn: old.id }), accountById: () => next, geminiAccounts: () => [old, next], gemMoveQ: Promise.resolve(),
+      gemLive: () => [live, other, blank].filter((t) => !t.gone), gemForeign: async () => false, sleep: async () => {}, gemSessions: () => [],
+      send: (_, name, frame) => frames.push([name, frame]), saveTerms() {}, gemQuotaRead: null, gemOn: () => assert.ok(blank.gone),
+      hold: () => () => {}, gemBusy: (_, n) => Error('busy ' + n),
       require: () => ({ execFile: () => { other.gone = true; } }), terms: new Map([['a', live], ['b', other]]), doing: new Map() };
-    const move = vm.runInNewContext(fn(js, 'gemMove', '  ') + ';gemMove;', ctx);
+    const move = vm.runInNewContext(part(js, '  const gemBlank = ', '  // Restart the displaced') + ';gemMove;', ctx);
+    await move(old);
+    assert.ok(!blank.gone); // no idle timeout on an unused chat
+    await assert.rejects(move(next), /busy 2/);
+    assert.ok(blank.gone);
     await assert.rejects(move(next, true), (e) => e.back === old && e.moved.length === 1 && e.moved[0] === other);
     assert.equal(live.switching, false);
+    assert.equal(live.busy, false);
+    assert.deepEqual(frames.pop(), ['agent', snapshot]);
     const open = vm.runInNewContext(api('open', 'switch'), ctx);
     const request = (id) => open(null, { id, gem: true, live: true });
     assert.equal((await request('active')).key, 'k');
@@ -1743,6 +1794,19 @@ if (SESSION0) {
     await assert.rejects(request('active'), (e) => e.retry === true);
     ctx.doing.clear();
     assert.equal((await request('active')).pid, 1);
+    blank.gone = false;
+    await assert.rejects(open(null, { id: 'active', gem: true, swap: true, accountId: 'next' }), /没能停下来/);
+    assert.deepEqual(frames.pop(), ['agent', snapshot]); // this chat failed to switch, no prompt for an empty sibling
+    live.gone = true;
+    for (const flag of ['resumed', 'busy']) {
+      blank.resumed = flag === 'resumed';
+      blank.agent.state = () => ({ busy: flag === 'busy' });
+      await assert.rejects(move(next), /busy 1/);
+      assert.ok(!blank.gone);
+    }
+    blank.agent.state = () => ({});
+    assert.equal((await move(next)).length, 0); // closed, never restarted on the new account
+    assert.ok(blank.gone);
   }
 
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
@@ -1753,7 +1817,9 @@ if (SESSION0) {
       terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
       gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
+      setTimeout, saveRun() {}, gptUnmark() {},
       connectAgent: (_, { emit }) => ({ title: 'first prompt', emit, state: () => ({ id: fail ? null : 'id' }),
+        exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
     };
     const start = vm.runInNewContext(part(js, '  const GEM_QUOTA = /', '\n  const gemFrom') + '\n' + fn(js, 'startAgent', '  ') + ';startAgent;', ctx);
@@ -1766,6 +1832,13 @@ if (SESSION0) {
     assert.equal(notes[0].title, gem ? 'Gemini 对话' : 'GPT 对话');
     assert.match(notes[0].msg, /quota exceeded/);
     if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
+    let held = false;
+    t.agent.close = () => { proc.emit('exit', 0); return t.agent.exited; };
+    const terminal = () => { assert.ok(t.gone && held); return { key: 'new', kind: 'pty' }; };
+    const post = vm.runInNewContext(api('agent', 'input'), { terms: ctx.terms, doing: new Map(), startGem: terminal, startGpt: terminal,
+      hold: () => { held = true; return () => { held = false; }; }, movedTo() {} });
+    assert.equal((await post(null, { op: 'terminal', key: t.key, id: 'id' })).key, 'new');
+    assert.ok(!held && t.gone);
     fail = true;
     const fallback = () => { assert.ok(closed); return { kind: 'pty' }; };
     assert.equal((await start(g, 'work', 'id', agy, fallback)).kind, 'pty');
@@ -2172,7 +2245,7 @@ if (SESSION0) {
       let session = { id: c.id }, conversationGen = 0, key = 'terminal', kind = 'pc', ptySize = null, mine = null, q = Promise.resolve();
       let atts = [], sending = false, stops = 0, lastSent = null, sent = [], liveHtml = '', typing = null, typeOpt = new Map();
       let menuNow = false, typeNow = false, typeTick = false, writeNow = false, busyNow = false, view = 'hist', question = false;
-      let histNow = false, histEnd = null, histOldest = null, histGen = 0, nextId = 'A', unseen = false, gotAt = 0, waitAns = 0, waitT = 0;
+      let histNow = false, histBusy = false, olderAfter = 0, olderRetry, histEnd = null, histOldest = null, histGen = 0, nextId = 'A', unseen = false, gotAt = 0, waitAns = 0, waitT = 0;
       const line = { value: '', style: {}, scrollHeight: 0 }, go = { dataset: {} }, messages = [], writes = [];
       const hist = { innerHTML: '', scrollHeight: 1000, scrollTop: 0, clientHeight: 100 };
       const localStorage = { setItem: (k,v) => store.set(k,v), getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) };
@@ -2187,7 +2260,7 @@ if (SESSION0) {
     run(part(page, '  const draftKey =', '\n  if (c.id) try'));
     run(part(page, '  const input = (data)', '\n  function claim'));
     run(part(page, '  const cantSend =', '\n  // One message'));
-    run(fn(page, 'send', '  ')); run(fn(page, 'loadHist', '  '));
+    run(fn(page, 'send', '  ')); run(fn(page, 'resetHist', '  ')); run(fn(page, 'loadHist', '  '));
     run(part(page, '  c.say =', '\n  c.close'));
     return { run, store };
   };

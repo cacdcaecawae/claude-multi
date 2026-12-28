@@ -676,6 +676,26 @@ const press = async (key, shift = false) => {
   assert.equal(histHang, false); // the hanging read did come
   hung?.destroy(); hung = null; // (not left for the next test's reads)
   console.log('browser a hanging history read given up ok');
+  // A /clear or /resume can change the terminal's conversation while an older page is in flight.
+  await evaluate(`(() => {
+    const real = window.fetch;
+    window.restoreHistory = () => { window.fetch = real; };
+    window.fetch = async (u, o) => {
+      if (!String(u).startsWith('/api/history?')) return real(u, o);
+      const q = new URL(u, location.href).searchParams;
+      const page = (id, start, text) => Response.json({ id, start, end: 20, items: [{ role: 'claude', text }] });
+      if (q.has('end')) {
+        if (q.get('id') === 'A') return new Promise(ok => { window.oldPage = () => ok(page('A', 0, 'stale-page')); });
+        return page('B', 0, 'previous-B');
+      }
+      return q.has('from') || q.get('id') === 'B' ? page('B', 10, 'new-B') : page('A', 10, 'new-A');
+    };
+    window.hp = makeConv({ id: 'A' }, 'page switch'); addConv(focusG, hp);
+  })()`);
+  await until("!!window.oldPage && hp.el.querySelector('.hOld')?.textContent.includes('previous-B')");
+  await evaluate('oldPage(); restoreHistory()');
+  assert.equal(await evaluate("hp.el.querySelector('.msgs').textContent.includes('stale-page')"), false);
+  await evaluate('closeConv(hp)');
   // the screen done before the record brings the answer (a Mac's comes a second or two later): the record read every
   // ~0.3 s till it's in (the 1 s reads alone would make it wait), then back to every second
   termBusy = true; histFeed = [];
@@ -718,6 +738,16 @@ const press = async (key, shift = false) => {
   histFeed.push({ role: 'result', call: 'cmd', status: 'failed', output: 'test failed' });
   await until("he.el.querySelector('.tool[data-call=cmd] pre')?.textContent.includes('test failed')");
   assert.equal(await evaluate("he.el.querySelector('.tool[data-call=cmd]').dataset.status"), 'failed');
+  histFeed.push({ role: 'tool', call: 'swap', text: 'Bash  test', status: 'running' });
+  await until("!!he.el.querySelector('.tool[data-call=swap]')");
+  claudeRes.write('event: switched\ndata: {"key":"fixture2"}\n\n');
+  await until("he.el.querySelector('.tool[data-call=swap]')?.dataset.status === 'stopped'");
+  histFeed.push({ role: 'tool', call: 'end', text: 'Bash  run', status: 'running' });
+  await until("!!he.el.querySelector('.tool[data-call=end]')");
+  claudeRes.write('event: gone\ndata: {}\n\n');
+  await until("he.ended && he.el.querySelector('.tool[data-call=end]')?.dataset.status === 'stopped'");
+  assert.equal(await evaluate("he.el.querySelectorAll('.tools[data-status=running]').length"), 0);
+  assert.equal(await evaluate("he.el.querySelector('.tool[data-call=cmd]').dataset.status"), 'failed');
   await evaluate('closeConv(he)'); histFeed = null;
   console.log('browser 改动 card ok');
   // Structured chats use the same rendering on desktop and phone. The server owns tool ids and questions.
@@ -726,6 +756,21 @@ const press = async (key, shift = false) => {
     chatPosts.length = 0;
     historyId = 'thread';
     histFeed = [{ role: 'user', text: '旧消息' }, { role: 'claude', text: '已保存的回复' }];
+    chat = { items: [{ role: 'claude', text: 'new-reply' }], before: 2 };
+    if (gem) histFeed.push({ role: 'claude', text: 'new-reply' }); // live tail already on disk
+    await evaluate(`(() => {
+      const real = window.fetch;
+      window.fetch = (u, o) => u !== '/api/open' ? real(u, o) : new Promise(ok => {
+        window.releaseOpen = () => { window.fetch = real; ok(real(u, o)); };
+      });
+      window.pre = makeConv({ id: 'thread', acct: 1, gem: ${gem}, gpt: ${!gem} }, 'resume'); addConv(focusG, pre);
+    })()`);
+    await until("pre.el.querySelector('.hNew')?.textContent.includes('已保存的回复')");
+    if (gem) histFeed.pop();
+    await evaluate('releaseOpen()');
+    await until("pre.el.querySelector('.hOld')?.textContent.includes('已保存的回复') && pre.el.querySelector('.hNew')?.textContent.includes('new-reply')");
+    assert.equal(await evaluate("pre.el.querySelectorAll('.hm.claude').length"), 2);
+    await evaluate('closeConv(pre)');
     const user = { role: 'user', text: '按时间排序文章，并跑一下测试' };
     const run = { role: 'tool', call: 'c', text: 'Bash  npm test', status: 'running' };
     chat = { items: [user, { role: 'tool', call: 'r', text: 'Read  src/PostList.tsx', status: 'completed' }, run], before: 2, commands: gem ? [{ name: 'compact', desc: '整理' }] : [] };

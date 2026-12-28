@@ -3086,7 +3086,7 @@ function makeConv(body, title) {
     el.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
     clearInterval(histTimer); goMode(); fitLine(); endBtn();
     if (!shown) return;
-    if (v === 'hist' && kind === 'agent') { if (!$p('.hOld')?.childElementCount) loadOlder(); return; }
+    if (v === 'hist' && kind === 'agent') { if (agent && !$p('.hOld')?.childElementCount) loadOlder(); return; }
     if (v === 'hist') { loadHist(); histTimer = setInterval(() => { if (document.visibilityState === 'visible') loadHist(); }, 1000); }
     else if (term) { if (kind === 'pc') sizeFont(); else claim(); if (FINE) term.focus(); } // shown: measure again
     drawTxt();
@@ -3102,6 +3102,10 @@ function makeConv(body, title) {
     for (const m of r.items ?? []) if (m.role === 'img') m.src = `/api/image?key=${encodeURIComponent(key ?? '')}&id=${encodeURIComponent(c.id ?? '')}&ref=${m.text}`;
     for (const m of r.items ?? []) if (m.role === 'user') { m.files = filesOf(m.text); m.text = shownText(m.text); }
     return r;
+  }
+  function resetHist(oldest = null) {
+    histGen++; histNow = histBusy = false; histEnd = null; histOldest = oldest;
+    olderAfter = 0; clearTimeout(olderRetry);
   }
   async function loadHist() {
     if (kind === 'agent' || histNow || (!key && !c.id)) return;
@@ -3127,7 +3131,7 @@ function makeConv(body, title) {
         } else { session.id = r.id; drafts.delete(null); }
         if (r.id && c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [r.id] }).catch(() => {}); c.joins = null; } // ⋯'s 新对话: in its origin's 项目
         c.id = r.id; grow(); drawAtts(); redraw(); markRows(); save();
-        if (!first) { histEnd = histOldest = null; histGen++; histNow = false; liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
+        if (!first) { resetHist(); liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
       }
       if (first) { histOldest = r.start; hist.innerHTML = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="live"></div></div>'; }
       histEnd = r.end;
@@ -3214,9 +3218,12 @@ function makeConv(body, title) {
     }
     if (frame.reset) {
       if (first || agent.before !== frame.before) {
-        histGen++; histBusy = histNow = false; histOldest = frame.before; olderAfter = 0;
+        // History loaded while the CLI was starting is reusable only at the same saved boundary.
+        const saved = first && histEnd === frame.before && $p('.hOld');
+        if (saved) saved.append(...$p('.hNew').childNodes);
+        resetHist(saved ? histOldest : frame.before);
         hist.innerHTML = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="hQueue"></div><div class="live"></div></div>';
-        loadOlder();
+        if (saved) $p('.hOld').replaceWith(saved); else loadOlder();
       } else $p('.hNew').replaceWith(Object.assign(document.createElement('div'), { className: 'hNew' }));
     }
     if (!$p('.hNew')) return;
@@ -3280,10 +3287,10 @@ function makeConv(body, title) {
     key = r.key; kind = r.kind ?? 'pty';
     if (kind !== 'agent' && !term) openTerminal();
     if (r.acct) switching = r.acct;
-    if (switching) switched();
+    if (switching) switched(); else stopClaudeTools(); // another tab may have switched this Claude
     if (kind === 'agent' || was === 'agent') {
       agent = null; cmds = asking = null; slashNote = ''; liveHtml = ''; busyNow = menuNow = false;
-      histEnd = histOldest = null; histNow = histBusy = false; histGen++;
+      resetHist();
       if (r.terminal && !r.id) { c.id = session.id = null; save(); }
       setView(r.terminal ? 'term' : 'hist');
     }
@@ -3497,7 +3504,12 @@ function makeConv(body, title) {
     };
     draw(); $('#sheet').classList.add('on');
   }
-  function switched() { c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
+  function stopClaudeTools() {
+    if (c.gpt || c.gem) return;
+    for (const m of activity.values()) if (m.status === 'running') m.status = 'stopped';
+    for (const row of hist.querySelectorAll('.tool[data-status="running"]')) toolRow(row, { role: 'result', status: 'stopped' });
+  }
+  function switched() { stopClaudeTools(); c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
   // one in a window: asked for again every 2 s, its old Claude still answering included, until it runs under another key
   async function follow() { // ends with the switch, or when the tab closes (switching cleared)
     const was = key;
@@ -3602,10 +3614,11 @@ function makeConv(body, title) {
     agent = null; activity.clear(); busyNow = menuNow = false; cmds = asking = null; slashNote = '';
     gen++; es?.close(); es = null; term?.dispose(); term = txt = null; scr.innerHTML = '';
     mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
-    histEnd = histOldest = null; histNow = histBusy = false; histGen++; sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
+    resetHist(); sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
     const chat = (c.gem || c.gpt) && view === 'hist';
     clearInterval(histTimer);
     if (!chat) { openTerminal(); setView(view); }
+    else if (c.id) loadHist();
     redraw();
     let terminal;
     try { ({ key, kind, terminal } = await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 })); }
@@ -3619,7 +3632,7 @@ function makeConv(body, title) {
       c.ended = true; notice('gone', e.message); if (chat) setView(view); redraw(); return;
     }
     if (c.closed) return;
-    if (kind === 'agent') { histGen++; histNow = false; setView('hist'); }
+    if (kind === 'agent') setView('hist');
     else if (!term) { openTerminal(); setView(terminal ? 'term' : view); }
     redraw(); connect();
     if (FINE && shown) line.focus(); // a phone would pop its keyboard over the screen
@@ -3637,7 +3650,7 @@ function makeConv(body, title) {
   // 15 s) or is refused (the server restarted, or a window's reader stopped after 20 min unwatched). Again means
   // opening the conversation again for a fresh key, only while it still runs: one that ended isn't started anew.
   // Each connect has a number: one overtaken by a newer connect, the tab put behind or closed, drops out.
-  const end = () => { c.ended = true; gen++; es?.close(); es = null; notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
+  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopClaudeTools(); notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
   async function connect(again) {
     const me = ++gen;
     es?.close(); es = null;
@@ -3652,6 +3665,7 @@ function makeConv(body, title) {
       }
       if (me !== gen || !key) return;
       if (key !== r.key && (kind === 'agent' || r.kind === 'agent')) return moved(r);
+      if (key !== r.key) stopClaudeTools();
       ({ key, kind } = r);
     }
     lastSeen = Date.now();

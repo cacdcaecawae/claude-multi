@@ -84,13 +84,13 @@ function codexCommand(raw, actions) {
   return { text: `${name}  ${label}`, ...(raw && label !== raw && { script: limit(raw) }) };
 }
 
-function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }) {
+function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, wakeStatus }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
   // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
   let followUp, sleeping, steering;
-  let lastTurn, saved = 0;
+  let lastTurn, saved = 0, pushed, quiet;
   const processes = new Map(), acpTools = new Map(), childEdits = new Map();
   let draining;
   const current = () => questions.size ? questions.values().next().value.card ?? null : sleeping && followUp || null;
@@ -160,18 +160,37 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     }
     if (m.status !== 'running' && key !== '$plan') { changes.delete(key); calls.set(key, null); }
   }
+  function begin(automatic) {
+    // Reconnect replays the saved prefix and this live tail once.
+    // An unsolicited ACP reply may already be in the transcript with the same prompt count.
+    if (lastTurn && !(gem && automatic) && !calls.size && (clipped || items.length > 500 || bytes > 1 << 20)) try {
+      const end = savedThrough(id, before, lastTurn, sent - saved);
+      if (end > before) { before = end; saved = sent; items.length = 0; bytes = 0; clipped = false; }
+    } catch {} // a temporarily locked history database must not drop the tail or block a send
+    token = randomUUID();
+    started = Date.now();
+    pushed = automatic && gem;
+    if (automatic) publish();
+  }
   function finish(status, error) {
     if (!started) return;
+    clearTimeout(quiet);
     if (stopping && status === 'completed') status = 'interrupted'; // cancellation can race the last token
     reply();
-    for (const m of calls.values()) if (m?.status === 'running') {
-      m.status = status === 'completed' && m.text.startsWith('Agent ') ? 'background' : 'stopped'; publish(m);
+    for (const [key, m] of calls) {
+      if (m?.status === 'running') {
+        m.status = status === 'completed' && (m.text.startsWith('Agent ') || acpTools.has(key)) ? 'background' : 'stopped';
+        m.wait = false; publish(m);
+      }
+      // agy reports daemon results with the original tool ID, sometimes several turns later.
+      if (!gem || m?.status !== 'background' || !items.includes(m)) calls.delete(key);
     }
     const ms = Date.now() - started;
-    lastTurn = status === 'completed' && (gem || turn);
+    lastTurn = status === 'completed' && (gem ? !pushed : turn);
+    pushed = false;
     const stopped = stopping;
     followUp = sleeping = steering = null; processes.clear(); acpTools.clear(); childEdits.clear();
-    token = started = turn = null; stopping = false; questions.clear(); calls.clear(); changes.clear();
+    token = started = turn = null; stopping = false; questions.clear(); changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
     record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0,
       ...(stopped && { stopped }), ...(error && { error: limit(error, 1000) }) });
@@ -192,21 +211,30 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       card.title = t.title || m?.text || 'Gemini 请求授权';
       // ACP can attach the diff to the permission itself or to the preceding tool call.
       const diffs = acpDiffs(t), edits = diffs.map((c) => acpEdit(c, true));
-      const { locations, rawInput: raw } = t;
+      const { locations, rawInput: raw = t.args } = t;
       const command = raw?.CommandLine ?? raw?.command ?? raw?.Command;
       const hasCommand = typeof command === 'string' && command.trim();
       const unknown = !t.kind || t.kind === 'other';
+      // agy 1.6.4 calls MCP tools "execute" too. Their scope is the server, tool and arguments.
+      const mcp = t.name === 'call_mcp_tool' || !t.name && (t.title === 'call_mcp_tool' || raw?.ServerName != null && raw?.ToolName != null);
+      const namedTool = unknown && /^[\w-]+\.[\w.-]+(?:\s|$)/.test(t.title) && !t.name
+        && raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length;
       const file = edits.length || ['edit', 'delete', 'move'].includes(t.kind)
         || unknown && (locations?.length || raw?.Path || /^(edit|write|delete|move|modify|patch|create|replace|update|remove|rename)\b/i.test(t.title));
       patch = edits.length > 0;
-      card.detail = [raw && JSON.stringify(raw, null, 2), locations?.length && JSON.stringify(locations, null, 2),
-        ...edits.map((e) => e.text + '\n' + e.patch)].filter(Boolean).join('\n');
-      incomplete = !t.toolCallId || !t.title && !m && !card.detail || t.kind === 'execute' && !hasCommand;
+      const body = typeof raw?.Content === 'string' && diffs.find((c) => c.newText === raw.Content && acpPath(cwd, c.path) === acpPath(cwd, raw.Path));
+      card.detail = [raw && JSON.stringify(body ? { ...raw, Content: undefined } : raw, null, 2), locations?.length && JSON.stringify(locations, null, 2),
+        ...edits.map((e, i) => (diffs[i].type ? '' : '将替换整个文件（如已存在）\n') + e.text + '\n' + e.patch)].filter(Boolean).join('\n');
+      incomplete = !t.toolCallId || !t.title && !m && !card.detail;
+      if (mcp) incomplete ||= ![raw?.ServerName, raw?.ToolName].every((v) => typeof v === 'string' && v.trim())
+        || !raw.Arguments || typeof raw.Arguments !== 'object' || Array.isArray(raw.Arguments);
+      else if (t.kind === 'execute') incomplete ||= !hasCommand;
       if (file) {
         const targets = new Set(edits.map((e) => acpPath(cwd, e.text)));
         incomplete ||= !patch || edits.some((e) => !e.text.trim() || !e.patch || e.clipped)
-          || locations?.some((l) => !targets.has(acpPath(cwd, l?.path))) || raw?.Path != null && !targets.has(acpPath(cwd, raw.Path));
-      } else if (unknown && !hasCommand) incomplete = true;
+          || locations?.some((l) => !targets.has(acpPath(cwd, l?.path))) || raw?.Path != null && !targets.has(acpPath(cwd, raw.Path))
+          || typeof raw?.Content === 'string' && !body;
+      } else if (unknown && !hasCommand && !mcp && !namedTool) incomplete = true;
       const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
       card.options = options.map((o) => ({ value: o.optionId, label: o.name, allow: o.kind === 'allow_once' }));
       decide = (v) => {
@@ -223,15 +251,16 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       })) });
     } else if (method === 'mcpServer/elicitation/request' && !gem) {
       const form = p.requestedSchema, args = p._meta?.tool_params;
-      const confirm = p.mode === 'form' && form?.type === 'object' && form.properties && !Object.keys(form.properties).length && !form.required?.length;
+      const confirm = p.mode === 'form' && form?.type === 'object' && form.properties && typeof form.properties === 'object'
+        && !Array.isArray(form.properties) && !Object.keys(form.properties).length && !form.required?.length;
       card.title = `MCP · ${p.serverName} 请求确认`;
       const visible = args && typeof args === 'object' && !Array.isArray(args);
-      card.detail = [p.message, p._meta?.tool_name, visible ? JSON.stringify(args, null, 2) : '未收到工具参数，无法确认。',
+      card.detail = [p.message, p._meta?.tool_name, visible ? JSON.stringify(args, null, 2) : p._meta && '未收到工具参数，无法确认。',
         confirm ? '' : '此请求需要在终端里处理。请先拒绝，再切换到终端重试。'].filter(Boolean).join('\n');
       card.options = [];
-      if (confirm && visible && p.message?.trim()) {
+      if (confirm && (visible || p._meta == null) && p.message?.trim()) {
         card.options.push({ value: 'accept', label: '确认一次', allow: true });
-        if (p._meta.tool_name && Array.isArray(p._meta.persist)) {
+        if (p._meta?.tool_name && Array.isArray(p._meta.persist)) {
           if (p._meta.persist.includes('session')) card.options.push({ value: 'session', label: '本次会话允许此工具', allow: true });
           if (p._meta.persist.includes('always')) card.options.push({ value: 'always', label: '始终允许此工具', allow: true });
         }
@@ -284,6 +313,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     questions.delete(rpc);
     if (q.m) q.m.wait = false;
     publish(...(q.m ? [q.m] : []));
+    if (pushed) settleWake();
   }
   function answer(key, value) {
     const [rpc, q] = questions.entries().next().value ?? [];
@@ -373,7 +403,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     if (event === 'plan') return codexEvent('turn/plan/updated', { plan: u.entries.map((e) => ({ step: e.content, status: e.status === 'in_progress' ? 'inProgress' : e.status })) });
     if (event !== 'tool_call' && event !== 'tool_call_update') return;
     const key = u.toolCallId, prev = calls.get(key);
-    const name = { read: 'Read', edit: 'Edit', delete: 'Edit', move: 'Edit', execute: 'Bash', search: 'Grep', fetch: 'WebFetch', think: 'Plan' }[u.kind] ?? prev?.text.split(' ')[0] ?? 'Tool';
+    const name = u.name === 'call_mcp_tool' ? 'MCP' : { read: 'Read', edit: 'Edit', delete: 'Edit', move: 'Edit', execute: 'Bash', search: 'Grep', fetch: 'WebFetch', think: 'Plan' }[u.kind] ?? prev?.text.split(' ')[0] ?? 'Tool';
     const content = u.content ?? [], edits = acpDiffs(u);
     const done = ['completed', 'failed'].includes(u.status);
     if (done) acpTools.delete(key);
@@ -382,9 +412,23 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       acpTools.set(key, { ...acpTools.get(key), ...u });
       if (u.content != null && !edits.length) changes.delete(key);
     }
-    const output = name === 'Bash' || u.status === 'failed' ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
+    const output = name === 'Bash' || name === 'MCP' || u.status === 'failed' ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
     tool(key, { text: limit(u.title || !prev ? name + '  ' + (u.title ?? '') : prev.text, 512),
       status: done ? u.status : 'running', ...(output && { output: limit(output) }) }, edits);
+  }
+  // shortcut: a wake-up has no prompt RPC. Check agy's record after usage or a pause until ACP provides an explicit end.
+  function settleWake(delay = 30000) {
+    clearTimeout(quiet);
+    if (acpTools.size || questions.size) return;
+    quiet = setTimeout(() => {
+      if (!pushed || questions.size) return;
+      let status;
+      try { status = wakeStatus?.(id); } catch {} // use the stream alone if the transcript is unavailable
+      const current = status?.lastAt >= started - 1000;
+      if (current && status.going) return settleWake(1500);
+      const error = current && status.err;
+      finish(error ? 'failed' : 'completed', error);
+    }, delay);
   }
   async function childApproval(rpc, p, method, child) {
     const { threadId, turnId, itemId } = p;
@@ -412,7 +456,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       if (gem && error?.code === -32000 && (!error.message || /authentication|login|sign.?in|登录/i.test(error.message)))
         req.reject(new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号'));
       else if (error) req.reject(Object.assign(new Error(limit(error.message, 500) || '请求失败'), { uncertain: req.method === 'turn/start' && !!turn }));
-      else { req.onResult?.(result); req.resolve(result); }
+      else try { req.onResult?.(result); req.resolve(result); } catch (e) { req.reject(e); }
       return;
     }
     if (rpc != null && questions.has(rpc)) return;
@@ -430,6 +474,21 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       if (u.sessionUpdate === 'config_option_update') model = u.configOptions.find((o) => o.category === 'model')?.currentValue ?? model;
       if (u.sessionUpdate === 'session_info_update' && u.title) title = limit(u.title, 100);
       if (u.sessionUpdate === 'usage_update' && u.size > 0) ctx = Math.round(100 * u.used / u.size);
+    }
+    if (!gem && id && p?.threadId === id && method === 'turn/started' && p.turn?.id && rpc == null && (!p.turnId || p.turnId === p.turn.id)) {
+      if (draining?.done && p.turn.id !== turn) {
+        const { done } = draining;
+        draining = null;
+        finish(done.status, done.error?.message);
+      }
+      if (!started && p.turn.id !== lastTurn) { turn = p.turn.id; begin(true); }
+    }
+    if (gem && !started && id && p?.sessionId === id) {
+      const u = method === 'session/update' && p.update;
+      if (method === 'session/request_permission' && rpc != null || u && (
+        u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text ||
+        ['agent_thought_chunk', 'plan', 'tool_call'].includes(u.sessionUpdate) ||
+        u.sessionUpdate === 'tool_call_update' && (calls.has(u.toolCallId) || ['pending', 'in_progress'].includes(u.status)))) begin(true);
     }
     // Only a child explicitly announced in this turn may ask. Its messages never join the parent transcript.
     if (!gem && started && p?.threadId && p.threadId !== id) {
@@ -455,9 +514,22 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       return ask(rpc, p, method);
     }
     if (!gem) codexEvent(method, p);
-    else if (method === 'session/update') acpEvent(p.update);
+    else if (method === 'session/update') {
+      acpEvent(p.update);
+      if (pushed) settleWake(!part ? 30000 : p.update.sessionUpdate === 'usage_update' ? 500 : 5000);
+    }
   }
-  const exited = new Promise((resolve) => proc.once('close', resolve));
+  const exited = new Promise((resolve) => {
+    // A background program can inherit the pipes and delay 'close' long after the writer exited.
+    function gone() {
+      proc.off('exit', gone).off('close', gone);
+      proc.stdout.off('data', readOutput);
+      proc.stdout.unref?.(); proc.stderr.unref?.();
+      failed(new Error('对话进程已退出，请检查 CLI 版本和登录状态'));
+      resolve();
+    }
+    proc.once('exit', gone).once('close', gone); // a spawn failure can close without an exit
+  });
   function failed(e) {
     if (closed) return;
     closed = true;
@@ -478,8 +550,8 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
   proc.once('error', failed);
   proc.stdin.on('error', close);
   proc.stderr.resume(); // stderr can contain local paths and auth diagnostics
-  proc.once('close', () => failed(new Error('对话进程已退出，请检查 CLI 版本和登录状态')));
-  proc.stdout.setEncoding('utf8').on('data', (data) => {
+  proc.stdout.setEncoding('utf8').on('data', readOutput);
+  function readOutput(data) {
     if (closed) return;
     output += data;
     let start = 0, end;
@@ -491,28 +563,30 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       output = output.slice(start);
       if (output.length > 16 << 20) close();
     } catch { close(); }
-  });
+  }
   async function init() {
     const clientInfo = { name: 'claude_multi', version: '1.0.0' };
+    // Bind before consuming any live events in the same read as the handshake. Ignore earlier load replay.
+    function attached(r) {
+      const actual = gem ? r?.sessionId ?? resume : r?.thread?.id;
+      if (typeof actual !== 'string' || !/^[\w-]{1,128}$/.test(actual) || resume && actual !== resume) throw new Error('对话编号不匹配');
+      id = actual;
+      model = gem ? r?.configOptions?.find((o) => o.category === 'model')?.currentValue : r.model;
+      if (resume) before = historyEnd(id);
+      if (initialCommands) { receive(initialCommands); initialCommands = null; }
+    }
     if (gem) {
       const info = await request('initialize', { clientInfo, protocolVersion: 1, clientCapabilities: {} });
       if (info.protocolVersion !== 1) throw new Error('当前 agy 版本不支持 ACP v1');
       const cap = info.agentCapabilities;
       const method = !resume ? 'session/new' : cap?.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
       if (method === 'session/load' && !cap?.loadSession) throw new Error('当前 agy 版本不支持恢复对话');
-      const session = await request(method, { cwd, mcpServers: [], ...(resume && { sessionId: resume }) });
-      id = session?.sessionId ?? resume;
-      model = session?.configOptions?.find((o) => o.category === 'model')?.currentValue;
+      await request(method, { cwd, mcpServers: [], ...(resume && { sessionId: resume }) }, 30000, attached);
     } else {
       await request('initialize', { clientInfo, capabilities: { experimentalApi: true } });
       write({ method: 'initialized', params: {} });
-      const r = await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...(resume && { threadId: resume, excludeTurns: true }) });
-      id = r.thread.id;
-      model = r.model;
+      await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
     }
-    if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) || resume && id !== resume) throw new Error('对话编号不匹配');
-    if (resume) before = historyEnd(id);
-    if (initialCommands) { receive(initialCommands); initialCommands = null; }
     return id;
   }
   async function send(text, active) {
@@ -543,21 +617,18 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       }
       return;
     }
-    // Reconnect replays the saved prefix and this live tail once. A page already connected keeps its own older items.
-    if (lastTurn && (clipped || items.length > 500 || bytes > 1 << 20)) try {
-      const end = savedThrough(id, before, lastTurn, sent - saved);
-      if (end > before) { before = end; saved = sent; items.length = 0; bytes = 0; clipped = false; }
-    } catch {} // a temporarily locked history database must not drop the tail or block a send
-    const key = token = randomUUID();
-    started = Date.now(); sent++; title ||= limit(text.split('\n')[0], 100);
+    begin(false);
+    const key = token;
+    sent++; title ||= limit(text.split('\n')[0], 100);
     record({ role: 'user', text });
     try {
       if (gem) {
-        request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] }, 0).then(({ stopReason }) => {
+        request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] }, 0, ({ stopReason }) => {
+          if (token !== key) return;
           if (stopReason === 'cancelled') finish('interrupted');
           else if (stopReason === 'end_turn') finish('completed');
           else finish('failed', '本轮提前结束：' + stopReason);
-        }).catch((e) => finish('failed', e.message));
+        }).catch((e) => { if (token === key) finish('failed', e.message); });
       } else {
         const r = await request('turn/start', { threadId: id, input: [{ type: 'text', text, text_elements: [] }] });
         if (token === key) {
@@ -591,7 +662,8 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
       if (gem) {
         write({ method: 'session/cancel', params: { sessionId: id } });
         for (const rpc of questions.keys()) write({ id: rpc, result: { outcome: { outcome: 'cancelled' } } });
-        questions.clear(); publish();
+        questions.clear();
+        if (pushed) finish('interrupted'); else publish();
       } else {
         const running = new Map(processes);
         draining = {}; // turn/completed may arrive before the interrupt response
@@ -599,11 +671,13 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
         if (running.size) try { await stopCommands(running); }
         catch { if (!closed) record({ role: 'note', text: '无法确认命令是否已退出，请检查后台进程。' }); }
       }
-    } catch (e) { stopping = false; publish(); throw e; }
+    } catch (e) { if (token === key) { stopping = false; publish(); } throw e; }
     finally {
       const done = draining?.done;
-      draining = null;
-      if (done) finish(done.status, done.error?.message);
+      if (token === key) {
+        draining = null;
+        if (done) finish(done.status, done.error?.message);
+      }
     }
   }
   function snapshot() {
@@ -612,7 +686,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }
     if (part) tail.push({ ...part, text: part.text.slice(0, part.text.length - buffer.length) });
     return { ...state(), before, queue, commands, items: tail, reset: true };
   }
-  return { ready: init().catch((e) => { close(); throw e; }), close, send, stop, answer, state, snapshot,
+  return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, state, snapshot,
     get before() { return before; }, get title() { return title; }, get sent() { return sent; }, get line() { return { model, ctx }; } };
 }
 

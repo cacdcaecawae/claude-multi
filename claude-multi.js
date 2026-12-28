@@ -1964,16 +1964,19 @@ function gemTool(c) {
 // a file one of its tools changed (written whole, or a part replaced): its path, the lines added and taken out (as
 // agy's result says, 「(+1/-1 lines)」, else counted off the call), for the turn's 改动 card as a GPT one's
 const GEM_EDIT = /write_file|edit_file|replace|create_file/i;
-function gemEdit(c, r) {
-  const a = c?.args && typeof c.args === 'object' ? c.args : {}, file = gemArg(a.Path ?? a.TargetFile ?? a.AbsolutePath);
-  if (!GEM_EDIT.test(c?.name ?? '') || !file) return null;
+const gemEdits = new WeakMap(); // keyed by the cached transcript step, released with gemSteps
+function gemEdit(file, a, r) {
+  if (gemEdits.has(r)) return gemEdits.get(r);
   const lines = (v) => { const s = gemArg(v); return s ? s.replace(/\n$/, '').split('\n').length : 0; }, said = /\(\+(\d+)\/-(\d+) lines?\)/.exec(String(r?.content ?? ''));
   const after = a.Content ?? a.Replacement ?? a.CodeContent;
   const patch = after != null ? textEdit(file, gemArg(a.Target), gemArg(after)).patch : '';
-  return { text: file, add: said ? +said[1] : lines(after), del: said ? +said[2] : lines(a.Target), patch };
+  const edit = { add: said ? +said[1] : lines(after), del: said ? +said[2] : lines(a.Target), patch };
+  gemEdits.set(r, edit);
+  return edit;
 }
 function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
   const all = gemSteps(id), cut = all.findIndex((s) => s.partial), got = cut < 0 ? all : all.slice(0, cut); // (a partial step: it and what follows next time)
+  if (from != null && +from >= (got.at(-1)?.step_index ?? -1) + 1) return { items: [], start: 0, end: +from };
   if (cut >= 0) live = true; // (its turn not over as far as this read goes)
   let items = [], turn = null, calls = []; // the turn going (when it began, its last step's time); the calls of the last reply not answered yet
   const over = (o, status = 'completed') => { if (turn) items.push({ role: 'done', text: String(Math.max(1000, turn.last - turn.at)), status, o }); turn = null; };
@@ -1995,14 +1998,17 @@ function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
       });
       if (!calls.length) over(o);
     } else if (s.type === 'GENERIC') { // a call's result (in the order called): a file changed, on the turn's card
-      const call = calls.shift(), e = s.status === 'DONE' && gemEdit(call?.c, s);
+      const call = calls.shift();
       if (call) {
-        const { m } = call;
+        const { c, m } = call;
         m.status = s.status === 'DONE' ? 'completed' : s.status === 'RUNNING' ? 'background' : 'failed';
         if (m.text.startsWith('Bash') && s.content) m.output = limit(s.content);
         if (from != null && m.o < +from) items.push({ ...m, role: 'result', o });
+        if (s.status === 'DONE' && GEM_EDIT.test(c?.name)) {
+          const a = c.args, file = gemArg(a?.Path ?? a?.TargetFile ?? a?.AbsolutePath);
+          if (file) items.push({ role: 'edit', text: file, at, o, args: a, result: s });
+        }
       }
-      if (e) items.push({ role: 'edit', ...e, at, o });
     } else if (s.type === 'SYSTEM_MESSAGE') { // a background task of its own over (it goes on by itself then): a line, as a Claude one's
       const t = /sender=\S+\/task-\d+\b[^\n]*?content=Task id "[^"]+" (\w+)[^\n]*(?:\n([^\n]+))?/.exec(String(s.content ?? ''));
       if (t) items.push({ role: 'note', text: `⏳ 后台的事${t[1] === 'finished' ? '有结果了' : '结束了'}${t[2]?.trim() ? `：${t[2].trim().slice(0, 120)}` : ''}`, at, o });
@@ -2017,8 +2023,9 @@ function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
     if (cut > 0 && items[cut - 1].role === 'done' && items[cut - 1].o === items[cut].o) cut--; // (a turn cut short: its end by your next message, with it)
     items = items.slice(cut); start = cut ? items[0].o : 0;
   }
-  const last = Math.max(-1, ...got.map((s) => s.step_index), from != null ? Number(from) - 1 : -1);
-  return { items: items.map(({ o, ...m }) => m), start, end: last + 1 };
+  // Only compute diffs on the requested page. Neither the tool arguments nor the result leave the server.
+  return { items: items.map(({ o, args, result, ...m }) => args ? { ...m, ...gemEdit(m.text, args, result) } : m),
+    start, end: (got.at(-1)?.step_index ?? -1) + 1 };
 }
 
 // A newer row may be just the user's prompt. Discard the web replay only at a confirmed turn boundary.
@@ -2635,7 +2642,8 @@ async function chatLook(ref) {
     let run = null;
     try { run = await webPost(`/api/gpt?id=${encodeURIComponent(s.id)}`, null, 'GET'); } catch {}
     const ans = gptLast(s.home, s.id, 'agentMessage') || '（还没有回答）';
-    return console.log(`「${s.title}」 ${s.id}\nGPT 账号 G${s.acct + 1} · ${s.cwd} · ${!run?.pid ? '没在运行' : `${run.web ? '网页上' : '电脑的终端窗口里'} · ${run.wait ? '请用户在网页上回答' : run.busy ? '正在回复' : '空闲'}`}\n\n最后的回答：\n${ans.length > 2000 ? '…' + ans.slice(-2000) : ans}`);
+    return console.log(`「${s.title}」 ${s.id}\nGPT 账号 G${s.acct + 1} · ${s.cwd} · ${!run?.pid ? '没在运行' : `${run.web ? '网页上' : '电脑的终端窗口里'} · ${run.wait ? '请用户在网页上回答' : run.busy ? '正在回复' : '空闲'}`}\n\n最后的回答：\n${ans.length > 2000 ? '…' + ans.slice(-2000) : ans}`
+      + (run?.pid && !run.web ? '\n\n这里无法识别终端窗口里的权限审批。GPT 一直没有进展时，请用户打开终端窗口检查。' : ''));
   }
   const live = s.pid ? await waitLive((j) => j.pid === s.pid) : null;
   const st = live ? statusOf(live) : null, menu = st === 'waiting' ? (await screenOf(s.id))?.menu : null;
@@ -3694,7 +3702,7 @@ function history(file, { from, end, keep = 120 } = {}) {
         for (const p of said(j)) if (p.type === 'tool_result' && p.tool_use_id) {
           const call = p.tool_use_id, m = calls.get(call);
           const failed = p.is_error || r?.interrupted;
-          const output = limit([r?.stdout, r?.stderr].filter((s) => typeof s === 'string').join('\n')
+          const output = limit([r?.stdout, r?.stderr].filter((s) => typeof s === 'string' && s.trim()).join('\n')
             || failed && (typeof r === 'string' && r || (Array.isArray(p.content) ? p.content.filter((c) => c?.type === 'text').map((c) => c.text).join('\n') : p.content)));
           const result = { status: failed ? 'failed' : 'completed', ...(output && { output }) };
           if (m) Object.assign(m, result, at && m.at && { ms: Math.max(0, at - m.at) });
@@ -4535,11 +4543,25 @@ async function web() {
   // new one whose id isn't found yet starts again as a new one
   const gemBusy = (g, n) => new Error(`还有 ${n} 个 Gemini 对话在运行：同一时间只能一个 Gemini 账号在线，换到 A${geminiAccounts().findIndex((x) => x.id === g.id) + 1} 要先关掉它们（在网页上换账号，确认后会一起换过去）`);
   let gemMoveQ = Promise.resolve();
+  const gemBlank = (t) => t.agent && !t.resumed && !t.agent.sent && !t.switching && !t.agent.state().busy;
+  function undoGemSwitch(t) {
+    t.switching = false;
+    if (t.gone || !t.agent) return;
+    const frame = t.agent.snapshot(); // frames during the attempted switch were withheld
+    t.busy = frame.busy; t.ask = frame.ask?.key;
+    gemCache = null; saveTerms();
+    send(t, 'agent', frame);
+  }
   function gemMove(g, move) {
     const p = gemMoveQ.then(async () => {
       const reg = load();
       accountById(geminiAccounts(reg), g.id); // the queued switch may outlive the selected account
       if (reg.geminiOn === g.id) return [];
+      // Empty chats can stay open for a draft. Only release them when changing accounts.
+      await Promise.all(gemLive().filter(gemBlank).map((t) => {
+        t.discarded = true;
+        return t.agent.close(true);
+      }));
       const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive();
       if (ours.length && !move) throw gemBusy(g, ours.length);
       if (ours.length) {
@@ -4549,7 +4571,7 @@ async function web() {
           for (let k = 0; k < 50 && ours.some((t) => !t.gone); k++) await sleep(100);
           if (ours.some((t) => !t.gone)) throw new Error('有个 Gemini 对话的 agy 没能停下来，稍后再试');
         } catch (e) {
-          for (const t of ours) if (!t.gone) t.switching = false;
+          for (const t of ours) if (!t.gone) undoGemSwitch(t);
           e.moved = ours.filter((t) => t.gone); e.back = was; throw e;
         }
       }
@@ -4813,11 +4835,12 @@ async function web() {
       t.ask = ask;
     };
     t.agent = connectAgent(proc, { gem, cwd, resume, emit,
+      wakeStatus: (id) => gemSum(id),
       historyEnd: (id) => (gem ? gemHistory(id) : gptHistory(g.home, id)).end,
       savedThrough: (id, before, turn, count) => agentSavedThrough(t.gpt?.home, id, before, turn, count) });
     terms.set(key, t);
     if (gem && resume) saveTerms(); // protect the record while agy is still loading it
-    proc.once('close', () => {
+    t.agent.exited.then(() => {
       t.gone = true; invalidate();
       if (t.marked) gptUnmark(t.marked);
       saveTerms(); if (gem) saveRun();
@@ -4833,7 +4856,7 @@ async function web() {
       return t;
     }).catch(async (e) => {
       await t.agent.close(); // a resume must never have two writers
-      if (t.switching || t.agent.state().id || gem && load().geminiOn !== g.id) throw e;
+      if (t.discarded || t.switching || t.agent.state().id || gem && load().geminiOn !== g.id) throw e;
       const next = await fallback();
       next.fallback = true;
       return next;
@@ -5627,7 +5650,7 @@ async function web() {
           // an agy elsewhere (a terminal window's, the one that read the / menu): the switch would be refused once this one's ended
           if (g.id !== load().geminiOn && await gemForeign())
             throw new Error('电脑的终端窗口里还有 agy 在运行（或刚读过 / 命令的那个）：同一时间只能一个 Gemini 账号在线，等它们结束再换');
-          const others = gemLive().filter((x) => x !== t).length; // (refused before this one's ended, not after)
+          const others = gemLive().filter((x) => x !== t && !gemBlank(x)).length;
           if (g.id !== load().geminiOn && others && !b.move) throw gemBusy(g, others);
           const free = hold(b.id, 'swap'); // (not deleted meanwhile)
           t.switching = true;
@@ -5648,7 +5671,7 @@ async function web() {
             }
           } finally {
             free();
-            t.switching = false;
+            undoGemSwitch(t);
             if (t.gone && !t.moved) send(t, 'gone', {});
           }
         }
