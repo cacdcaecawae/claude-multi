@@ -7,7 +7,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { connectAgent, codexCommand, textEdit } = require('./agent');
 
 // Exercise both sides of the stdio boundary, including arbitrary UTF-8 splits, without a login.
-function fixture(t, gem = false, resume, load = false) {
+function fixture(t, gem = false, resume, load = false, savedThrough) {
   const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
   const sent = [], events = [], id = 'session-1', cwd = process.cwd(), ctx = gem ? { sessionId: id } : { threadId: id, turnId: 'turn-1' };
   const put = (m) => {
@@ -20,7 +20,7 @@ function fixture(t, gem = false, resume, load = false) {
     const m = JSON.parse(d);
     sent.push(m);
     assert.equal(m.jsonrpc, gem ? '2.0' : undefined);
-    if (!m.method || !m.id || m.method === 'session/prompt') return;
+    if (!m.method || !m.id || m.method === 'session/prompt' || m.method.startsWith('thread/backgroundTerminals/')) return;
     const result = {
       initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: load ? {} : { resume: {} } } },
       'session/new': { sessionId: id }, 'session/load': {}, 'session/resume': {},
@@ -34,7 +34,7 @@ function fixture(t, gem = false, resume, load = false) {
     });
   });
   proc.stdin.once('finish', () => proc.emit('close', 0));
-  const a = connectAgent(proc, { gem, resume, cwd, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37 });
+  const a = connectAgent(proc, { gem, resume, cwd, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough });
   t.after(() => a.close());
   return { a, id, put, tell, update, sent, events, proc };
 }
@@ -73,6 +73,38 @@ test('Codex streams only the requested thread and turn, final text wins, history
   assert.doesNotMatch(JSON.stringify(events), /private|other/);
 });
 
+test('Codex async questions wait during sleep and wake only the turn that asked', async (t) => {
+  const { a, tell, sent, events } = fixture(t);
+  await a.ready; await a.send('start');
+  const question = { type: 'agentMessage', id: 'q', text: '先做哪个？', delivery: 'async', questions: [{ title: '先做哪个？', options: ['甲', '乙'] }] };
+  const clock = { type: 'sleep', id: 's', durationMs: 900000 };
+  tell('item/completed', { item: question });
+  assert.equal(a.state().ask, null); // still working
+  tell('item/started', { item: clock });
+  const q = a.snapshot().ask;
+  assert.deepEqual(q.questions[0].options.map((o) => o.label), ['甲', '乙']);
+  assert.equal(events.at(-1).ask.key, q.key);
+  assert.throws(() => a.answer(q.key, [' ']));
+  const first = a.answer(q.key, ['乙']);
+  assert.throws(() => a.answer(q.key, ['甲']));
+  await first;
+  assert.equal(a.state().ask, null);
+  assert.equal(sent.at(-1).method, 'turn/steer');
+  assert.equal(sent.at(-1).params.expectedTurnId, 'turn-1');
+  assert.equal(sent.at(-1).params.input[0].text, '乙');
+  assert.equal(a.snapshot().items.at(-1).text, '乙');
+  tell('item/completed', { item: clock });
+  tell('item/started', { item: clock });
+  assert.equal(a.state().ask, null);
+  tell('item/completed', { item: { ...question, id: 'q2' } });
+  const next = a.state().ask;
+  assert.notEqual(next.key, q.key);
+  assert.throws(() => a.answer(q.key, ['乙']));
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.equal(a.state().ask, null);
+  assert.throws(() => a.answer(next.key, ['甲']));
+});
+
 test('Codex approvals require the current question and a valid answer. Interrupt cannot cross turns', async (t) => {
   const { a, tell, sent } = fixture(t);
   await a.ready; await a.send('go');
@@ -104,10 +136,44 @@ test('Codex approvals require the current question and a valid answer. Interrupt
   a.answer(a.state().ask.key, null);
   assert.deepEqual(sent.at(-1).result, { decision: 'cancel' });
   await assert.rejects(a.stop('old'));
-  await a.stop(a.state().token);
+  const stopping = a.stop(a.state().token);
   assert.deepEqual(sent.at(-1).params, { threadId: 'session-1', turnId: 'turn-1' });
   tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  assert.equal(a.state().stopping, true);
+  await stopping;
   assert.equal(a.snapshot().items.at(-1).status, 'interrupted');
+});
+
+test('stop terminates only the still-running command from this turn, before announcing completion', async (t) => {
+  const { a, tell, put, sent, id } = fixture(t);
+  await a.ready; await a.send('work');
+  const cmd = { type: 'commandExecution', source: 'unifiedExecStartup', command: 'node test', id: 'live', processId: '22' };
+  tell('item/started', { item: { ...cmd, id: 'server', processId: '11' } });
+  tell('item/completed', { item: { ...cmd, id: 'server', processId: '11', status: 'completed' } });
+  tell('item/started', { item: cmd });
+  const stopping = a.stop(a.state().token);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  await sleep(0);
+  assert.equal(a.state().stopping, true);
+  assert.equal(sent.at(-1).method, 'thread/backgroundTerminals/list');
+  put({ id: sent.at(-1).id, result: { data: [{ itemId: 'server', processId: '11' }, { itemId: 'old', processId: '22' },
+    { itemId: 'live', processId: '99' }, { itemId: 'live', processId: '22' }] } });
+  await sleep(0);
+  assert.deepEqual(sent.filter((m) => m.method === 'thread/backgroundTerminals/terminate').map((m) => m.params), [{ threadId: id, processId: '22' }]);
+  assert.equal(a.snapshot().items.some((m) => m.role === 'done'), false);
+  put({ id: sent.at(-1).id, result: { terminated: true } });
+  await stopping;
+  assert.equal(a.snapshot().items.at(-1).status, 'interrupted');
+  await a.send('next');
+  assert.equal(a.state().busy, true);
+  tell('item/started', { item: cmd });
+  const unsupported = a.stop(a.state().token);
+  await sleep(0);
+  put({ id: sent.at(-1).id, error: { code: -32601, message: 'unsupported' } });
+  await unsupported;
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  assert.match(a.snapshot().items.at(-2).text, /无法确认命令/);
+  assert.equal(a.state().busy, false);
 });
 
 test('approval requires the actual command or complete file changes, not a reason or a clipped preview', async (t) => {
@@ -132,6 +198,10 @@ test('approval requires the actual command or complete file changes, not a reaso
   tell('item/started', { item: { type: 'fileChange', id: 'mv', changes: [{ path: 'a.js', kind: { type: 'update', move_path: 'b.js' }, diff: '' }] } });
   tell('item/fileChange/requestApproval', { itemId: 'mv' }, 3);
   assert.match(a.state().ask.detail, /移动到 b\.js\n原路径 a\.js/);
+  a.answer(a.state().ask.key, 'decline');
+  tell('item/started', { item: { type: 'fileChange', id: 'missing', changes: [{ path: 'a.js', kind: { type: 'update' } }] } });
+  tell('item/fileChange/requestApproval', { itemId: 'missing' }, 4);
+  assert.throws(() => a.answer(a.state().ask.key, 'accept'));
 });
 
 test('ACP merges tool updates, renders diff once and returns only offered one-time options', async (t) => {
@@ -161,6 +231,75 @@ test('ACP merges tool updates, renders diff once and returns only offered one-ti
   assert.deepEqual(items.map((m) => m.role), ['user', 'claude', 'tool', 'edit', 'done']);
   assert.equal(items[3].patch, '-y\n+Y');
   assert.deepEqual(textEdit('x', null, 'a\n'), { text: 'x', add: 1, del: 0, patch: '+a' });
+});
+
+test('ACP edit permission shows the actual changes and never grants a missing, stale or clipped diff', async (t) => {
+  const { a, sent, tell, update } = fixture(t, true);
+  await a.ready; await a.send('edit');
+  const options = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
+  const tool = { kind: 'edit', title: 'Edit a.js', toolCallId: 'edit', locations: [{ path: 'a.js' }] };
+  const diff = { type: 'diff', path: 'a.js', oldText: 'before', newText: 'after' };
+  const ask = (fields) => {
+    tell('session/request_permission', { toolCall: { ...tool, ...fields }, options }, 'req');
+    return a.state().ask;
+  };
+  for (const fields of [{}, { content: [{ ...diff, newText: 'x'.repeat(9000) }] },
+    { content: [{ ...diff, path: 'other.js' }] }, { content: [{ ...diff, newText: undefined }] }]) {
+    const card = ask(fields);
+    assert.ok(!card.options.some((o) => o.allow));
+    assert.throws(() => a.answer(card.key, 'allow_once'));
+    a.answer(card.key, 'reject_once');
+  }
+  update('tool_call', { ...tool, content: [{ ...diff, newText: 'previous' }] });
+  update('tool_call_update', { toolCallId: 'edit', content: [] });
+  const cleared = ask({});
+  assert.throws(() => a.answer(cleared.key, 'allow_once'));
+  a.answer(cleared.key, 'reject_once');
+  update('tool_call_update', { ...tool, content: [{ ...diff, newText: 'previous' }] });
+  const prior = ask({ content: [diff], rawInput: { file: 'a.js' } });
+  assert.match(prior.detail, /a\.js[\s\S]*-before\n\+after/);
+  assert.doesNotMatch(prior.detail, /previous/);
+  assert.equal(a.snapshot().ask.detail, prior.detail);
+  a.answer(prior.key, 'allow_once');
+  assert.equal(sent.at(-1).result.outcome.optionId, 'allow_once');
+  update('tool_call_update', { toolCallId: 'edit', status: 'completed' });
+  assert.equal(a.snapshot().items.at(-1).patch, '-before\n+after');
+});
+
+test('ACP retains edit scope across partial updates and rejects a diff for the previous target', async (t) => {
+  const { a, tell, update } = fixture(t, true);
+  await a.ready; await a.send('edit');
+  const toolCall = { toolCallId: 'e' };
+  const options = ['allow_once', 'reject_once'].map((kind) => ({ kind, name: kind, optionId: kind }));
+  update('tool_call', { ...toolCall, title: 'a.js', locations: [{ path: 'a.js' }] });
+  update('tool_call_update', { ...toolCall, kind: 'edit' });
+  tell('session/request_permission', { toolCall, options }, 1);
+  assert.match(a.state().ask.detail, /a\.js/);
+  assert.throws(() => a.answer(a.state().ask.key, 'allow_once'));
+  a.answer(a.state().ask.key, 'reject_once');
+  const diff = { type: 'diff', path: 'a.js', oldText: 'a', newText: 'b' };
+  update('tool_call_update', { ...toolCall, content: [diff] });
+  update('tool_call_update', { ...toolCall, locations: [{ path: 'b.js' }] });
+  tell('session/request_permission', { toolCall, options }, 2);
+  assert.throws(() => a.answer(a.state().ask.key, 'allow_once'));
+  a.answer(a.state().ask.key, 'reject_once');
+  update('tool_call_update', { ...toolCall, content: [{ ...diff, path: 'b.js' }] });
+  tell('session/request_permission', { toolCall, options }, 3);
+  assert.match(a.state().ask.detail, /b\.js\n-a\n\+b/);
+  a.answer(a.state().ask.key, 'allow_once');
+});
+
+test('non-adjacent edits count only changed lines and show both hunks', () => {
+  const a = Array.from({ length: 100 }, (_, n) => 'line' + n), b = [...a];
+  b[0] = 'first'; b[99] = 'last';
+  const e = textEdit('a', a.join('\n'), b.join('\n'));
+  assert.deepEqual([e.add, e.del], [2, 2]);
+  assert.match(e.patch, /-line0\n\+first[\s\S]*-line99\n\+last/);
+  assert.doesNotMatch(e.patch, /line50/);
+  b.splice(30, 0, 'extra');
+  assert.equal(textEdit('a', a.join('\n'), b.join('\n')).add, 3);
+  const middle = 'unchanged\n'.repeat(5000);
+  assert.equal(textEdit('a', 'a\n' + middle + 'b', 'x\n' + middle + 'y').add, 2);
 });
 
 test('ACP resume/load skips replay, cancel clears the pending permission', async (t) => {
@@ -213,12 +352,37 @@ test('wrong resume id, malformed stdio and early exit fail closed', async (t) =>
   await assert.rejects(auth.a.ready, /claude-multi new gemini/);
   const { a, proc } = fixture(t, true);
   await a.ready; await a.send('test');
-  proc.stdout.write('not JSON\n');
+  proc.stdout.write('{"id":1,broken\n');
   assert.equal(a.snapshot().items.at(-1).status, 'failed');
   await assert.rejects(a.send('no'));
   const f = fixture(t);
   f.proc.emit('close', 1);
   await assert.rejects(f.a.ready, /退出/);
+});
+
+test('CLI notices and incomplete item notifications do not kill an otherwise valid turn', async (t) => {
+  const { a, proc, tell } = fixture(t);
+  await a.ready; await a.send('go');
+  proc.stdout.write('Update available\n');
+  tell('item/started', { item: { type: 'fileChange', id: 'p' } });
+  tell('item/fileChange/requestApproval', { itemId: 'p' }, 17);
+  assert.throws(() => a.answer(a.state().ask.key, 'accept'));
+  a.answer(a.state().ask.key, 'decline');
+  tell('item/completed', { item: { type: 'agentMessage', text: 'still running' } });
+  assert.equal(a.snapshot().items.at(-1).text, 'still running');
+  assert.equal(a.state().busy, true);
+});
+
+test('a plan can add new steps after the original ones finished', async (t) => {
+  const { a, tell } = fixture(t);
+  await a.ready; await a.send('go');
+  const plan = [{ step: '甲', status: 'completed' }];
+  tell('turn/plan/updated', { plan });
+  tell('turn/plan/updated', { plan: [...plan, { step: '乙', status: 'inProgress' }] });
+  const tools = a.snapshot().items.filter((m) => m.role === 'tool');
+  assert.equal(tools.length, 1);
+  assert.match(tools[0].output, /乙/);
+  assert.equal(tools[0].status, 'running');
 });
 
 test('display a parsed command and child progress without mixing in child messages', async (t) => {
@@ -235,8 +399,65 @@ test('display a parsed command and child progress without mixing in child messag
   assert.deepEqual(a.snapshot().items.slice(1).map((m) => [m.text, m.status]), [['Agent  review', 'completed']]);
 });
 
+test('only a known live child can request approval, and its questions expire when it ends', async (t) => {
+  const { a, tell, sent } = fixture(t);
+  await a.ready; await a.send('review');
+  const item = { type: 'subAgentActivity', agentThreadId: 'child', agentPath: 'tester' };
+  const request = (n) => tell('item/commandExecution/requestApproval', { threadId: 'child', turnId: 'subturn', command: 'npm test' }, n);
+  request(1);
+  assert.equal(sent.at(-1).error.code, -32600);
+  tell('item/completed', { item: { ...item, kind: 'started' } });
+  request(2);
+  assert.match(a.state().ask.title, /tester/);
+  a.answer(a.state().ask.key, 'decline');
+  assert.deepEqual(sent.at(-1), { id: 2, result: { decision: 'decline' } });
+  request(3);
+  const old = a.state().ask.key;
+  tell('item/completed', { item: { ...item, kind: 'completed' } });
+  assert.equal(a.state().ask, null);
+  assert.throws(() => a.answer(old, 'accept'));
+  request(4);
+  assert.equal(sent.at(-1).error.code, -32600);
+});
+
+test('MCP confirmation is visible and cannot be accepted for a form that needs more information', async (t) => {
+  const { a, tell, sent } = fixture(t);
+  await a.ready; await a.send('review');
+  const ask = (properties) => tell('mcpServer/elicitation/request', { serverName: 'files', mode: 'form', message: 'Allow?', requestedSchema: { type: 'object', properties } }, 10);
+  ask({});
+  assert.match(a.state().ask.title, /files/);
+  assert.match(a.state().ask.detail, /Allow/);
+  a.answer(a.state().ask.key, 'accept');
+  assert.deepEqual(sent.at(-1), { id: 10, result: { action: 'accept', content: {} } });
+  ask({ address: { type: 'string' } });
+  assert.throws(() => a.answer(a.state().ask.key, 'accept'));
+  a.answer(a.state().ask.key, 'decline');
+  assert.equal(sent.at(-1).result.action, 'decline');
+});
+
+test('a growing history cursor alone never discards messages that have not reached disk', async (t) => {
+  let persisted = 0;
+  const { a, tell } = fixture(t, false, undefined, false, () => persisted);
+  await a.ready; await a.send('first');
+  tell('item/completed', { item: { type: 'agentMessage', text: 'x'.repeat(1 << 20) } });
+  tell('item/completed', { item: { type: 'commandExecution', id: 'late', command: 'test', aggregatedOutput: 'latest result' } });
+  tell('item/completed', { item: { type: 'agentMessage', text: 'last answer' } });
+  const done = () => tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  done();
+  await a.send('second');
+  const snap = a.snapshot();
+  assert.equal(snap.before, 0);
+  assert.equal(snap.items.find((m) => m.role === 'tool').output, 'latest result');
+  assert.deepEqual(snap.items.slice(-3).map((m) => m.role), ['claude', 'done', 'user']);
+  assert.equal(snap.items.at(-3).text, 'last answer');
+  done(); persisted = 49;
+  await a.send('third');
+  assert.equal(a.before, 49);
+  assert.deepEqual(a.snapshot().items.map((m) => m.text), ['third']);
+});
+
 test('command fragments are batched, a long turn has a bounded replay and reconnect moves on to disk', async (t) => {
-  const { a, tell, events } = fixture(t);
+  const { a, tell, events } = fixture(t, false, undefined, false, () => 37);
   await a.ready; await a.send('test');
   const item = { id: 'one', type: 'commandExecution', command: 'npm test' };
   tell('item/started', { item });

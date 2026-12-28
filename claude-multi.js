@@ -1889,7 +1889,9 @@ function gemRename(id, name, running = false) {
 }
 async function gemDelete(id, bin = recycle) {
   if (!/^[\w-]{1,80}$/.test(id)) throw new Error('找不到这个对话');
-  const a = path.join(GEMINI_HOME, 'antigravity-cli'), title = listGemini().find((x) => x.id === id)?.title ?? '这个对话';
+  const s = listGemini().find((x) => x.id === id);
+  if (s?.pid) throw new Error('这个对话正在运行，先结束它再删。');
+  const a = path.join(GEMINI_HOME, 'antigravity-cli'), title = s?.title ?? '这个对话';
   const files = [path.join(a, 'brain', id), ...['', '-wal', '-shm'].map((x) => path.join(a, 'conversations', `${id}.db${x}`)),
     path.join(a, 'annotations', `${id}.pbtxt`), path.join(a, 'presence', `${id}.lock`)].filter((p) => fs.existsSync(p));
   if (files.length) tokenStats(tokenRoots(), TOKEN_CACHE, LOG, id); // the shared transcript goes to the bin, so count its latest steps first
@@ -1928,6 +1930,19 @@ function listGemini(reg = load()) {
       const title = String(named[t.id] || t.title || s.first).split('\n')[0].trim().slice(0, 100);
       out.push({ id: t.id, gem: true, acct, accountId: all[acct].id, cwd, title, prompt: s.first && s.first !== title ? s.first.slice(0, 200) : null,
         at: Math.max(gemTime(t.up), s.lastAt), made: s.made, said: s.said, pid: null, busy: false, wait: false, going: s.going, lastAt: s.lastAt });
+    }
+    // ACP has no terminal log. The service uses its live objects, other processes check both owners.
+    const web = readJson(WEB_TERMS);
+    if (Array.isArray(web)) for (const m of web) {
+      if (!m?.gem || m.owner === process.pid || !web.includes(m.pid) || !(m.pid > 0 && m.owner > 0) || !alive(m.owner) || !alive(m.pid)) continue;
+      let s = out.find((x) => x.id === m.gem);
+      if (!s) { // agy's summaries database may not include the first message yet
+        const n = all.findIndex((g) => g.id === m.accountId);
+        if (n < 0 || typeof m.cwd !== 'string') continue;
+        s = { id: m.gem, gem: true, acct: n, accountId: m.accountId, cwd: m.cwd, title: named[m.gem] || path.basename(m.cwd), at: m.at };
+        out.push(s);
+      }
+      Object.assign(s, { pid: m.pid, web: true, agent: true, busy: !!m.busy, wait: !!m.wait });
     }
   }
   return out.sort((a, b) => b.at - a.at);
@@ -2004,6 +2019,21 @@ function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
   }
   const last = Math.max(-1, ...got.map((s) => s.step_index), from != null ? Number(from) - 1 : -1);
   return { items: items.map(({ o, ...m }) => m), start, end: last + 1 };
+}
+
+// A newer row may be just the user's prompt. Discard the web replay only at a confirmed turn boundary.
+function agentSavedThrough(home, id, before, turn, count) {
+  if (home) {
+    const d = codexDb(home, 'thread_history_1.sqlite');
+    try {
+      const t = d.prepare("select rollout_end_ordinal e from thread_turns where thread_id = ? and turn_id = ? and status = 'completed' and rollout_ordinal >= ?").get(id, turn, before);
+      return t?.e == null ? 0 : t.e + 1;
+    } finally { d.close(); }
+  }
+  // ACP has no turn IDs. All prompts since the last checkpoint must be present, including the final answer.
+  const steps = gemSteps(id).filter((s) => s.step_index >= before), last = steps.at(-1);
+  if (last?.type !== 'PLANNER_RESPONSE' || last.status !== 'DONE' || gemCalls(last).length || steps.some((s) => s.partial)) return 0;
+  return steps.filter((s) => s.type === 'USER_INPUT' && s.source === 'USER_EXPLICIT').length === count ? last.step_index + 1 : 0;
 }
 
 // --- GPT 聊天:OpenAI's strongest model (GPT-6.2 Astra) over the API with your key (openai-key.txt here), as a plain chat:
@@ -2212,7 +2242,8 @@ function wtBind() {
 function rename(id, name) {
   const s = listSessions(load()).find((x) => x.id === id);
   name = (name ?? '').trim();
-  if (!s && name && listGemini().some((x) => x.id === id)) return console.log(gemRename(id, name, gemAgyConvs(agyPids()).has(id)).said); // a Gemini one's (agy's own list too when it isn't running)
+  const gm = !s && name && listGemini().find((x) => x.id === id);
+  if (gm) return console.log(gemRename(id, name, !!gm.pid || gemAgyConvs(agyPids()).has(id)).said);
   if (!s || !name) { console.log('用法：claude-multi rename <对话 id> <新名字>'); process.exit(1); }
   if (s.mac) { console.log('Mac 上的对话暂时不能在这里改名'); process.exit(1); }
   if (s.pid) { console.log(`这个对话正在运行，请在它的窗口里输入：/rename ${name}`); process.exit(1); }
@@ -2238,7 +2269,7 @@ function accountById(list, id) {
 function resume(id, n) {
   const reg = load(), s = listSessions(reg).find((x) => x.id === id), gm = !s && listGemini(reg).find((x) => x.id === id);
   if (gm) { // a Gemini one: in its folder, on that account (switched on first)
-    if (gemAgyConvs(agyPids()).has(id)) { console.log('这个对话正在运行：在网页上打开它，或者切到它的终端窗口。'); process.exit(1); }
+    if (gm.pid || gemAgyConvs(agyPids()).has(id)) { console.log('这个对话正在运行：在网页上打开它，或者切到它的终端窗口。'); process.exit(1); }
     const g = gemByName(n ?? gm.accountId, reg);
     if (!g) { console.log('找不到这个 Gemini 账号，请刷新后重新选择'); process.exit(1); }
     process.chdir(gm.cwd);
@@ -2635,6 +2666,7 @@ async function chatSay(ref, text, give, ask) { // ask: a GPT 聊天 one's mode a
   if (s.mac) throw new Error('Mac 上的对话管家还发不了消息，请用户在网页上打开它');
   const sendChat = async (key) => {
     await webPost('/api/agent', { op: 'send', key, text, id: s.id, give, by: 'butler' });
+    if (give) await webPost('/api/ticket', { ...give, op: 'give', conv: s.id });
     blog(`给「${s.title}」发了消息：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, s.id);
     console.log(`已发给「${s.title}」。`);
     return { id: s.id, title: s.title };
@@ -3254,7 +3286,7 @@ async function usage(args) {
 // link with it, and a browser that opened the link keeps it as a cookie. `web-link new` makes a new key: every
 // browser that had the old one is out.
 const NOTES = path.join(ROOT, 'notes.jsonl');
-const WEB_TERMS = path.join(ROOT, 'web-terms.json'); // pids of the Claudes running in the web service
+const WEB_TERMS = path.join(ROOT, 'web-terms.json'); // terminal PIDs and the live ACP session associated with each agy PID
 const WEB_RUN = path.join(ROOT, 'web-running.json'); // the conversations running in it (their ids): continued after a restart
 const WEB_USAGE = path.join(ROOT, 'web-usage.json'); // the quota as the page last got it
 const WEB_PORT = 7788;
@@ -4757,15 +4789,18 @@ async function web() {
       t.outAt = Date.now();
       send(t, 'agent', frame);
       const done = frame.items.find((m) => m.role === 'done'), ask = frame.ask?.key;
-      if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); }
+      if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
       if (done && !done.continuing || ask && ask !== t.ask) try {
         const msg = ask ? '需要你确认一下' : done.status === 'completed' ? '任务完成，等你下一步指示' : '本轮已停止，请查看对话';
         dropNote({ kind: ask ? 'ask' : 'done', id: info.id, project: path.basename(cwd), msg, title: t.agent.title, [gem ? 'gem' : 'gpt']: true }, t.pid);
       } catch {}
       t.ask = ask;
     };
-    t.agent = connectAgent(proc, { gem, cwd, resume, emit, historyEnd: (id) => (gem ? gemHistory(id) : gptHistory(g.home, id)).end });
+    t.agent = connectAgent(proc, { gem, cwd, resume, emit,
+      historyEnd: (id) => (gem ? gemHistory(id) : gptHistory(g.home, id)).end,
+      savedThrough: (id, before, turn, count) => agentSavedThrough(t.gpt?.home, id, before, turn, count) });
     terms.set(key, t);
+    if (gem && resume) saveTerms(); // protect the record while agy is still loading it
     proc.once('close', () => {
       t.gone = true; invalidate();
       if (t.marked) gptUnmark(t.marked);
@@ -4994,7 +5029,12 @@ async function web() {
   // for the island and `claude-multi attach`: which running conversations are ours
   function saveTerms() {
     const up = [...terms.values()].filter((t) => (t.kind === 'pty' || t.agent) && !t.gone && t.pid); // a GPT one's too: the island opens it here
-    try { writeWhole(WEB_TERMS, JSON.stringify(up.map(termPid))); } catch {}
+    const entries = up.map(termPid);
+    for (const t of up) if (t.agent && t.gem?.id && (t.resumed || t.agent.sent)) {
+      const { busy, ask } = t.agent.state();
+      entries.push({ gem: t.gem.id, pid: t.pid, owner: process.pid, accountId: t.accountId, cwd: t.cwd, at: t.at ?? t.gem.since, busy: busy && !ask, wait: !!ask });
+    }
+    try { writeWhole(WEB_TERMS, JSON.stringify(entries)); } catch {}
   }
   // and which conversations run here, by id (one just started has it once listed: looked at every 10 s too). A service
   // killed never writes again, so after a restart this says what ran, and each is continued.
@@ -5705,7 +5745,7 @@ async function web() {
         if (b.give) editTickets((all) => ticketOp(all, { ...b.give, op: 'reserve', conv: b.id }));
         t.at = Date.now();
         await a.send(b.text, b.token);
-      } else if (b.op === 'answer') a.answer(b.question, b.value);
+      } else if (b.op === 'answer') await a.answer(b.question, b.value);
       else if (b.op === 'stop') await a.stop(b.token);
       else if (b.op === 'end') await a.close();
       else if (b.op === 'terminal') {
@@ -6567,7 +6607,7 @@ async function setup() {
   if (!process.env.SSH_CONNECTION) openBrowser(link);
 }
 
-module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, agentSavedThrough, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);
@@ -6611,6 +6651,7 @@ if (require.main === module) {
     const reg = load(), gl = process.argv.includes('--all') ? listGemini(reg) : [], on = gl.length ? gemAgyConvs(agyPids()) : new Map(); // (its list first: a helper's told apart by it)
     const web = on.size ? readJson(WEB_TERMS) : null;
     const gem = ({ made, going, lastAt, said, ...s }) => {
+      if (s.agent) return { ...s, who: `A${s.acct + 1}` };
       const m = on.get(s.id), now = !!m && lastAt >= m.since - 1000 && !(m.cut >= lastAt), wait = !!m && !!m.ask && !(lastAt > m.ask.at + 2000);
       return { ...s, pid: m?.pid ?? null, web: !!m && Array.isArray(web) && web.includes(m.pid), wait, busy: !wait && now && going === 'busy', who: `A${s.acct + 1}` };
     };

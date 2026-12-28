@@ -20,38 +20,63 @@ function codexEdit(c, preview = false) {
   if (preview) {
     edit.action = moved ? '移动到' : { add: '创建', delete: '删除', update: '修改' }[kind];
     edit.patch = limit(patch);
-    if (patch.length > 8192) edit.clipped = true;
+    if (typeof c?.diff !== 'string' || patch.length > 8192 || kind === 'update' && !moved && !diff) edit.clipped = true;
   }
   return edit;
 }
-// ACP supplies the before and after text. Show the changed range without the common prefix and suffix.
+// Trim the common ends, then find matching lines inside the change. Bound the work for large rewrites.
 function textEdit(file, before, after) {
   const lines = (s) => s ? s.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : [];
   const a = lines(before), b = lines(after);
   let lo = 0, i = a.length, j = b.length;
   while (lo < i && lo < j && a[lo] === b[lo]) lo++;
   while (i > lo && j > lo && a[i - 1] === b[j - 1]) { i--; j--; }
-  const patch = [];
-  for (let k = lo; k < i && patch.length < 200; k++) patch.push('-' + a[k]);
-  for (let k = lo; k < j && patch.length < 200; k++) patch.push('+' + b[k]);
-  if (i + j - 2 * lo > patch.length) patch.push('…（已截断）');
-  return { text: file, add: j - lo, del: i - lo, patch: limit(patch.join('\n')) };
+  const w = j - lo + 1, cells = (i - lo + 1) * w;
+  const match = i > lo && j > lo && cells <= 1 << 20 ? new Uint16Array(cells) : null;
+  if (match) for (let x = i - 1; x >= lo; x--) for (let y = j - 1; y >= lo; y--) {
+    const k = (x - lo) * w + y - lo;
+    match[k] = a[x] === b[y] ? 1 + match[k + w + 1] : Math.max(match[k + w], match[k + 1]);
+  }
+  let add = 0, del = 0, gap = false, patch = '', clipped = false;
+  for (let x = lo, y = lo; x < i || y < j;) {
+    if (x < i && y < j && a[x] === b[y]) { gap = true; x++; y++; continue; }
+    if (gap && !clipped) patch += `@@ -${x + 1} +${y + 1} @@\n`;
+    gap = false;
+    const k = (x - lo) * w + y - lo;
+    const minus = x < i && (y === j || (match ? match[k + w] >= match[k + 1] : i - x >= j - y));
+    const line = minus ? a[x++] : b[y++];
+    if (minus) del++; else add++;
+    if (add + del > 200 || patch.length + line.length + 1 > 8192) clipped = true;
+    if (!clipped) patch += (minus ? '-' : '+') + line + '\n';
+  }
+  if (clipped) patch += '…（已截断）\n';
+  return { text: file, add, del, patch: patch.slice(0, -1), ...(clipped && { clipped }) };
+}
+function acpEdits(content) {
+  return content.filter((c) => c?.type === 'diff').map((c) =>
+    typeof c.path === 'string' && typeof c.newText === 'string' && (c.oldText == null || typeof c.oldText === 'string')
+      ? textEdit(c.path, c.oldText, c.newText) : { text: '', patch: '', clipped: true });
 }
 // Codex often wraps even a short command in a long PowerShell invocation. Keep it intact in the expanded row.
 function codexCommand(raw, actions) {
   const a = actions?.length === 1 ? actions[0] : null;
   const name = { read: 'Read', listFiles: 'Glob', search: 'Grep' }[a?.type] ?? 'Bash';
   const summary = a?.query || a?.path || a?.command || String(raw ?? '').replace(/^"[^"]*\\(?:powershell|pwsh)\.exe" -Command '(.*)'$/i, '$1');
-  const label = summary.split('\n')[0].slice(0, 160);
+  const label = String(summary).split('\n')[0].slice(0, 160);
   return { text: `${name}  ${label}`, ...(raw && label !== raw && { script: limit(raw) }) };
 }
 
-function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
+function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
-  const current = () => questions.values().next().value?.card;
-  const state = () => ({ id, token, busy: !!started, stopping, ask: current() ?? null });
+  // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
+  let followUp, sleeping, steering;
+  let lastTurn, saved = 0;
+  const processes = new Map(), editLocations = new Map();
+  let draining;
+  const current = () => questions.values().next().value?.card ?? (sleeping && followUp || null);
+  const state = () => ({ id, token, busy: !!started, stopping, ask: current() });
   const publish = (...items) => emit({ ...state(), items });
   function write(message) {
     if (closed || !proc.stdin.writable) throw new Error('对话进程已退出');
@@ -64,7 +89,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       const timer = timeout && setTimeout(() => {
         pending.delete(id);
         reject(new Error(`${method} 等待超时，请重新打开对话`));
-        close(); // the CLI could still be writing this turn
+        if (!method.startsWith('thread/backgroundTerminals/')) close(); // the CLI could still be writing this turn
       }, timeout);
       pending.set(id, { resolve, reject, timer });
     });
@@ -102,16 +127,17 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
   }
   function tool(key, fields, edits) {
     const prev = calls.get(key);
-    if (prev === null) return;
+    if (!key || prev === null) return;
     if (!prev) reply();
     const m = prev ?? { role: 'tool', call: randomUUID(), at: Date.now(), status: 'running', text: 'Tool' };
+    const oldSize = size(m);
     Object.assign(m, fields);
     if (edits?.length) changes.set(key, edits);
     dirty.delete(m);
-    if (m.status !== 'running') { m.ms ??= Date.now() - m.at; if (prev) bytes += m.output?.length ?? 0; }
-    if (prev) publish(m); else { calls.set(key, m); record(m); }
-    if (m.status === 'completed') for (const e of changes.get(key) ?? []) record({ role: 'edit', ...e });
-    if (m.status !== 'running') { changes.delete(key); calls.set(key, null); }
+    if (m.status !== 'running') m.ms ??= Date.now() - m.at;
+    if (prev) { bytes += size(m) - oldSize; publish(m); } else { calls.set(key, m); record(m); }
+    if (m.status === 'completed') for (const e of changes.get(key) ?? []) if (e.text) record({ role: 'edit', ...e });
+    if (m.status !== 'running' && key !== '$plan') { changes.delete(key); calls.set(key, null); }
   }
   function finish(status, error) {
     if (!started) return;
@@ -121,6 +147,8 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       m.status = status === 'completed' && m.text.startsWith('Agent ') ? 'background' : 'stopped'; publish(m);
     }
     const ms = Date.now() - started;
+    lastTurn = status === 'completed' && (gem || turn);
+    followUp = sleeping = steering = null; processes.clear(); editLocations.clear();
     token = started = turn = null; stopping = false; questions.clear(); calls.clear(); changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
     record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0 });
@@ -132,18 +160,28 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       if (next) send(next.text).catch((e) => record({ role: 'note', text: '未发送：' + e.message + '\n' + next.text }));
     }
   }
-  function ask(rpc, p, method) {
+  function ask(rpc, p, method, child) {
     const card = { key: randomUUID() };
-    const m = calls.get(gem ? p.toolCall?.toolCallId : p.itemId);
+    const m = child ?? calls.get(gem ? p.toolCall?.toolCallId : p.itemId);
     let decide, incomplete;
     if (method === 'session/request_permission' && gem) {
       const t = p.toolCall ?? {};
       card.title = t.title || m?.text || 'Gemini 请求授权';
-      card.detail = JSON.stringify(t.rawInput ?? t.locations, null, 2) ?? '';
-      incomplete = !t.title && !m && !card.detail;
+      // ACP can attach the diff to the permission itself or to the preceding tool call.
+      const edits = t.content == null ? changes.get(t.toolCallId) ?? [] : acpEdits(t.content);
+      const locations = t.locations ?? editLocations.get(t.toolCallId);
+      const file = edits.length || ['edit', 'delete', 'move'].includes(t.kind) || editLocations.has(t.toolCallId)
+        || /^(edit|write|delete|move|modify|patch)\b/i.test(t.title) || !t.kind && t.locations?.length;
+      card.detail = [t.rawInput && JSON.stringify(t.rawInput, null, 2), locations?.length && JSON.stringify(locations, null, 2),
+        ...edits.map((e) => e.text + '\n' + e.patch)].filter(Boolean).join('\n');
+      incomplete = !t.toolCallId || (file ? !edits.length || edits.some((e) => !e.text.trim() || !e.patch || e.clipped)
+        || locations?.some((l) => !edits.some((e) => e.text === l.path)) : !t.title && !m && !card.detail);
       const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
       card.options = options.map((o) => ({ value: o.optionId, label: o.name, allow: o.kind === 'allow_once' }));
-      decide = (v) => ({ outcome: v == null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: v } });
+      decide = (v) => {
+        if (edits.length && options.some((o) => o.optionId === v && o.kind === 'allow_once')) changes.set(t.toolCallId, edits);
+        return { outcome: v == null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: v } };
+      };
     } else if (method === 'item/tool/requestUserInput' && !gem) {
       card.title = 'GPT 需要你补充信息';
       card.questions = p.questions.map((q) => ({ id: q.id, text: q.question, options: q.options, secret: !!q.isSecret, other: q.isOther }));
@@ -152,14 +190,23 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
         if (!text?.trim() || text.length > 8192 || (q.options?.length && !q.other && !q.options.some((o) => o.label === text))) throw new Error('请完整回答问题');
         return [q.id, { answers: [text] }];
       })) });
+    } else if (method === 'mcpServer/elicitation/request' && !gem) {
+      const form = p.requestedSchema;
+      const confirm = p.mode === 'form' && form?.type === 'object' && form.properties && !Object.keys(form.properties).length && !form.required?.length;
+      card.title = `MCP · ${p.serverName} 请求确认`;
+      card.detail = [p.message, confirm ? '' : '此请求需要在终端里处理。请先拒绝，再切换到终端重试。'].filter(Boolean).join('\n');
+      card.options = [{ value: 'decline', label: '拒绝' }];
+      if (confirm && p.message?.trim()) card.options.unshift({ value: 'accept', label: '确认一次', allow: true });
+      decide = (action) => ({ action, content: action === 'accept' ? {} : null });
     } else if (!gem && ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'].includes(method)) {
       const permission = method === 'item/permissions/requestApproval', file = method === 'item/fileChange/requestApproval';
-      const edits = file && changes.get(p.itemId);
+      const edits = file && !child ? changes.get(p.itemId) : null;
       card.title = permission ? 'GPT 请求本轮权限' : file ? '允许修改文件？' : p.kind === 'writeStdin' ? '允许向终端输入？' : '允许执行命令？';
       const scope = permission ? JSON.stringify(p.permissions, null, 2) : file ? edits?.map((e) => e.action + ' ' + e.text + '\n' + e.patch).join('\n')
         : [p.command, p.networkApprovalContext && JSON.stringify(p.networkApprovalContext)].filter(Boolean).join('\n');
       incomplete = !scope?.trim() || file && edits.some((e) => e.clipped || !e.action || !e.text);
-      card.detail = [p.reason, p.environmentId, p.cwd, p.grantRoot && '请求在本次会话中写入目录 ' + p.grantRoot, scope].filter(Boolean).join('\n');
+      card.detail = [p.reason, p.environmentId, p.cwd, p.grantRoot && '请求在本次会话中写入目录 ' + p.grantRoot,
+        p.additionalPermissions && JSON.stringify(p.additionalPermissions, null, 2), scope].filter(Boolean).join('\n');
       card.options = [{ value: 'accept', label: permission ? '本轮允许' : '允许一次', allow: true }, { value: 'decline', label: '拒绝' }];
       if (p.availableDecisions) card.options = card.options.filter((o) => p.availableDecisions.includes(o.value));
       decide = (v) => permission ? { permissions: v === 'accept' ? p.permissions : {}, scope: 'turn' } : { decision: v ?? 'cancel' };
@@ -172,7 +219,8 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       }
       if (card.options.every((o) => o.allow)) card.options.push({ value: null, label: gem ? '取消' : '取消本轮' });
     }
-    questions.set(rpc, { card, decide, m });
+    if (child) card.title = `子任务 ${child.agentPath} · ${card.title}`;
+    questions.set(rpc, { card, decide, m, thread: p.threadId });
     if (m) m.wait = true;
     publish(...(m ? [m] : []));
   }
@@ -185,43 +233,74 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
   }
   function answer(key, value) {
     const [rpc, q] = questions.entries().next().value ?? [];
-    if (!q || key !== q.card.key || stopping) throw new Error('问题已失效，请刷新后重试');
-    if (q.card.options ? !q.card.options.some((o) => o.value === value) : !Array.isArray(value) || !value.every((v) => typeof v === 'string')) throw new Error('选项无效');
+    const card = current();
+    if (!card || key !== card.key || stopping || !q && steering) throw new Error('问题已失效，请刷新后重试');
+    if (card.options ? !card.options.some((o) => o.value === value) : !Array.isArray(value) || value.length !== card.questions.length
+      || !value.every((v) => typeof v === 'string' && v.trim() && v.length <= 8192)) throw new Error('选项无效');
+    if (!q) return send(value.length === 1 ? value[0] : value.map((v, i) => card.questions[i].text + '：' + v).join('\n'), token);
     write({ id: rpc, result: q.decide(value) });
     resolved(rpc);
   }
   function codexEvent(method, p) {
     if (method === 'turn/started') { turn = p.turn.id; return; }
-    if (method === 'turn/completed') return finish(p.turn.status, p.turn.error?.message);
+    if (method === 'turn/completed') {
+      if (draining) { draining.done = p.turn; return; }
+      return finish(p.turn.status, p.turn.error?.message);
+    }
     if (method === 'serverRequest/resolved') return resolved(p.requestId);
     if (method === 'item/agentMessage/delta') return chunk(p.delta);
     if (method === 'item/commandExecution/outputDelta') {
       const t = calls.get(p.itemId);
       if (t?.status === 'running' && !(t.output?.length >= 8192)) {
+        const prev = t.output?.length ?? 0;
         t.output = limit((t.output ?? '') + p.delta);
+        bytes += t.output.length - prev;
         dirty.add(t);
         timer ??= setTimeout(flush, 70);
       }
       return;
     }
-    if (method === 'turn/plan/updated') return tool('$plan', { text: 'Plan  执行计划', status: p.plan.every((s) => s.status === 'completed') ? 'completed' : 'running',
+    if (method === 'turn/plan/updated' && Array.isArray(p.plan)) return tool('$plan', { text: 'Plan  执行计划', ms: null, status: p.plan.every((s) => s.status === 'completed') ? 'completed' : 'running',
       output: limit(p.plan.map((s) => (s.status === 'completed' ? '✓ ' : s.status === 'inProgress' ? '▶ ' : '○ ') + s.step).join('\n')) });
     if (method !== 'item/started' && method !== 'item/completed') return;
     const i = p.item, done = method === 'item/completed';
-    if (i.type === 'agentMessage') { if (done) reply(i.text); return; }
+    if (!i?.type) return;
+    if (i.type === 'sleep') {
+      if (!done) sleeping = i.id;
+      else if (sleeping === i.id) sleeping = null;
+      if (followUp) publish();
+      return;
+    }
+    if (i.type === 'agentMessage') {
+      if (!done) return;
+      if (i.questions?.length) {
+        followUp = { key: randomUUID(), title: 'GPT 需要你补充信息', questions: i.questions.map((q) =>
+          ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) };
+      }
+      reply(i.text || i.questions?.map((q) => q.title).join('\n'));
+      return;
+    }
     if (i.type === 'contextCompaction' && done) return record({ role: 'note', text: '更早的内容已压缩' });
     let text, output, edits, script;
     switch (i.type) {
-      case 'commandExecution': ({ text, script } = codexCommand(i.command, i.commandActions)); output = i.aggregatedOutput; break;
+      case 'commandExecution':
+        if (done) processes.delete(i.id);
+        else if (i.processId && i.id && i.source !== 'unifiedExecInteraction') processes.set(i.id, i.processId);
+        ({ text, script } = codexCommand(i.command, i.commandActions)); output = i.aggregatedOutput; break;
       case 'fileChange':
-        text = 'Edit  ' + i.changes.map((c) => c.path).join(', ');
-        edits = i.changes.map((c) => codexEdit(c, true)); break;
+        edits = Array.isArray(i.changes) ? i.changes.map((c) => codexEdit(c, true)) : [];
+        text = 'Edit  ' + edits.map((e) => e.text).join(', '); break;
       case 'webSearch': text = 'WebSearch  ' + i.query; break;
       case 'imageView': text = 'Read  ' + i.path; break;
       case 'mcpToolCall': text = `MCP  ${i.server}.${i.tool}`; output = i.error?.message; break;
       case 'dynamicToolCall': text = 'Tool  ' + i.tool; break;
       case 'subAgentActivity':
-        return tool('$agent:' + i.agentThreadId, { text: 'Agent  ' + i.agentPath,
+        if (!i.agentThreadId) return;
+        if (i.kind === 'completed' || i.kind === 'interrupted') {
+          for (const [rpc, q] of questions) if (q.thread === i.agentThreadId) resolved(rpc);
+        }
+        const agentPath = limit(i.agentPath || i.agentThreadId, 200);
+        return tool('$agent:' + i.agentThreadId, { text: 'Agent  ' + agentPath, agentPath,
           status: i.kind === 'completed' ? 'completed' : i.kind === 'interrupted' ? 'stopped' : 'running' });
       case 'collabAgentToolCall':
         text = 'Agent  ' + [i.tool, i.prompt].filter(Boolean).join(' · ');
@@ -239,10 +318,18 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
     if (event !== 'tool_call' && event !== 'tool_call_update') return;
     const key = u.toolCallId, prev = calls.get(key);
     const name = { read: 'Read', edit: 'Edit', delete: 'Edit', move: 'Edit', execute: 'Bash', search: 'Grep', fetch: 'WebFetch', think: 'Plan' }[u.kind] ?? prev?.text.split(' ')[0] ?? 'Tool';
-    const content = u.content ?? [], edits = content.filter((c) => c.type === 'diff' && c.path).map((c) => textEdit(c.path, c.oldText, c.newText));
+    const content = u.content ?? [], edits = acpEdits(content);
+    const done = ['completed', 'failed'].includes(u.status);
+    if (done) editLocations.delete(key);
+    else {
+      // ACP can update kind, locations and content separately, then ask with just the tool ID.
+      if (name === 'Edit' || edits.length || name === 'Tool' && u.locations?.length || editLocations.has(key))
+        editLocations.set(key, u.locations ?? editLocations.get(key) ?? []);
+      if (u.content != null && !edits.length) changes.delete(key);
+    }
     const output = name === 'Bash' || u.status === 'failed' ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
     tool(key, { text: limit(u.title || !prev ? name + '  ' + (u.title ?? '') : prev.text, 512),
-      status: ['completed', 'failed'].includes(u.status) ? u.status : 'running', ...(output && { output: limit(output) }) }, edits);
+      status: done ? u.status : 'running', ...(output && { output: limit(output) }) }, edits);
   }
   function receive(message) {
     const { id: rpc, method, params: p, result, error } = message;
@@ -268,6 +355,14 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       }
       if (u.sessionUpdate === 'config_option_update') model = u.configOptions.find((o) => o.category === 'model')?.currentValue ?? model;
       if (u.sessionUpdate === 'usage_update' && u.size > 0) ctx = Math.round(100 * u.used / u.size);
+    }
+    // Only a child explicitly announced in this turn may ask. Its messages never join the parent transcript.
+    if (!gem && started && p?.threadId && p.threadId !== id) {
+      const child = calls.get('$agent:' + p.threadId);
+      if (child?.agentPath && child.status === 'running') {
+        if (rpc != null) return ask(rpc, p, method, child);
+        if (method === 'serverRequest/resolved' && questions.get(p.requestId)?.thread === p.threadId) return resolved(p.requestId);
+      }
     }
     if (!started || !id || (gem ? p?.sessionId : p?.threadId) !== id || !gem && turn && (p.turnId ?? p.turn?.id ?? turn) !== turn) {
       if (rpc != null) write({ id: rpc, error: { code: -32600, message: 'Inactive session' } });
@@ -308,7 +403,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
     try {
       while ((end = output.indexOf('\n', start)) >= 0) {
         const line = output.slice(start, end).trim(); start = end + 1;
-        if (line) receive(JSON.parse(line));
+        if (line.startsWith('{')) receive(JSON.parse(line)); // ignore CLI update banners outside the JSON stream
       }
       output = output.slice(start);
       if (output.length > 16 << 20) close();
@@ -326,7 +421,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       id = session?.sessionId ?? resume;
       model = session?.configOptions?.find((o) => o.category === 'model')?.currentValue;
     } else {
-      await request('initialize', { clientInfo });
+      await request('initialize', { clientInfo, capabilities: { experimentalApi: true } });
       write({ method: 'initialized', params: {} });
       const r = await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...(resume && { threadId: resume, excludeTurns: true }) });
       id = r.thread.id;
@@ -348,17 +443,23 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
         queue.push({ text, at: Date.now() });
         emit({ ...state(), items: [], queue });
       } else {
-        if (!turn) throw new Error('对话正在启动，请稍后再试');
-        await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] });
-        record({ role: 'user', text });
+        if (!turn || steering) throw new Error('正在处理上一条消息，请稍后再试');
+        const asked = followUp;
+        steering = active;
+        try {
+          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] });
+          if (token !== active) return;
+          if (asked === followUp) followUp = null;
+          record({ role: 'user', text });
+        } finally { if (steering === active) steering = null; }
       }
       return;
     }
     // Reconnect replays the saved prefix and this live tail once. A page already connected keeps its own older items.
-    if (clipped || items.length > 500 || bytes > 1 << 20) {
-      const end = historyEnd(id);
-      if (end > before) { before = end; items.length = 0; bytes = 0; clipped = false; }
-    }
+    if (lastTurn && (clipped || items.length > 500 || bytes > 1 << 20)) try {
+      const end = savedThrough(id, before, lastTurn, sent - saved);
+      if (end > before) { before = end; saved = sent; items.length = 0; bytes = 0; clipped = false; }
+    } catch {} // a temporarily locked history database must not drop the tail or block a send
     const key = token = randomUUID();
     started = Date.now(); sent++; title ||= limit(text.split('\n')[0], 100);
     record({ role: 'user', text });
@@ -375,6 +476,21 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
       }
     } catch (e) { if (token === key) finish('failed', e.message); throw e; }
   }
+  // On Windows turn/interrupt can leave the foreground command running in a background terminal.
+  // Never clean the entire thread: earlier turns may have started servers the user wants to keep.
+  async function stopCommands(running) {
+    let cursor;
+    do {
+      const page = await request('thread/backgroundTerminals/list', { threadId: id, cursor }, 3000);
+      for (const { itemId, processId } of page.data) {
+        if (!processId || running.get(itemId) !== processId) continue;
+        const result = await request('thread/backgroundTerminals/terminate', { threadId: id, processId }, 3000);
+        if (!result.terminated) throw new Error('命令退出状态未知');
+        running.delete(itemId);
+      }
+      cursor = page.nextCursor;
+    } while (cursor && running.size);
+  }
   async function stop(key) {
     if (!started || stopping) return;
     if (key !== token) throw new Error('对话已进入下一轮，请重试');
@@ -385,8 +501,19 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd }) {
         write({ method: 'session/cancel', params: { sessionId: id } });
         for (const rpc of questions.keys()) write({ id: rpc, result: { outcome: { outcome: 'cancelled' } } });
         questions.clear(); publish();
-      } else await request('turn/interrupt', { threadId: id, turnId: turn });
+      } else {
+        const running = new Map(processes);
+        draining = {}; // turn/completed may arrive before the interrupt response
+        await request('turn/interrupt', { threadId: id, turnId: turn });
+        if (running.size) try { await stopCommands(running); }
+        catch { if (!closed) record({ role: 'note', text: '无法确认命令是否已退出，请检查后台进程。' }); }
+      }
     } catch (e) { stopping = false; publish(); throw e; }
+    finally {
+      const done = draining?.done;
+      draining = null;
+      if (done) finish(done.status, done.error?.message);
+    }
   }
   function snapshot() {
     const tail = items.slice();

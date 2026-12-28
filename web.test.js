@@ -754,8 +754,13 @@ const press = async (key, shift = false) => {
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.tool').length, !!findAgent('.tool pre b'), findAgent('.tool pre').textContent.includes('<b>123</b>'), findAgent('.tools').dataset.status, findAgent('.patch .minus').textContent]"),
       [2, false, true, 'failed', '-const posts = data;']);
     const ask = { key: 'q1', title: '允许执行命令？', detail: 'npm test <img src=x onerror=alert(1)>', options: [{ label: '允许一次', value: 'ok', allow: true }, { label: '拒绝', value: 'no' }] };
+    if (gem) {
+      ask.title = '修改文件';
+      ask.detail = 'src/PostList.tsx\n-const posts = data;\n+const posts = sortByDate(data);\n<img src=x onerror=alert(1)>';
+    }
     frame({ ask, items: [{ role: 'chunk', text: '测试' }] });
     await until("ha.live === 'ask' && !!findAgent('[data-decision]')");
+    assert.equal(await evaluate("findAgent('.ask pre').textContent"), ask.detail);
     assert.deepEqual(await evaluate("[findAgent('.chunk').textContent, !!findAgent('.ask img'), findAgent('.patch').open, findAgent('.msgs').scrollWidth <= findAgent('.msgs').clientWidth + 1]"), ['在检查测试', false, true, true]);
     await evaluate("findAgent('[data-decision]').click()");
     for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'q1'; i++) await new Promise((r) => setTimeout(r, 50));
@@ -769,6 +774,15 @@ const press = async (key, shift = false) => {
     await evaluate("findAgent('[data-submit]').click()");
     for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'q2'; i++) await new Promise((r) => setTimeout(r, 50));
     assert.deepEqual(chatPosts.at(-1).value, ['从新到旧', '按发布日期']);
+    if (!gem) {
+      const asyncQuestion = { key: 'async', title: 'GPT 需要你补充信息', questions: [{ text: '先做哪个？', other: true, options: [{ label: '甲' }, { label: '乙' }] }] };
+      frame({ ask: asyncQuestion });
+      await until(`ha.live === 'ask' && !!findAgent('[data-choice="1"]')`);
+      assert.equal(await evaluate("findAgent('.live').textContent.includes('正在回复')"), false);
+      await evaluate(`findAgent('[data-choice="1"]').click(); findAgent('[data-submit]').click()`);
+      for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'async'; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(chatPosts.at(-1), { op: 'answer', id: 'thread', key: 'native', question: 'async', value: ['乙'] });
+    }
     frame({ ask: null });
     await until("!findAgent('.ask') && findAgent('.go').dataset.m === 'stop'");
     await evaluate("findAgent('.go').click()");

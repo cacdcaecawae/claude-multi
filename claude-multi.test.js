@@ -824,6 +824,10 @@ if (SESSION0) {
   item(8, 'userMessage', { content: [{ type: 'text', text: '再加个测试' }] }, 2000);
   item(9, 'agentMessage', { text: '写好了', phase: 'final_answer' }, 2001, null); // still being written
   h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?)').run('t1', 'u2', 8, null, 'inProgress', null);
+  const { agentSavedThrough } = require('./claude-multi');
+  assert.equal(agentSavedThrough(home, 't1', 0, 'u1', 1), 8);
+  assert.equal(agentSavedThrough(home, 't1', 0, 'u2', 2), 0); // u1 saved, u2 not fully written
+  assert.equal(agentSavedThrough(home, 't1', 8, 'u1', 1), 0);
   const list = listGpt({ gpt: [{ home }] });
   assert.deepEqual(list.map((s) => [s.id, s.cwd, s.title, s.prompt, s.gpt, s.acct]), [['t1', work, '修复登录', '再加个测试', true, 0]]);
   const roles = (r) => r.items.map((m) => `${m.role}:${m.text}`);
@@ -1019,6 +1023,22 @@ if (SESSION0) {
   const noFetch = 'data:text/javascript,globalThis.fetch=()=>Promise.reject(new Error("no service in tests"))';
   const cli = (...x) => spawnSync(process.execPath, ['--import', noFetch, path.join(__dirname, 'claude-multi.js'), ...x], { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' }).stdout.trim();
   assert.deepEqual(JSON.parse(cli('sessions', '--json', '--all')).filter((s) => s.gem).map((s) => [s.id, s.title, s.who, s.cwd]), [[id, '修复登录', 'A1', work]]);
+  // ACP does not write the terminal's cli-*.log. The island and CLI must still see its live owner.
+  const owners = path.join(root, '.claude-multi', 'web-terms.json');
+  const mark = (extra) => fs.writeFileSync(owners, JSON.stringify([process.pid,
+    { gem: id, owner: process.pid, pid: process.pid, accountId: 'gemini-1', cwd: work, ...extra }]));
+  const listed = () => JSON.parse(cli('sessions', '--json', '--all')).find((s) => s.id === id);
+  mark({ wait: true });
+  const waiting = listed();
+  assert.deepEqual([waiting.pid, waiting.web, waiting.wait, waiting.busy], [process.pid, true, true, false]);
+  assert.match(cli('resume', id), /正在运行/);
+  assert.match(cli('delete', id), /正在运行/);
+  assert.ok(fs.existsSync(path.join(a, 'brain', id)));
+  mark({ busy: true });
+  assert.equal(listed().busy, true);
+  mark({ owner: 2147483647 });
+  assert.equal(listed().pid, null);
+  fs.unlinkSync(owners);
   const withoutSqlite = (...args) => spawnSync(process.execPath, ['--no-experimental-sqlite', '--import', noFetch, require.resolve('./claude-multi'), ...args],
     { env: { ...process.env, USERPROFILE: root, HOME: root }, encoding: 'utf8' });
   const missing = withoutSqlite('sessions', '--json', '--all');
@@ -1661,6 +1681,33 @@ if (SESSION0) {
   pid = 22; await chatNew('project', 'task', 1, { id: 1, n: 1 });
   assert.equal(binding, 'B'); assert.deepEqual(written, ['B', 'B']);
 
+  // A structured worker can report while /api/agent is still responding. Only a successful send binds it.
+  for (const kind of ['gpt', 'gem']) for (const fail of [false, true]) {
+    const { ticketOp, stageOf } = require('./claude-multi'), all = [], op = (b) => ticketOp(all, b);
+    const ticket = op({ op: 'new', name: 'test', ask: 'check' });
+    const say = vm.runInNewContext(fn(js, 'chatSay') + ';chatSay;', {
+      findChat: () => ({ id: 'worker', [kind]: true, title: 'existing' }), blog() {}, console: { log() {} },
+      webPost: async (url, b) => {
+        if (url === '/api/open') return { key: 'web', kind: 'agent' };
+        if (url === '/api/agent') {
+          op({ ...b.give, op: 'reserve', conv: b.id });
+          if (fail) throw Error('send failed');
+          op({ op: 'report', id: '1-1', k: 'ask', text: 'ready?' });
+          return;
+        }
+        assert.equal(url, '/api/ticket');
+        return op(b);
+      }
+    });
+    const sent = say('worker', 'check', { id: 1, n: 1, title: 'existing' });
+    if (fail) { await assert.rejects(sent, /send failed/); assert.equal(stageOf(ticket)[0], '待核实'); }
+    else {
+      await sent;
+      assert.deepEqual([ticket.conv, ticket.n, ticket.sending], ['worker', 1, undefined]);
+      assert.deepEqual(ticket.ev.map((e) => e.k), ['give', 'ask']);
+    }
+  }
+
   // Existing streams lose access on key rotation, and the close handler releases the client and heartbeat.
   let secret = 'old', beat, close, destroyed = 0, cleared = false, pings = 0;
   const sse = { write() { pings++; } }, terminal = { kind: 'pty', clients: new Set([sse]) };
@@ -1857,6 +1904,14 @@ if (SESSION0) {
     }
     terms.delete('west'); svc.saveTerms(); svc.saveRun();
     assert.deepEqual(saved, { terms: ['east:-808'], run: ['east'] });
+    const agent = { sent: 1, state: () => ({ busy: true, ask: { key: 'private' } }) };
+    ctx.process = { pid: 3 };
+    terms.set('acp', { kind: 'agent', agent, pid: 5, gem: { id: 's', since: 100 }, accountId: 'g1', cwd: 'work' });
+    svc.saveTerms();
+    assert.deepEqual(saved.terms, ['east:-808', 5, { gem: 's', pid: 5, owner: 3, accountId: 'g1', cwd: 'work', at: 100, busy: false, wait: true }]);
+    terms.get('acp').gone = true;
+    svc.saveTerms();
+    assert.deepEqual(saved.terms, ['east:-808']);
     assert.equal(svc.where(list[0]), undefined);
     terms.get('east').file = undefined; terms.get('east').pid = 0; // connected before the first PID
     assert.equal(svc.recordOf(new URLSearchParams({ key: 'east', id: 'west' })).file, undefined);
@@ -2887,6 +2942,11 @@ if (process.platform === 'win32') {
   const tail = [['user', '再跑一遍'], ['claude', '在跑'], ['tool', 'Bash  npm test']];
   assert.deepEqual(hd('c-new', { live: true }), [['user', '加一个测试\n第二行'], ['tool', 'Bash  npm test'], ['tool', 'Bash  npm run dev'], ['claude', '测试加好了'], ['done', '9000'], ...tail]);
   assert.deepEqual([gemHistory('c-new', { live: true }).end, gemHistory('c-new').end, hd('c-new', { from: 6, live: true })], [9, 9, tail]);
+  const { agentSavedThrough } = require('./claude-multi');
+  assert.equal(agentSavedThrough(null, 'c-new', 0, true, 2), 0); // still executing the last tool
+  assert.equal(agentSavedThrough(null, 'c-old', 0, true, 3), 0); // one reply behind
+  assert.equal(agentSavedThrough(null, 'c-old', 0, true, 2), 7);
+  assert.equal(agentSavedThrough(null, 'c-old', 3, true, 1), 7);
   assert.deepEqual(hd('c-new').slice(-1), [['done', '1000']]); // cut short (no agy on it any more): its end too
   assert.deepEqual(hd('c-old'), [['user', '把登录改好'], ['claude', '改一半'], ['tool', 'Edit  /p/a.js'], ['edit', '/p/a.js'], ['done', '10000'],
     ['user', '算了'], ['tool', 'Edit  /p/b.js'], ['edit', '/p/b.js'], ['claude', '写好了'], ['done', '15000']]);
