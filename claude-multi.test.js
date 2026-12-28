@@ -421,6 +421,14 @@ if (SESSION0) {
     res({ type: 'text', file: { filePath: 'C:\\p\\notes.md', content: '"structuredPatch": [] is what Edit leaves' } }),
   ].map((x) => JSON.stringify(x)).join('\n') + '\n');
   assert.deepEqual(history(f).items.filter((m) => m.role === 'edit').map(({ text, add, del }) => `${text} +${add} -${del}`), ['C:\\p\\a.js +2 -1', 'C:\\p\\new.md +2 -0']);
+  assert.deepEqual(history(f).items.filter((m) => m.role === 'edit').map((m) => m.patch), ['@@ -1 +1 @@\n a\n-b\n+B\n+C\n d', '+x\n+y']);
+  fs.writeFileSync(f, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id: 'x', input: { description: '检查', command: 'npm test' } }] } }) + '\n');
+  const before = history(f);
+  fs.appendFileSync(f, JSON.stringify(res({ stdout: 'test', stderr: 'failed' }, { message: { content: [{ type: 'tool_result', tool_use_id: 'x', is_error: true, content: 'hidden' }] } })) + '\n');
+  const full = history(f), delta = history(f, { from: before.end });
+  assert.deepEqual(full.items.map((m) => [m.call, m.status, m.script, m.output]), [['x', 'failed', 'npm test', 'test\nfailed']]);
+  assert.deepEqual(delta.items.map((m) => [m.role, m.call, m.status]), [['result', 'x', 'failed']]);
+  assert.doesNotMatch(JSON.stringify(delta.items), /hidden/);
   fs.rmSync(f);
   // Codex's: an update's diff (its lines after @@), a new file's whole text, a deleted one's
   assert.deepEqual(codexEdit({ path: 'a.py', kind: { type: 'update' }, diff: '@@ -1,3 +1,3 @@\n a\n-b\n+c\n+d\n' }), { text: 'a.py', add: 2, del: 1 });
@@ -809,7 +817,7 @@ if (SESSION0) {
   item(1, 'userMessage', { content: [{ type: 'text', text: '帮我修登录' }, { type: 'localImage', path: 'x.png' }] }, 1000);
   item(2, 'reasoning', { summary: [] }, 1001);
   item(3, 'agentMessage', { text: '我先看看', phase: 'commentary' }, 1002);
-  item(4, 'commandExecution', { command: 'npm test\nmore' }, 1003);
+  item(4, 'commandExecution', { command: 'npm test\nmore', exitCode: 1, status: 'failed', aggregatedOutput: 'failed\n' }, 1003);
   item(5, 'fileChange', { changes: [{ path: 'a.js', diff: '+1' }, { path: 'b.js' }] }, 1004);
   item(6, 'agentMessage', { text: '修好了', phase: 'final_answer' }, 1005);
   h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?)').run('t1', 'u1', 1, 7, 'completed', 61000);
@@ -821,12 +829,15 @@ if (SESSION0) {
   const roles = (r) => r.items.map((m) => `${m.role}:${m.text}`);
   assert.equal(roles(gptHistory(home, 't1')).at(-1), 'claude:写好了');           // not running: an unfinished one as it is
   let r = gptHistory(home, 't1', { live: true });
+  assert.deepEqual([r.items[2].status, r.items[2].code, r.items[2].output], ['failed', 1, 'failed\n']);
   assert.deepEqual(roles(r), ['user:帮我修登录\n🖼 1 张图片', 'claude:我先看看', 'tool:Bash  npm test', 'tool:Edit  a.js, b.js', 'claude:修好了', 'done:61000', 'user:再加个测试']);
   assert.deepEqual([r.start, r.end], [0, 9]);                                     // its beginning; on from the reply still written
   assert.deepEqual(gptHistory(home, 't1', { from: 9, live: true }).items, []);                // still being written: nothing yet
   h.prepare('update thread_items set completed_at_ms = 2002 where rollout_ordinal = 9').run();
-  h.prepare("update thread_turns set status = 'completed', rollout_end_ordinal = 10, duration_ms = 3000 where rollout_ordinal = 8").run();
+  h.prepare("update thread_turns set status = 'interrupted', rollout_end_ordinal = 10, duration_ms = 3000 where rollout_ordinal = 8").run();
   r = gptHistory(home, 't1', { from: 9, live: true });
+  assert.equal(r.items.at(-1).status, 'interrupted');
+  h.prepare("update thread_turns set status = 'completed' where rollout_ordinal = 8").run();
   assert.deepEqual([roles(r), r.end], [['claude:写好了', 'done:3000'], 11]);
   r = gptHistory(home, 't1', { keep: 3 });                                        // the newest, back to a message of yours
   assert.deepEqual([roles(r), r.start], [['user:再加个测试', 'claude:写好了', 'done:3000'], 8]);
@@ -1780,13 +1791,18 @@ if (SESSION0) {
     assert.equal(await ctx.switchWindow(s, dest.id, true), 'tab');
 
     // A log failure after spawn must not roll back the copy under the new terminal.
-    Object.assign(ctx, { ptys: 0, terms: new Map(), require, claudeExe: 'stub', projectFolder: () => 'project',
+    Object.assign(ctx, { ptys: 0, terms: new Map(), require, __filename, claudeExe: 'stub', projectFolder: () => 'project',
       shareMemory() {}, shareMcp() {}, shareTrust() {}, unDoze() {}, log() { throw Error('log busy'); },
       pty: { spawn: () => ({ pid: 64, onExit() {}, onData() {} }) } });
     ctx.console.warn = () => {};
-    vm.runInContext([fn(js, 'copyTo'), fn(js, 'logSession', '  '), fn(js, 'startPty', '  ')].join('\n'), ctx);
+    vm.runInContext([fn(js, 'copyTo'), fn(js, 'logSession', '  '), fn(js, 'activityHooks'), fn(js, 'startPty', '  ')].join('\n'), ctx);
     const active = await ctx.resumePty(s, dest, 80, 25);
     assert.equal(ctx.terms.get(active.key).pid, 64);
+    const hooks = JSON.parse(ctx.activityHooks(active.key)).hooks;
+    for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure']) {
+      assert.equal(hooks[event][0].hooks[0].async, true);
+      assert.ok(hooks[event][0].hooks[0].command.endsWith(' activity ' + active.key));
+    }
     assert.equal(fs.readFileSync(target, 'utf8'), 'current');
     assert.equal(fs.readFileSync(child(target), 'utf8'), 'current');
   }
@@ -1968,12 +1984,28 @@ if (SESSION0) {
   let turn = { status: 'inProgress', started: Date.now(), ask: 'q1' };
   const sctx = { bindGpt: () => {}, gptCache: null, gptAt: 0, gptAsked: new Map(), load: () => ({}), gptLive: () => [], gptTurn: () => turn, path,
     listGpt: () => [{ id: 'T2', home: 'h', cwd: path.join('C:', 'work', 'paper'), title: '问我', pid: 9 }], dropNote: (n, pid) => gnotes.push([n.kind, n.id, n.title, n.project, n.gpt, pid]) };
-  const gptSessions = vm.runInNewContext(part(js, '  const gptSessions = () => {', '\n  // A GPT one here on a question') + '\ngptSessions;', sctx);
+  const gptSessions = vm.runInNewContext(fn(js, 'agentSessions', '  ') + '\n' + part(js, '  const gptSessions = () => {', '\n  // A GPT one here on a question') + '\ngptSessions;', sctx);
   const look = () => { sctx.gptCache = null; const s = gptSessions()[0]; return [s.busy, !!s.wait]; };
   gnotes.length = 0;
   assert.deepEqual([look(), look(), gnotes], [[false, true], [false, true], [['ask', 'T2', '问我', 'paper', true, 9]]]);
   turn = { ...turn, ask: null }; assert.deepEqual([look(), gnotes.length], [[true, false], 1]);
   turn = { ...turn, ask: 'q2' }; assert.deepEqual([look(), gnotes.length], [[false, true], 2]);
+  const native = { key: 'chat', pid: 10, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
+  sctx.gptLive = () => [native];
+  assert.deepEqual(look(), [true, false]);
+  native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
+  assert.deepEqual(look(), [false, true]);
+  const agentApi = vm.runInNewContext(api('agent', 'input'), { terms: new Map([['chat', native]]), doing: new Map() });
+  const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };
+  await assert.rejects(agentApi(null, op), /处理/);
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先停止/);
+  await assert.rejects(agentApi(null, { ...op, id: 'wrong' }), /已变化/);
+  await assert.rejects(agentApi(null, { ...op, op: 'answer', by: 'butler' }), /用户正在操作/);
+  await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /用户正在操作/);
+  native.agent.state = () => ({ id: 'T2' });
+  native.agent.send = (text) => { native.text = text; };
+  await agentApi(null, op);
+  assert.equal(native.text, 'hi');
   for (const codex of [true, false]) {
     const stdin = new Writable({ write(chunk, encoding, done) { process.nextTick(() => done(Error('EPIPE'))); } });
     stdin.on('error', () => {});
@@ -2009,6 +2041,7 @@ if (SESSION0) {
       let drawLive = () => { menuNow = question; };
       const imagesShown = () => 0;
     `);
+    run(part(page, '  let agent =', '\n  let view ='));
     run(part(page, '  const draftKey =', '\n  if (c.id) try'));
     run(part(page, '  const input = (data)', '\n  function claim'));
     run(part(page, '  const cantSend =', '\n  // One message'));
@@ -2017,6 +2050,11 @@ if (SESSION0) {
     return { run, store };
   };
   let h = harness();
+  h.run("kind='agent'; agent={ token:'t' }; c.gpt=true; line.value='draft'; post=async (url,b)=>writes.push([url,b.op,b.text,b.token].join('|'));");
+  assert.equal(await h.run("c.say('follow up')"), true);
+  assert.equal(h.run("writes.join()"), '/api/agent|send|follow up|t');
+  assert.equal(h.run('line.value'), 'draft');
+  h = harness();
   h.run("line.value='draft'; atts=[{file:true,name:'keep'}]; busyNow=true;");
   assert.equal(await h.run("c.say('task')"), true);
   assert.equal(h.run('line.value'), 'draft'); assert.equal(h.run('atts[0].name'), 'keep');
@@ -2431,6 +2469,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   ]) assert.equal(dozable(x, j, sh, now), false, why);
   // a GPT or Gemini one (no session file): by what it last showed
   assert.deepEqual([dozable(t({ dir: undefined }), null, none, now), dozable(t({ dir: undefined, outAt: now - H / 2 }), null, none, now)], [true, false]);
+  for (const busy of [false, true]) assert.equal(dozable(t({ dir: undefined, kind: 'agent', agent: { state: () => ({ busy }) } }), null, none, now), !busy);
   // Win32_Process's "<parent> <name>" and ps's "<ppid> <path>": the shells' parents, not MCP's cmd or node
   assert.deepEqual([...shellsIn('  4 System\r\n 54336 bash.exe\r\n 54336 cmd.exe\r\n 811 powershell.exe\r\n 812 pwsh.exe\r\n 9 node.exe\r\n 10 bashful.exe\r\n')], [54336, 811, 812]);
   assert.deepEqual([...shellsIn('  501 /bin/zsh\n  502 -zsh\n  503 /bin/sh\n  504 /usr/bin/ssh\n')], [501, 503]);
@@ -2855,6 +2894,9 @@ if (process.platform === 'win32') {
   const k3 = gemHistory('c-old', { keep: 3 }); // the newest piece from your last message, the end of the turn it cut short with it; the rest before
   assert.deepEqual([k3.start, k3.items.map((m) => m.role), hd('c-old', { end: k3.start }).map((m) => m[0])], [3, ['done', 'user', 'tool', 'edit', 'claude', 'done'], ['user', 'claude', 'tool', 'edit']]);
   assert.deepEqual(hd('c-gone'), [['user', 'gone'], ['note', '出错了：quota'], ['done', '1000']]);
+  assert.equal(gemHistory('c-gone').items.at(-1).status, 'failed');
+  assert.equal(gemHistory('c-old').items.find((m) => m.role === 'edit').patch, '-a\n-b\n+c');
+  assert.equal(gemHistory('c-old', { from: 2 }).items[0].role, 'result');
   // what the list and the notes have of one: your last message's time, the error its turn stopped on
   assert.deepEqual([gemSum('c-gone').err, gemSum('c-gone').going, gemSum('c-new').said, gemSum('c-new').err], ['quota', null, Date.parse('2026-11-20T10:05:00Z'), null]);
   // a background task of its own over (agy goes on by itself): a line, as a Claude one's; its other system messages not
