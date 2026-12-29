@@ -301,11 +301,68 @@ test('steer acknowledgement and turn completion in the same read retain the mess
     const steering = a.send('extra', a.state().token);
     const frames = [{ id: sent.at(-1).id, result: {} }, { method: 'turn/completed', params: { threadId: 'session-1', turn: { id: 'turn-1', status: 'completed' } } }];
     proc.stdout.write((late ? frames.reverse() : frames).map((m) => JSON.stringify(m)).join('\n') + '\n');
-    if (late) await assert.rejects(steering, /核实/);
+    if (late) await assert.rejects(steering, { message: /核实/, uncertain: true });
     else {
       await steering;
       assert.deepEqual(a.snapshot().items.map((m) => m.role === 'user' ? m.text : m.role), ['work', 'extra', 'done']);
     }
+  }
+});
+
+test('Codex binds a start response before processing stale approvals or completion in the same read', async (t) => {
+  const { a, id, proc, sent, tell } = fixture(t);
+  await a.ready;
+  const sending = a.send('new work');
+  const old = { threadId: id, turnId: 'old' };
+  proc.stdout.write([
+    { method: 'item/commandExecution/requestApproval', id: 80, params: { ...old, command: 'late' } },
+    { id: sent.at(-1).id, result: { turn: { id: 'turn-1' } } },
+    { method: 'item/commandExecution/requestApproval', id: 81, params: { ...old, command: 'echo old' } },
+    { method: 'turn/completed', params: { ...old, turn: { id: 'old', status: 'completed' } } },
+  ].map((m) => JSON.stringify(m)).join('\n') + '\n');
+  await sending;
+  assert.equal(sent.find((m) => m.id === 80)?.error?.code, -32600);
+  assert.equal(sent.find((m) => m.id === 81)?.error?.code, -32600);
+  assert.equal(a.state().busy, true);
+  tell('item/completed', { item: { type: 'agentMessage', text: 'new answer' } });
+  assert.equal(a.snapshot().items.at(-1).text, 'new answer');
+});
+
+test('a rejected prompt cannot end a Codex goal already announced while awaiting the ACK', async (t) => {
+  const { a, sent, put, tell } = fixture(t);
+  await a.ready;
+  const sending = a.send('new work'), id = sent.at(-1).id, turnId = 'goal';
+  tell('turn/started', { turnId, turn: { id: turnId } });
+  tell('item/commandExecution/requestApproval', { turnId, command: 'echo goal' }, 81);
+  const question = a.state().ask.key;
+  put({ id, error: { code: -32602, message: 'already running' } });
+  await assert.rejects(sending, (e) => e.uncertain);
+  assert.equal(a.state().busy, true);
+  a.answer(question, 'decline');
+  assert.equal(sent.at(-1).id, 81);
+  tell('turn/completed', { turnId, turn: { id: turnId, status: 'completed' } });
+  assert.equal(a.state().busy, false);
+});
+
+test('an error response immediately followed by an autonomous turn cannot clear its permission', async (t) => {
+  for (const gem of [true, false]) {
+    const { a, sent, put, tell } = fixture(t, gem);
+    await a.ready;
+    const sending = a.send('first');
+    put({ id: sent.at(-1).id, error: { code: -32602, message: 'first failed' } });
+    if (gem) {
+      tell('session/request_permission', { toolCall: { toolCallId: 't', kind: 'execute', rawInput: { CommandLine: 'echo new' } },
+        options: [{ optionId: 'no', name: 'no', kind: 'reject_once' }] }, 82);
+      await sending;
+    } else {
+      tell('turn/started', { turnId: 'auto', turn: { id: 'auto' } });
+      tell('item/commandExecution/requestApproval', { turnId: 'auto', command: 'echo new' }, 82);
+      await assert.rejects(sending, /first failed/);
+    }
+    assert.equal(a.state().busy, true);
+    assert.match(a.state().ask.detail, /echo new/);
+    a.answer(a.state().ask.key, gem ? 'no' : 'decline');
+    assert.equal(sent.at(-1).id, 82);
   }
 });
 
@@ -423,6 +480,38 @@ test('ACP uses the complete patch, resolves equivalent targets and blocks undisc
   assert.equal(a.snapshot().items.at(-1).output, 'ECHOED');
 });
 
+test('ACP approvals follow current arguments and stale buttons cannot authorize a changed command', async (t) => {
+  const { a, tell, update, sent } = fixture(t, true);
+  await a.ready; await a.send('test');
+  const toolCallId = 'tool', args = { CommandLine: 'echo old' };
+  const options = ['allow_once', 'reject_once'].map((kind) => ({ kind, optionId: kind, name: kind }));
+  update('tool_call', { toolCallId, kind: 'execute', rawInput: args, args });
+  tell('session/request_permission', { toolCall: { toolCallId, args: { CommandLine: 'echo new' } }, options }, 42);
+  const card = a.state().ask;
+  assert.match(card.detail, /echo new/);
+  assert.doesNotMatch(card.detail, /echo old/);
+  update('tool_call_update', { toolCallId, status: 'pending' });
+  assert.equal(a.state().ask.key, card.key);
+  update('tool_call_update', { toolCallId, rawInput: { CommandLine: 'echo changed' } });
+  assert.throws(() => a.answer(card.key, 'allow_once'));
+  assert.ok(!a.state().ask.options.some((o) => o.allow));
+  a.answer(a.state().ask.key, 'reject_once');
+  tell('session/request_permission', { toolCall: { toolCallId, args, rawInput: { CommandLine: 'different' } }, options }, 43);
+  assert.throws(() => a.answer(a.state().ask.key, 'allow_once'));
+  update('tool_call_update', { toolCallId, status: 'failed' });
+  assert.equal(sent.at(-1).result.outcome.outcome, 'cancelled');
+  assert.ok(!a.state().ask);
+  const again = { toolCallId: 'retry', kind: 'execute', args };
+  tell('session/request_permission', { toolCall: again, options }, 44);
+  const first = a.state().ask.key;
+  tell('session/request_permission', { toolCall: { ...again, args: { CommandLine: 'echo newer' } }, options }, 45);
+  assert.throws(() => a.answer(first, 'allow_once'));
+  a.answer(a.state().ask.key, 'reject_once');
+  assert.match(a.state().ask.detail, /echo newer/);
+  a.answer(a.state().ask.key, 'allow_once');
+  assert.equal(sent.at(-1).id, 45);
+});
+
 test('ACP retains edit scope across partial updates and rejects a diff for the previous target', async (t) => {
   const { a, tell, update } = fixture(t, true);
   await a.ready; await a.send('edit');
@@ -490,6 +579,51 @@ test('ACP wakes after prompt completion, keeps approvals live and can cancel wit
   assert.deepEqual(sent.at(-1), { jsonrpc: '2.0', id: 11, result: { outcome: { outcome: 'cancelled' } } });
   assert.equal(a.state().busy, false);
   assert.ok(a.snapshot().items.at(-1).stopped);
+});
+
+test('late tool output cannot reopen a completed ACP tool or block a queued follow-up', async (t) => {
+  const { a, sent, update } = fixture(t, true);
+  await a.ready;
+  const toolCallId = 'cmd';
+  update('tool_call', { toolCallId, kind: 'execute', title: 'echo', status: 'in_progress' });
+  await a.send('next', a.state().token);
+  update('tool_call_update', { toolCallId, status: 'completed' });
+  update('tool_call_update', { toolCallId, content: [{ type: 'content', content: { type: 'text', text: 'late' } }] });
+  update('agent_message_chunk', { content: { type: 'text', text: 'done' } });
+  update('usage_update', { size: 100, used: 4 });
+  await sleep(600);
+  assert.equal(sent.at(-1).method, 'session/prompt');
+  assert.equal(sent.at(-1).params.prompt[0].text, 'next');
+  const rows = a.snapshot().items.filter((m) => m.role === 'tool');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'completed');
+  assert.equal(rows[0].output, 'late');
+});
+
+test('late ACP output for a tool evicted from a long turn cannot revive its row', async (t) => {
+  const { a, update, events } = fixture(t, true);
+  await a.ready; await a.send('start');
+  for (let i = 0; i < 1001; i++) update('tool_call', { toolCallId: String(i), kind: 'execute', status: 'completed' });
+  assert.ok(a.snapshot().items.length < 1000);
+  const n = events.length;
+  update('tool_call_update', { toolCallId: '0', content: [{ type: 'content', content: { type: 'text', text: 'late' } }] });
+  assert.equal(events.length, n);
+});
+
+test('an ACP wake may launch another daemon without blocking the next prompt', async (t) => {
+  const { a, update, sent } = fixture(t, true);
+  await a.ready;
+  const toolCallId = 'second';
+  update('tool_call', { toolCallId, kind: 'execute', rawInput: { IsDaemon: true, CommandLine: 'probe' }, status: 'in_progress' });
+  update('agent_message_chunk', { content: { type: 'text', text: 'STARTED' } });
+  update('usage_update', { used: 10, size: 80 });
+  await sleep(600);
+  assert.equal(a.state().busy, false);
+  assert.equal(a.snapshot().items[0].status, 'background');
+  await a.send('next');
+  assert.equal(sent.at(-1).method, 'session/prompt');
+  update('tool_call_update', { toolCallId, status: 'completed' });
+  assert.equal(a.snapshot().items[0].status, 'completed');
 });
 
 test('agy daemon completion wakes the session and updates its original tool after an intervening prompt', async (t) => {

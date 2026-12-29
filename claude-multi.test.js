@@ -2260,7 +2260,9 @@ if (SESSION0) {
     run(part(page, '  const draftKey =', '\n  if (c.id) try'));
     run(part(page, '  const input = (data)', '\n  function claim'));
     run(part(page, '  const cantSend =', '\n  // One message'));
-    run(fn(page, 'send', '  ')); run(fn(page, 'resetHist', '  ')); run(fn(page, 'loadHist', '  '));
+    run(fn(page, 'send', '  '));
+    run(part(page, '  const histBody =', '\n  async function loadHist'));
+    run(fn(page, 'loadHist', '  '));
     run(part(page, '  c.say =', '\n  c.close'));
     return { run, store };
   };

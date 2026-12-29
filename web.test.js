@@ -51,7 +51,7 @@ const server = http.createServer((req, res) => {
       const r = JSON.parse(b);
       chatPosts.push(r);
       res.setHeader('content-type', 'application/json');
-      if (r.op === 'send' && failSend) { res.statusCode = 400; return res.end('{"err":"busy"}'); }
+      if (r.op === 'send' && failSend) { res.statusCode = 400; return res.end(JSON.stringify({ err: 'busy', uncertain: failSend === 'unknown' })); }
       res.end(JSON.stringify(r.op === 'terminal' ? { key: 'fixture', kind: 'pty', terminal: true, id: r.id } : {}));
     });
   }
@@ -760,15 +760,27 @@ const press = async (key, shift = false) => {
     if (gem) histFeed.push({ role: 'claude', text: 'new-reply' }); // live tail already on disk
     await evaluate(`(() => {
       const real = window.fetch;
-      window.fetch = (u, o) => u !== '/api/open' ? real(u, o) : new Promise(ok => {
-        window.releaseOpen = () => { window.fetch = real; ok(real(u, o)); };
-      });
+      window.fetch = (u, o) => {
+        if (!${gem} && u.startsWith('/api/history?')) {
+          if (u.includes('&end=1')) return new Promise(ok => {
+            window.releaseOlder = () => ok(Response.json({ start: 0, items: [{ role: 'user', text: '旧消息' }] }));
+          });
+          return Response.json({ start: 1, end: 2, items: [{ role: 'claude', text: '已保存的回复' }] });
+        }
+        return u !== '/api/open' ? real(u, o) : new Promise(ok => {
+          window.releaseOpen = () => { window.fetch = real; ok(real(u, o)); };
+        });
+      };
       window.pre = makeConv({ id: 'thread', acct: 1, gem: ${gem}, gpt: ${!gem} }, 'resume'); addConv(focusG, pre);
     })()`);
     await until("pre.el.querySelector('.hNew')?.textContent.includes('已保存的回复')");
     if (gem) histFeed.pop();
     await evaluate('releaseOpen()');
     await until("pre.el.querySelector('.hOld')?.textContent.includes('已保存的回复') && pre.el.querySelector('.hNew')?.textContent.includes('new-reply')");
+    if (!gem) {
+      await evaluate('releaseOlder()');
+      await until("pre.el.querySelector('.hOld')?.textContent.includes('旧消息')");
+    }
     assert.equal(await evaluate("pre.el.querySelectorAll('.hm.claude').length"), 2);
     await evaluate('closeConv(pre)');
     const user = { role: 'user', text: '按时间排序文章，并跑一下测试' };
@@ -828,6 +840,12 @@ const press = async (key, shift = false) => {
     await evaluate("findAgent('[data-choice]').click(); findAgent('.ask input').value='按发布日期';");
     frame({ ask: more, items: [{ role: 'chunk', text: '。' }] });
     await until("findAgent('.chunk').textContent.endsWith('。')");
+    // A reconnect can advance the saved boundary while the same question is on screen.
+    histFeed.push({ role: 'note', text: '已保存上一轮' });
+    chat = { ...chat, ask: more, before: histFeed.length, items: [user, result, change, { role: 'chunk', text: '重连' }] };
+    await evaluate('ha.sleep(); ha.wake()');
+    await until("findAgent('.chunk')?.textContent === '重连' && findAgent('.hOld').textContent.includes('已保存上一轮')");
+    assert.equal(await evaluate("findAgent('.ask input').value"), '按发布日期');
     await evaluate("findAgent('[data-submit]').click()");
     for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'q2'; i++) await new Promise((r) => setTimeout(r, 50));
     assert.deepEqual(chatPosts.at(-1).value, ['从新到旧', '按发布日期']);
@@ -835,6 +853,7 @@ const press = async (key, shift = false) => {
       const asyncQuestion = { key: 'async', title: 'GPT 需要你补充信息', questions: [{ text: '先做哪个？', other: true, options: [{ label: '甲' }, { label: '乙' }] }] };
       frame({ ask: asyncQuestion });
       await until(`ha.live === 'ask' && !!findAgent('[data-choice="1"]')`);
+      assert.equal(await evaluate("findAgent('.ask input').value"), '');
       assert.equal(await evaluate("findAgent('.live').textContent.includes('正在回复')"), false);
       await evaluate(`findAgent('[data-choice="1"]').click(); findAgent('[data-submit]').click()`);
       for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'async'; i++) await new Promise((r) => setTimeout(r, 50));
@@ -848,7 +867,7 @@ const press = async (key, shift = false) => {
     const tail = [{ role: 'claude', text: '测试未通过，**排序顺序**需要调整。' }, { role: 'done', status: 'interrupted', text: '5400' }];
     frame({ items: tail, busy: false });
     await until("!findAgent('.chunk') && !!findAgent('.took')?.textContent.includes('已停止')");
-    chat = { items: [user, result, change, ...tail], before: 2, busy: false };
+    chat = { items: [user, result, change, ...tail], before: histFeed.length, busy: false };
     if (gem) {
       retryOpen = true;
       await evaluate('nativeEvents.close(); nativeEvents.onerror()');
@@ -859,9 +878,10 @@ const press = async (key, shift = false) => {
     } else await evaluate('ha.sleep(); ha.wake()');
     await until("ha.el.querySelectorAll('.hm.tool').length === 1");
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.hm.user').length, ha.el.querySelectorAll('.hm.claude').length, ha.el.querySelectorAll('.chg').length]"), [2, 2, 1]);
-    failSend = true;
+    failSend = gem ? true : 'unknown';
     await evaluate("ha.say('请修复测试')");
     assert.equal(await evaluate("findAgent('.send textarea').value"), '请修复测试');
+    assert.match(await evaluate("$('#toast').textContent"), gem ? /没发出去/ : /无法确认消息是否送达/);
     failSend = false;
     await evaluate("findAgent('.go').click()");
     await until("!findAgent('.send textarea').value && !localStorage.getItem('cm-draft:thread')");

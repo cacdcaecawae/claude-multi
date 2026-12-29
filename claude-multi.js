@@ -6046,7 +6046,7 @@ async function web() {
             && stillStarting(previous, body.id, sessions)) throw new Error('重启前的对话操作还没结束，稍后再试');
       }
       out(200, await fn(url.searchParams, body));
-    } catch (e) { out(e.retry ? 503 : 500, { err: e.message, retry: e.retry }); }
+    } catch (e) { out(e.retry ? 503 : 500, { err: e.message, retry: e.retry, uncertain: e.uncertain }); }
   });
   server.keepAliveTimeout = 5000; // the relay's nginx lets its idle ones go at 4 s, before: it never reuses one closing here
   server.on('error', (e) => { if (e.code === 'EADDRINUSE') process.exit(0); throw e; }); // already running

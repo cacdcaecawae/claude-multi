@@ -3,6 +3,7 @@
 // One CLI per web conversation. Only the CLI speaks to the provider. No RPC forwarding to the browser.
 const { randomUUID } = require('crypto');
 const path = require('path');
+const { isDeepStrictEqual } = require('util');
 const limit = (s, n = 8192) => typeof s !== 'string' ? '' : s.length <= n ? s : s.slice(0, n) + '\n…（已截断）';
 const lineCount = (s) => (s ? s.split('\n').length - (s.endsWith('\n') ? 1 : 0) : 0);
 const signed = (s, sign) => s ? s.replace(/\n$/, '').split('\n').map((l) => sign + l).join('\n') : '';
@@ -54,6 +55,12 @@ function textEdit(file, before, after, full = false) {
   if (clipped) patch += '…（已截断）\n';
   if (full && before && after && before.endsWith('\n') !== after.endsWith('\n')) patch += after.endsWith('\n') ? '+（文件末尾换行）\n' : '-（文件末尾换行）\n';
   return { text: file, add, del, patch: patch.slice(0, -1), ...(clipped && { clipped }) };
+}
+// agy sends args and rawInput together or separately. Never pair the old copy with new arguments.
+function acpTool(prev, update) {
+  const { args, rawInput = args, ...fields } = update ?? {};
+  if (rawInput === undefined) return { ...prev, ...fields };
+  return { ...prev, ...fields, rawInput, conflicting: args !== undefined && !isDeepStrictEqual(args, rawInput) };
 }
 function acpDiffs(t) {
   const diffs = t.content?.filter((c) => c?.type === 'diff') ?? [];
@@ -109,7 +116,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
         reject(Object.assign(new Error(`${method} 等待超时，请重新打开对话`), { uncertain: true }));
         if (!method.startsWith('thread/backgroundTerminals/') && !(method === 'thread/resume' && id)) close(); // the CLI could still be writing this turn
       }, timeout);
-      pending.set(id, { method, resolve, reject, timer, onResult });
+      pending.set(id, { method, resolve, reject, timer, onResult, token });
     });
   }
   const size = (m) => m.text.length + (m.patch?.length ?? 0) + (m.output?.length ?? 0);
@@ -123,7 +130,14 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       let keep = items.length;
       bytes = 0;
       do { bytes += size(items[--keep]); } while (keep && bytes < 1 << 20 && items.length - keep < 500);
-      if (keep) { clipped = true; items.splice(0, keep); }
+      if (keep) {
+        clipped = true;
+        const removed = items.splice(0, keep);
+        if (gem) {
+          const dropped = new Set(removed);
+          for (const [k, m] of calls) if (dropped.has(m) && m.status !== 'running') calls.set(k, null);
+        }
+      }
     }
   }
   function flush() {
@@ -158,7 +172,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       const e = gem ? acpEdit(c) : codexEdit(c, true);
       if (e.text) record({ role: 'edit', ...e });
     }
-    if (m.status !== 'running' && key !== '$plan') { changes.delete(key); calls.set(key, null); }
+    if (m.status !== 'running' && key !== '$plan') { changes.delete(key); if (!gem) calls.set(key, null); }
   }
   function begin(automatic) {
     // Reconnect replays the saved prefix and this live tail once.
@@ -205,13 +219,15 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
   function ask(rpc, p, method, child, childPatch) {
     const card = { key: randomUUID() };
     const m = child ?? calls.get(gem ? p.toolCall?.toolCallId : p.itemId);
-    let decide, incomplete, patch;
+    let decide, incomplete, patch, approval;
     if (method === 'session/request_permission' && gem) {
-      const t = { ...acpTools.get(p.toolCall?.toolCallId), ...p.toolCall };
+      const t = approval = acpTool(acpTools.get(p.toolCall?.toolCallId), p.toolCall);
+      if (t.toolCallId) checkAcpApprovals(p.toolCall);
+      if (acpTools.has(t.toolCallId)) acpTools.set(t.toolCallId, t);
       card.title = t.title || m?.text || 'Gemini 请求授权';
       // ACP can attach the diff to the permission itself or to the preceding tool call.
       const diffs = acpDiffs(t), edits = diffs.map((c) => acpEdit(c, true));
-      const { locations, rawInput: raw = t.args } = t;
+      const { locations, rawInput: raw } = t;
       const command = raw?.CommandLine ?? raw?.command ?? raw?.Command;
       const hasCommand = typeof command === 'string' && command.trim();
       const unknown = !t.kind || t.kind === 'other';
@@ -225,7 +241,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       const body = typeof raw?.Content === 'string' && diffs.find((c) => c.newText === raw.Content && acpPath(cwd, c.path) === acpPath(cwd, raw.Path));
       card.detail = [raw && JSON.stringify(body ? { ...raw, Content: undefined } : raw, null, 2), locations?.length && JSON.stringify(locations, null, 2),
         ...edits.map((e, i) => (diffs[i].type ? '' : '将替换整个文件（如已存在）\n') + e.text + '\n' + e.patch)].filter(Boolean).join('\n');
-      incomplete = !t.toolCallId || !t.title && !m && !card.detail;
+      incomplete = t.conflicting || !t.toolCallId || m !== undefined && m?.status !== 'running' || !t.title && !m && !card.detail;
       if (mcp) incomplete ||= ![raw?.ServerName, raw?.ToolName].every((v) => typeof v === 'string' && v.trim())
         || !raw.Arguments || typeof raw.Arguments !== 'object' || Array.isArray(raw.Arguments);
       else if (t.kind === 'execute') incomplete ||= !hasCommand;
@@ -303,7 +319,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       if (card.options.every((o) => o.allow)) card.options.push({ value: null, label: gem ? '取消' : '取消本轮' });
     }
     if (child) card.title = `子任务 ${child.agentPath} · ${card.title}`;
-    questions.set(rpc, { card, decide, m, thread: p.threadId });
+    questions.set(rpc, { card, decide, m, approval, thread: p.threadId });
     if (m) m.wait = true;
     publish(...(m ? [m] : []));
   }
@@ -311,7 +327,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     const q = questions.get(rpc);
     if (!q) return;
     questions.delete(rpc);
-    if (q.m) q.m.wait = false;
+    if (q.m) q.m.wait = [...questions.values()].some((other) => other.m === q.m);
     publish(...(q.m ? [q.m] : []));
     if (pushed) settleWake();
   }
@@ -326,7 +342,6 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     resolved(rpc);
   }
   function codexEvent(method, p) {
-    if (method === 'turn/started') { turn = p.turn.id; return; }
     if (method === 'turn/completed') {
       if (draining) { draining.done = p.turn; return; }
       return finish(p.turn.status, p.turn.error?.message);
@@ -397,29 +412,52 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     tool(i.id, { text: limit(text, 512), status: !done ? 'running' : failed ? 'failed' : 'completed',
       ms: i.durationMs, code: i.exitCode, script, ...(output && { output: limit(output) }) }, edits);
   }
+  function checkAcpApprovals(u, done) {
+    for (const [rpc, q] of questions) if (q.approval?.toolCallId === u.toolCallId) {
+      if (done) {
+        write({ id: rpc, result: q.decide(null) });
+        resolved(rpc);
+      } else if (q.card.options.some((o) => o.allow)) {
+        const next = acpTool(q.approval, u);
+        if (['name', 'kind', 'title', 'locations', 'content', 'rawInput', 'conflicting'].some((k) => !isDeepStrictEqual(q.approval[k], next[k]))) {
+          q.card = { key: randomUUID(), title: '授权内容已变化，请拒绝后重试', options: q.card.options.filter((o) => !o.allow) };
+          publish();
+        }
+      }
+    }
+  }
   function acpEvent(u) {
     const event = u.sessionUpdate;
     if (event === 'agent_message_chunk' && u.content.type === 'text') return chunk(u.content.text);
     if (event === 'plan') return codexEvent('turn/plan/updated', { plan: u.entries.map((e) => ({ step: e.content, status: e.status === 'in_progress' ? 'inProgress' : e.status })) });
     if (event !== 'tool_call' && event !== 'tool_call_update') return;
     const key = u.toolCallId, prev = calls.get(key);
+    if (!key || prev === null) return;
     const name = u.name === 'call_mcp_tool' ? 'MCP' : { read: 'Read', edit: 'Edit', delete: 'Edit', move: 'Edit', execute: 'Bash', search: 'Grep', fetch: 'WebFetch', think: 'Plan' }[u.kind] ?? prev?.text.split(' ')[0] ?? 'Tool';
-    const content = u.content ?? [], edits = acpDiffs(u);
+    const content = u.content ?? [];
+    const output = name === 'Bash' || name === 'MCP' || u.status === 'failed' || prev?.status === 'failed'
+      ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
+    // A final content-only update adds output, without restarting the tool or replaying its edits.
+    if (prev?.status === 'completed' || prev?.status === 'failed') return output && tool(key, { output: limit(output) });
+    const edits = acpDiffs(u);
     const done = ['completed', 'failed'].includes(u.status);
+    checkAcpApprovals(u, done);
     if (done) acpTools.delete(key);
     else {
       // ACP can update kind, locations and content separately, then ask with just the tool ID.
-      acpTools.set(key, { ...acpTools.get(key), ...u });
+      acpTools.set(key, acpTool(acpTools.get(key), u));
       if (u.content != null && !edits.length) changes.delete(key);
     }
-    const output = name === 'Bash' || name === 'MCP' || u.status === 'failed' ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
     tool(key, { text: limit(u.title || !prev ? name + '  ' + (u.title ?? '') : prev.text, 512),
       status: done ? u.status : 'running', ...(output && { output: limit(output) }) }, edits);
   }
   // shortcut: a wake-up has no prompt RPC. Check agy's record after usage or a pause until ACP provides an explicit end.
   function settleWake(delay = 30000) {
     clearTimeout(quiet);
-    if (acpTools.size || questions.size) return;
+    if (questions.size) return;
+    for (const t of acpTools.values()) {
+      if (t.status !== 'in_progress' || t.kind !== 'execute' || t.rawInput?.IsDaemon !== true || t.conflicting) return;
+    }
     quiet = setTimeout(() => {
       if (!pushed || questions.size) return;
       let status;
@@ -453,10 +491,20 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       const req = pending.get(rpc);
       if (!req) return;
       clearTimeout(req.timer); pending.delete(rpc);
-      if (gem && error?.code === -32000 && (!error.message || /authentication|login|sign.?in|登录/i.test(error.message)))
-        req.reject(new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号'));
-      else if (error) req.reject(Object.assign(new Error(limit(error.message, 500) || '请求失败'), { uncertain: req.method === 'turn/start' && !!turn }));
-      else try { req.onResult?.(result); req.resolve(result); } catch (e) { req.reject(e); }
+      // Finish the failed prompt before reading a wake-up or approval from the same packet.
+      try {
+        if (gem && error?.code === -32000 && (!error.message || /authentication|login|sign.?in|登录/i.test(error.message)))
+          throw new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号');
+        if (error) throw Object.assign(new Error(limit(error.message, 500) || '请求失败'), { uncertain: req.method === 'turn/start' && !!turn });
+        req.onResult?.(result); req.resolve(result);
+      } catch (e) {
+        req.reject(e);
+        if (req.token === token && (req.method === 'session/prompt' || req.method === 'turn/start')) {
+          // A goal can start while our prompt is awaiting acknowledgement. Only its own completion ends it.
+          if (turn) record({ role: 'note', text: '无法确认消息是否送达：' + e.message });
+          else finish('failed', e.message);
+        }
+      }
       return;
     }
     if (rpc != null && questions.has(rpc)) return;
@@ -482,6 +530,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
         finish(done.status, done.error?.message);
       }
       if (!started && p.turn.id !== lastTurn) { turn = p.turn.id; begin(true); }
+      else if (started && !turn) turn = p.turn.id;
     }
     if (gem && !started && id && p?.sessionId === id) {
       const u = method === 'session/update' && p.update;
@@ -505,7 +554,8 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
         if (method === 'serverRequest/resolved' && questions.get(p.requestId)?.thread === p.threadId) return resolved(p.requestId);
       }
     }
-    if (!started || !id || (gem ? p?.sessionId : p?.threadId) !== id || !gem && turn && (p.turnId ?? p.turn?.id ?? turn) !== turn) {
+    if (!started || !id || (gem ? p?.sessionId : p?.threadId) !== id ||
+        !gem && (!turn || (p.turnId ?? turn) !== turn || (p.turn?.id ?? turn) !== turn)) {
       if (rpc != null) write({ id: rpc, error: { code: -32600, message: 'Inactive session' } });
       return;
     }
@@ -612,7 +662,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
             record({ role: 'user', text });
             recorded = true;
           });
-          if (!recorded) throw new Error('本轮已结束，无法确认补充消息是否送达，请核实后再发');
+          if (!recorded) throw Object.assign(new Error('本轮已结束，无法确认补充消息是否送达，请核实后再发'), { uncertain: true });
         } finally { if (steering === active) steering = null; }
       }
       return;
@@ -630,13 +680,13 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
           else finish('failed', '本轮提前结束：' + stopReason);
         }).catch((e) => { if (token === key) finish('failed', e.message); });
       } else {
-        const r = await request('turn/start', { threadId: id, input: [{ type: 'text', text, text_elements: [] }] });
-        if (token === key) {
+        await request('turn/start', { threadId: id, input: [{ type: 'text', text, text_elements: [] }] }, 30000, (r) => {
+          if (token !== key) return;
           if (!r?.turn?.id) throw Object.assign(new Error('未收到轮次编号，请核实消息是否送达'), { uncertain: true });
           turn = r.turn.id; publish();
-        }
+        });
       }
-    } catch (e) { if (token === key) finish('failed', e.message); throw e; }
+    } catch (e) { if (token === key && !turn) finish('failed', e.message); throw e; }
   }
   // On Windows turn/interrupt can leave the foreground command running in a background terminal.
   // Never clean the entire thread: earlier turns may have started servers the user wants to keep.

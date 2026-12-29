@@ -1076,7 +1076,7 @@ const ACCT = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', '
 const post = async (url, body) => {
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const j = await r.json().catch(() => null);
-  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403, retry: j?.retry === true });
+  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403, retry: j?.retry === true, uncertain: j?.uncertain === true });
   return j;
 };
 // el.html = markup: innerHTML, but only when it changed, and not while the mouse is held on something in it. The tabs
@@ -3021,7 +3021,10 @@ function makeConv(body, title) {
         else lastSent = { text, v, imgs, wait };
       }
       return true;
-    } catch (e) { return back(`没发出去：${e.message}`); }
+    } catch (e) {
+      if (kind === 'agent' && (e.uncertain || e.away || e instanceof TypeError)) return back('无法确认消息是否送达，已放回草稿，请核实后再发');
+      return back(`没发出去：${e.message}`);
+    }
     finally {
       sending = false;
       if (g === conversationGen) going = '';
@@ -3103,6 +3106,7 @@ function makeConv(body, title) {
     for (const m of r.items ?? []) if (m.role === 'user') { m.files = filesOf(m.text); m.text = shownText(m.text); }
     return r;
   }
+  const histBody = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="hQueue"></div><div class="live"></div></div>';
   function resetHist(oldest = null) {
     histGen++; histNow = histBusy = false; histEnd = null; histOldest = oldest;
     olderAfter = 0; clearTimeout(olderRetry);
@@ -3133,7 +3137,7 @@ function makeConv(body, title) {
         c.id = r.id; grow(); drawAtts(); redraw(); markRows(); save();
         if (!first) { resetHist(); liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
       }
-      if (first) { histOldest = r.start; hist.innerHTML = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="live"></div></div>'; }
+      if (first) { histOldest = r.start; hist.innerHTML = histBody; }
       histEnd = r.end;
       if (!c.gem) queued = (r.queue ?? []).map((x) => ({ ...x, text: shownText(x.text) })).filter((x) => x.text); // (none: not running, or a GPT one; a Gemini one's: off its screen)
       if (r.items.length) {
@@ -3211,20 +3215,22 @@ function makeConv(body, title) {
   }
   function agentFrame(frame) {
     if (kind !== 'agent' || c.ended || c.id && frame.id !== c.id) return;
-    const first = !agent, atEnd = first || pinned;
+    const first = !agent, atEnd = pinned || first && histEnd !== frame.before;
     if (!c.id && frame.items.some((m) => m.role === 'user')) {
       c.id = session.id = frame.id; grow(); markRows(); save();
       if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [c.id] }).catch(() => {}); c.joins = null; }
     }
     if (frame.reset) {
-      if (first || agent.before !== frame.before) {
-        // History loaded while the CLI was starting is reusable only at the same saved boundary.
-        const saved = first && histEnd === frame.before && $p('.hOld');
-        if (saved) saved.append(...$p('.hNew').childNodes);
-        resetHist(saved ? histOldest : frame.before);
-        hist.innerHTML = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="hQueue"></div><div class="live"></div></div>';
-        if (saved) $p('.hOld').replaceWith(saved); else loadOlder();
-      } else $p('.hNew').replaceWith(Object.assign(document.createElement('div'), { className: 'hNew' }));
+      if (first && histEnd === frame.before && $p('.hOld')) {
+        // Reuse the preloaded prefix and any older page still in flight.
+        $p('.hOld').append(...$p('.hNew').childNodes);
+      } else if (first || agent.before !== frame.before) {
+        resetHist(frame.before);
+        if (first) hist.innerHTML = histBody;
+        else $p('.hOld').replaceChildren(); // keep the live form when reconnecting to the same question
+        loadOlder();
+      }
+      $p('.hNew').replaceWith(Object.assign(document.createElement('div'), { className: 'hNew' }));
     }
     if (!$p('.hNew')) return;
     const { items, ...st } = frame;
