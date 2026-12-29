@@ -360,6 +360,20 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .bPop { position: absolute; bottom: calc(100% - 4px); width: 300px; padding: 6px 14px 14px; border-radius: 16px; background: var(--input); border: 1px solid var(--cardB); box-shadow: 0 12px 32px var(--shadow); z-index: 20; }
   .bPop .h { display: flex; justify-content: space-between; align-items: baseline; margin: 12px 2px 6px; font-size: 12px; font-weight: 600; color: var(--fg2); }
   .bPop .h b { font-size: 13px; color: var(--fgHi); } .bPop .h b small { font-weight: 400; color: var(--fg2); margin-left: 4px; }
+  .agentOpts { display: flex; align-items: center; gap: 6px; padding: 0 10px 8px; }
+  .agentOpts:empty { display: none; }
+  .agentOpts .bset { min-width: 0; padding: 5px 7px; }
+  .agentOpts .bset span { overflow: hidden; text-overflow: ellipsis; }
+  .agentOpts .bset::after { flex: none; }
+  .agentOpts .bset[data-setting=thought_level] { flex: none; max-width: 30%; }
+  .agentOpts .bset[data-setting=mode] { order: 1; flex: none; max-width: 40%; margin-left: auto; }
+  .agentOpts .bset.full { color: var(--orange); }
+  .bPop.agentPick { width: min(320px, 100% - 16px); max-height: min(410px, 48dvh); overflow: auto; padding: 6px; }
+  .agentPick .h { margin: 6px 9px; }
+  .agentPick button { display: block; width: 100%; padding: 9px 30px 9px 10px; border-radius: 10px; position: relative; text-align: left; font-size: 14px; overflow-wrap: anywhere; }
+  .agentPick button:hover, .agentPick button[aria-pressed=true] { background: var(--tint); }
+  .agentPick button[aria-pressed=true]::after { content: '✓'; position: absolute; top: 9px; right: 12px; color: var(--accent); }
+  .agentPick small { display: block; margin-top: 3px; color: var(--fg2); font-size: 12px; line-height: 1.5; }
   .bPop .seg { display: flex; gap: 3px; padding: 3px; border-radius: 10px; background: var(--tint); }
   .bPop .seg button { flex: 1; min-width: 0; padding: 6px 2px; border-radius: 8px; font-size: 13px; line-height: 1.25; color: var(--fg2); }
   .bPop .seg button small { display: block; font-size: 10.5px; color: var(--fg3); }
@@ -587,7 +601,6 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .hm .pw { position: relative; }
   .hm .pw .cpy { position: absolute; top: 9px; right: 5px; background: var(--bar); }
   .hm.claude > .cpy { margin: 2px 0 -10px -5px; }
-  .hm.sub > .cpy { display: none; }
   @media (hover: hover) { .cpy:hover { color: var(--fg); background: var(--tint); } .hm .pw .cpy:hover { background: var(--hover); }
     .hm .pw:not(:hover) .cpy, .hm.claude:not(:hover) > .cpy { opacity: 0; } }
   .hm pre, .hm .mono { font: 13px/1.5 var(--mono); background: var(--bar); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; overflow-x: auto; white-space: pre; margin: 4px 0; }
@@ -610,7 +623,6 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
     padding: 3px 10px 3px 4px; border-radius: 6px; background: var(--tint); }
   @media (hover: hover) { details.tools summary:hover { color: var(--fg); } }
   details.tools > div { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 4px 7px; padding-left: 11px; border-left: 2px solid var(--border); }
-  .hm.sub { font-size: 13.5px; line-height: 1.6; color: var(--fg2); } /* Claude's words on the way, inside 过程 */
   /* a turn's 改动: the files Claude changed, each one's lines added and taken out (drawChg) */
   .hm.chg { align-self: flex-start; width: min(520px, 100%); white-space: normal; border: 1px solid var(--border); border-radius: 10px; padding: 6px 12px; font-size: 13px; line-height: 1.7; }
   .chg .ch, .chg .cf { display: flex; align-items: baseline; gap: 12px; }
@@ -797,10 +809,11 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
     .cpy, .seg button, .send .bset { position: relative; } /* (a code block's copy stays absolute: its rule is stronger) */
     .cpy::before, .att button::before, .seg button::before, .send .bset::before { content: ''; position: absolute; inset: -9px; }
     .att button::before { inset: -12px; } .seg button::before { inset: -8px 0; } .send .bset::before { inset: -9px -6px; }
+    .send .agentOpts .bset::before { inset: -4px -3px; }
     .seg button { padding: 3px 10px; font-size: 13px; }
     .sheet .ico, .sheet .btn, .sheet .opt { min-width: 44px; min-height: 44px; } .pkRow { min-height: 44px; }
     .msgs { padding: 12px 14px 16px; }
-    .hm { font-size: 15px; } .hm.tool { font-size: 12.5px; } .hm.sub { font-size: 13.5px; }
+    .hm { font-size: 15px; } .hm.tool { font-size: 12.5px; }
     .hm th, .hm td { padding: 4px 7px; min-width: 3.5em; }
     .send { padding: 6px 8px max(8px, env(safe-area-inset-bottom)); }
     .send:focus-within { padding-bottom: 8px; }
@@ -1874,6 +1887,7 @@ let startAccount; // selected account ID, or the recommendation
 async function setButlerModel(m) { await post('/api/butler-model', { model: m }); state.butlerModel = m; }
 // its thinking effort (Claude Code's levels); Claude's own when none is set: xhigh
 const EFFORTS = [['low', '低', '最快最省'], ['medium', '中', ''], ['high', '高', ''], ['xhigh', '很高', 'Claude 默认'], ['max', '最高', '最慢，额度用得最多']];
+const AGENT_EFFORTS = new Map([...EFFORTS, ['none', '关闭'], ['minimal', '极低'], ['extra', '很高'], ['ultra', '超高'], ['persistent', '持续']]);
 const effortOf = (me) => state?.butlerEffort ?? me?.line?.effort ?? 'xhigh', effortName = (v) => EFFORTS.find(([k]) => k === v)?.[1] ?? v;
 // A card over the button by an input box (the 管家's account, model and effort; a GPT 聊天's mode and effort): gone on a
 // press outside it, or that button pressed again (null then). place() once it's drawn: over its button, kept inside the
@@ -1884,7 +1898,8 @@ function popOver(btn) {
   send.insertAdjacentHTML('beforeend', '<div class="bPop"></div>');
   const pop = send.querySelector('.bPop');
   const off = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) close(); };
-  const close = () => { pop.remove(); btn.classList.remove('open'); document.removeEventListener('pointerdown', off, true); };
+  const close = () => { pop.remove(); btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', off, true); };
+  btn.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', off, true); pop.close = close; btn.classList.add('open');
   pop.place = () => { pop.style.right = `${Math.max(8, Math.min(send.clientWidth - pop.offsetWidth - 8, send.getBoundingClientRect().right - btn.getBoundingClientRect().right))}px`; };
   return pop;
@@ -2748,7 +2763,7 @@ function makeConv(body, title) {
   if (!body.id && !body.mac) body.accountId ??= chosenId(body.gpt ? 'gpt' : body.gem ? 'gem' : 'claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, gpt: !!body.gpt, gem: !!body.gem, mac: body.mac === true ? 'mac' : body.mac || null, g: null, started: false, ended: false, closed: false, live: '' }; // gpt: a GPT one (Codex); mac: on the Mac mini
   let term = null, fit = null, es = null, key = null, kind = null, mine = null, ptySize = null, q = Promise.resolve(), shown = false;
-  let agent = null, handingOff = false;
+  let agent = null, handingOff = false, configuring = false;
   const activity = new Map(); // an async hook may arrive before its JSONL entry
   const action = (op, data) => post('/api/agent', { key, id: agent?.id ?? c.id, op, ...data });
   let view = 'hist', histTimer = null, histEnd = null, histOldest = null, histBusy = false, histNow = false, histGen = 0;
@@ -2772,6 +2787,7 @@ function makeConv(body, title) {
   const notice = (cls, text) => { el.classList.remove('gone', 'idle'); if (cls) { el.classList.add(cls); $p('.notice span').textContent = text; } };
   const redraw = () => { c.sync(); if (c.g) drawTabs(c.g); drawHere(); };
   const stale = (ms) => shown && key && !c.ended && Date.now() - lastSeen > ms;
+  if (c.gpt || c.gem) $p('.send .box').insertAdjacentHTML('beforeend', '<div class="agentOpts"></div>');
 
   // in order; when another screen had the size, this one takes it first (you type here, so it decides). Resolves to
   // whether Claude got it: a message's steps stop at one that didn't (its Enter would send whatever is in Claude's box)
@@ -2826,7 +2842,7 @@ function makeConv(body, title) {
     if (!m || document.activeElement !== line) return void (slash.hidden = true); // (a draft put back: not while it's not typed in)
     if (kind === 'agent') {
       cmds = agent?.commands ?? [];
-      slashNote = c.gpt ? 'Codex 终端命令请切到「终端」使用' : '未列出的命令请切到「终端」使用';
+      slashNote = '交互式终端命令请点「转到终端」使用';
     } else if (c.gpt) { cmds = []; slashNote = 'GPT（Codex）对话的命令这里列不出，可以直接打完整的命令'; }
     if (!cmds) { // asked for (a Mac's: from that Mac, the first time a few seconds; a Gemini one's: off agy's own menu, ten or so: said meanwhile)
       askCmds();
@@ -2932,6 +2948,7 @@ function makeConv(body, title) {
   const cantSend = () => (sending ? '上一条还在发，稍等一下'
     : !key || c.ended ? (c.started && !c.ended ? '还在连接，稍等一下再发' : '这个对话没有在运行，先点上面的「接着聊」')
     : kind === 'agent' && (!agent || handingOff) ? '还在连接，稍等一下再发'
+    : configuring ? '正在修改对话设置，请稍后再发'
     : kind === 'agent' && agent?.stopping ? '正在停止，消息已保留在输入框'
     : menuNow && !typeNow ? `${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（你写的还在输入框里）` : '');
   // One message, whole and in order: its pictures (uploaded, each path pasted, Claude attaching it), its text as a paste
@@ -2947,9 +2964,13 @@ function makeConv(body, title) {
     const why = cantSend();
     if (why) { toast(why, 4000); return false; }
     const [, cmd, args] = /^\/([\w-]+)(\s+\S)?/.exec(v) ?? [];
+    if (kind === 'agent' && quick === null && !imgs.length && /^\/(model|permissions)\s*$/.test(v)) {
+      const btn = $p(`[data-setting="${cmd === 'model' ? 'model' : 'mode'}"]`);
+      if (btn && !btn.disabled) { line.value = ''; grow(); goMode(); btn.click(); return true; }
+    }
     // with words after it, only a name that's surely a command: "/tmp 目录满了" is a message
     if (kind === 'agent' && cmd && (!args ? /^\/[\w-]+\s*$/.test(v) : TERMINAL_CMDS.has(cmd)) && !agent.commands?.some((x) => x.name === cmd)) {
-      toast(`/${cmd} 需要切到「终端」使用，输入内容已保留`, 4000);
+      toast(`/${cmd} 需要点「转到终端」使用，输入内容已保留`, 4000);
       return false;
     }
     const g = conversationGen, origin = session, k0 = key, token = agent?.token;
@@ -3061,6 +3082,7 @@ function makeConv(body, title) {
     else if (d.kb) input(KEYS[+d.kb][1]);
     else if (d.act === 'more') paneMenu(c, b);
     else if (d.act === 'bset') bset(b);
+    else if (d.act === 'agentSetting') pickSetting(b);
     else if (d.act === 'resume') { if (c.id) resume(); else start(); } // a new one that never got a record: started again in its folder
     else if (d.key === 'next' || d.key === 'prev') { // several questions: the next or the one before (out of 「Type something」 first: there ← → move in the words)
       if (typeNow) input('\x1b[A');
@@ -3086,6 +3108,13 @@ function makeConv(body, title) {
   // work, a menu waiting for your pick), and 「终端」 shows it as it is.
   function setView(v) {
     view = v;
+    if (c.gpt || c.gem) {
+      const chat = kind === 'agent', terminal = $p('[data-v=term]');
+      $p('[data-v=hist]').textContent = chat ? '网页对话' : '对话';
+      terminal.textContent = chat ? '转到终端' : kind ? '同步终端' : '终端';
+      terminal.title = chat ? '结束网页进程，在终端接着聊' : '查看同一个运行中的终端，模型和权限在终端里设置';
+      if (!chat) drawSettings();
+    }
     el.classList.toggle('hist', v === 'hist');
     el.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
     clearInterval(histTimer); goMode(); fitLine(); endBtn();
@@ -3216,6 +3245,62 @@ function makeConv(body, title) {
     for (let i = 0; i < term.rows; i++) rows.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
     return c.gem ? parseAgyScreen(rows) : c.gpt ? parseCodexScreen(rows) : parseScreen(rows);
   }
+  const settingLabels = { model: '模型', thought_level: '思考强度', mode: c.gem ? '权限与模式' : '审批模式' };
+  function settingName(field, option) {
+    const v = option?.value;
+    if (field === 'thought_level' && AGENT_EFFORTS.has(v)) return AGENT_EFFORTS.get(v);
+    return option?.name || v || '默认';
+  }
+  function drawSettings() {
+    const bar = $p('.agentOpts');
+    if (!bar) return;
+    $p('.agentPick')?.close();
+    const controls = kind === 'agent' && !c.ended && agent?.settings?.controls || [];
+    bar.innerHTML = controls.map((o) => {
+      const name = settingName(o.field, o.options.find((v) => v.value === o.value) ?? o);
+      const full = c.gpt && o.field === 'mode' && o.value === 'full';
+      const label = esc(`${settingLabels[o.field]} · ${name}${o.options.length ? '' : '（CLI 未提供可切换选项）'}`);
+      return `<button class="bset${full ? ' full' : ''}" data-act="agentSetting" data-setting="${esc(o.field)}" aria-expanded="false"
+        title="${label}" aria-label="${label}"${!o.options.length || configuring ? ' disabled' : ''}><span>${o.field === 'thought_level' ? '思考 ' : ''}${full ? '完全访问' : esc(name)}</span></button>`;
+    }).join('');
+  }
+  function pickSetting(btn) {
+    const current = key, { rev, controls } = agent.settings, field = btn.dataset.setting;
+    const control = controls.find((o) => o.field === field), pop = popOver(btn);
+    if (!pop) return;
+    const busy = () => agent?.busy || agent?.ask || sending || handingOff || configuring;
+    pop.classList.add('agentPick');
+    pop.innerHTML = `<div class="h">${settingLabels[field]} · ${busy() ? '对话空闲后可修改' : '仅当前对话'}</div>` +
+      control.options.map((o, i) => `<button data-option="${i}" aria-pressed="${o.value === control.value}"${busy() ? ' disabled' : ''}>${esc(settingName(field, o))}${o.description ? `<small>${esc(o.description)}</small>` : ''}</button>`).join('');
+    pop.place();
+    const selected = pop.querySelector('[aria-pressed=true]') ?? pop.querySelector('button');
+    pop.tabIndex = -1;
+    (selected.disabled ? pop : selected).focus({ preventScroll: true });
+    if (selected.offsetTop + selected.offsetHeight > pop.clientHeight) pop.scrollTop = selected.offsetTop - pop.clientHeight / 2;
+    pop.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); pop.close(); btn.focus(); } };
+    pop.onclick = (e) => {
+      const b = e.target.closest('[data-option]');
+      if (!b) return;
+      const option = control.options[+b.dataset.option], value = option.value;
+      pop.close(); btn.focus();
+      if (value === control.value) return;
+      const apply = async () => {
+        if (key !== current || c.ended || c.closed || agent?.settings?.rev !== rev) return toast('对话设置已变化，请重新选择');
+        if (busy()) return toast('请等对话空闲后再修改设置');
+        configuring = true; drawSettings();
+        try { await action('configure', { field, value, rev, ...(field === 'mode' && { confirmed: true }) }); }
+        catch (err) { toast(err.message, 5000); }
+        finally { configuring = false; drawSettings(); }
+      };
+      if (field !== 'mode') return apply();
+      $('#sheetIn').innerHTML = `<div class="stitle">切换到「${esc(settingName(field, option))}」？</div>
+        <p>${esc(option.description)} 仅更改当前对话的设置。</p>
+        <div class="btns"><button class="btn" id="keepMode">取消</button><button class="btn primary" id="changeMode">确认切换</button></div>`;
+      $('#keepMode').onclick = sheetOff;
+      $('#changeMode').onclick = () => { sheetOff(); apply(); };
+      $('#sheet').classList.add('on');
+    };
+  }
   function agentFrame(frame) {
     if (kind !== 'agent' || c.ended || c.id && frame.id !== c.id) return;
     const first = !agent, atEnd = pinned || first && histEnd !== frame.before;
@@ -3238,7 +3323,10 @@ function makeConv(body, title) {
     if (!$p('.hNew')) return;
     const { items, ...st } = frame;
     if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
-    agent = { before: agent?.before, commands: agent?.commands, ...st };
+    const wasBusy = !!(agent?.busy || agent?.ask);
+    agent = { before: agent?.before, commands: agent?.commands, settings: frame.reset ? null : agent?.settings, ...st };
+    if (frame.settings || frame.reset) drawSettings();
+    else if (wasBusy !== !!(agent.busy || agent.ask)) $p('.agentPick')?.close();
     if (frame.commands) slashDraw();
     if (frame.queue) {
       const pending = $p('.hQueue');
@@ -3249,7 +3337,7 @@ function makeConv(body, title) {
     if (frame.reset || items.some((m) => m.role === 'user')) topNote();
     drawLive();
     if (atEnd) hist.scrollTop = hist.scrollHeight;
-    else if (!frame.reset) { unseen = true; endBtn(); }
+    else if (!frame.reset && !frame.settings) { unseen = true; endBtn(); }
   }
   function showAgent(live) {
     const a = !c.ended && agent?.ask;
@@ -3308,11 +3396,12 @@ function makeConv(body, title) {
   }
   function handoff() {
     if (handingOff || !agent) return;
+    if (configuring) return toast('正在修改对话设置，请稍后再试');
     if (agent.ask) return toast('请先回答当前问题，再切换到终端');
     if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
     const current = key;
     $('#sheetIn').innerHTML = `<div class="stitle">切换到终端？</div>
-      <p>这个对话将在终端里继续。你仍可以用「对话」查看和发送消息。</p>
+      <p>网页将关闭当前的 ${c.gem ? 'agy ACP' : 'Codex App Server'} 进程，在终端接着聊。之后「对话」和「同步终端」共用这个终端，模型和权限以终端为准。</p>
       <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">切换到终端</button></div>`;
     $('#stayChat').onclick = sheetOff;
     $('#toTerminal').onclick = async () => {
@@ -3625,6 +3714,7 @@ function makeConv(body, title) {
   async function start() {
     c.started = true; c.ended = false; notice();
     agent = null; activity.clear(); busyNow = menuNow = false; cmds = asking = null; slashNote = '';
+    drawSettings();
     gen++; es?.close(); es = null; term?.dispose(); term = txt = null; scr.innerHTML = '';
     mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
     resetHist(); sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
@@ -3663,7 +3753,7 @@ function makeConv(body, title) {
   // 15 s) or is refused (the server restarted, or a window's reader stopped after 20 min unwatched). Again means
   // opening the conversation again for a fresh key, only while it still runs: one that ended isn't started anew.
   // Each connect has a number: one overtaken by a newer connect, the tab put behind or closed, drops out.
-  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopTools(); notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
+  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopTools(); notice('gone', '这个对话已经结束'); drawSettings(); drawLive(); redraw(); };
   async function connect(again) {
     const me = ++gen;
     es?.close(); es = null;
@@ -3758,7 +3848,7 @@ function makeConv(body, title) {
     else if (!c.ended && !es && key) connect();
     setView(view);
   };
-  c.sleep = () => { shown = false; el.classList.remove('on'); clearInterval(histTimer); gen++; es?.close(); es = null; c.live = ''; readNote(c.id); };
+  c.sleep = () => { shown = false; el.classList.remove('on'); $p('.agentPick')?.close(); clearInterval(histTimer); gen++; es?.close(); es = null; c.live = ''; readNote(c.id); };
   // the 管家's quick questions and 交代: sent as typed here, never a 停止 (the button may be one, its box empty while it
   // works). false, and why in a bubble, when it can't go now: the words stay where they were written. Taken, a step that
   // fails later puts them back in this box, as for one typed here
@@ -4259,7 +4349,7 @@ function navOf(pane, hist) {
     const t = e.target.closest('.navT'), u = t && at(t);
     if (!u) return;
     bulge([...nav.children].indexOf(t));
-    const all = [...hist.querySelectorAll('.hm.user:not(.sys), .hm.claude:not(.sub)')], a = all[all.indexOf(u) + 1];
+    const all = [...hist.querySelectorAll('.hm.user:not(.sys), .hm.claude')], a = all[all.indexOf(u) + 1];
     const words = (x, n) => { const s = x.textContent.replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; };
     t.title = words(u, 40) + (a?.matches('.hm.claude') ? '\n' + words(a, 70) : '');
   });
@@ -4330,7 +4420,7 @@ function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, it
     }
     if ((m.role === 'user' && m.text) || m.role === 'img') { if (box.$chg) { drawChg(box.$chg); box.append(box.$chg.el); } box.$chg = null; }
     // Claude's answer begins (its words or its first tool call right after your message): marked as Claude's
-    if (['claude', 'tool', 'chunk'].includes(m.role) && box.lastElementChild?.matches('.hm.user, .hm.img'))
+    if (!box.$partial && ['claude', 'tool', 'chunk'].includes(m.role) && box.lastElementChild?.matches('.hm.user, .hm.img'))
       box.insertAdjacentHTML('beforeend', gpt?.mac ? `<div class="who"><i class="am">${macMark(gpt.mac)}</i>Claude</div>`
         : gpt?.gem ? `<div class="who"><i class="gm">${AGY_LOGO}</i>Gemini</div>`
         : gpt ? `<div class="who"><i class="gm">${OPENAI}</i>GPT</div>` : `<div class="who">${SPARK}Claude</div>`);
@@ -4342,7 +4432,6 @@ function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, it
       box.$partial.firstChild.appendData(m.text);
       continue;
     }
-    if (m.role === 'claude' && box.$partial) { box.$partial.remove(); box.$partial = null; }
     // a message of yours on the line an earlier one hung on, nothing answering that one: it was stopped and taken back
     // (the record keeps it, Claude doesn't), so it goes (the service leaves such out of what it reads at once)
     const mark = m.u ? ` data-p="${esc(m.p)}" data-u="${esc(m.u)}"` : '';
@@ -4370,19 +4459,17 @@ function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, it
       // ponytail: an answer's Markdown kept on it for 复制, its words twice in the page; on demand from the record if a long one weighs on a phone
       // a huge one (the service once cut those at 20,000 characters) folded as a long message of yours is: whole, 复制 too
       const fold = m.role === 'claude' && m.text.length > 20000, body = m.role === 'claude' && (fold ? `<div class="clip">${md(m.text)}</div><button class="more" data-more></button>` : md(m.text));
-      box.insertAdjacentHTML('beforeend', m.role === 'user' ? userHtml(m, mark) : m.role === 'claude'
+      const partial = m.role === 'claude' && box.$partial;
+      (partial || box).insertAdjacentHTML(partial ? 'beforebegin' : 'beforeend', m.role === 'user' ? userHtml(m, mark) : m.role === 'claude'
         ? `<div class="hm claude${fold ? ' long' : ''}"${mark} data-raw="${esc(m.text)}">${body}<button class="cpy" data-copy title="复制这段回答">${svg(I.copy)}</button></div>`
         : `<div class="hm ${m.role}"${mark}>${m.role === 'note' ? esc(m.text) : md(m.text)}</div>`);
+      if (partial) { partial.remove(); box.$partial = null; }
       continue;
     }
-    const words = []; // Claude's words since the turn's 过程 (or its start): on the way after all
-    let e = box.lastElementChild;
-    while (e?.matches('.hm.claude') && !/\n\s*\n/.test(e.textContent) && e.textContent.length <= 280) { words.unshift(e); e = e.previousElementSibling; }
-    let g = e?.matches('details.tools') ? e : null;
-    if (!g) { g = document.createElement('details'); g.className = 'tools'; g.innerHTML = '<summary></summary><div></div>'; if (words[0]) words[0].before(g); else box.append(g); }
-    const list = g.lastElementChild;
-    for (const w of words) { w.classList.add('sub'); list.append(w); }
-    const row = document.createElement('div'); row.className = 'hm tool'; list.append(row); toolRow(row, m);
+    // Only adjacent tools share a disclosure. Short progress messages are still replies.
+    let g = box.lastElementChild;
+    if (!g?.matches('details.tools')) { g = document.createElement('details'); g.className = 'tools'; g.innerHTML = '<summary></summary><div></div>'; box.append(g); }
+    const row = document.createElement('div'); row.className = 'hm tool'; g.lastElementChild.append(row); toolRow(row, m);
   }
   if (box.$chg) { drawChg(box.$chg); box.append(box.$chg.el); }
 }

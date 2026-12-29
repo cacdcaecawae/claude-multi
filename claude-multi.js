@@ -1339,8 +1339,8 @@ function listGpt(reg = load()) {
   return out.sort((a, b) => b.at - a.at);
 }
 // A GPT conversation's record as the page's messages (as history() makes Claude's): Codex's items in the order it wrote
-// them, by their place in its rollout (rollout_ordinal, as history's byte offsets): what you said, its replies (the ones on
-// the way too: the page folds those into 过程), a line per tool call named as Claude's are (the page counts them by
+// them, by their place in its rollout (rollout_ordinal, as history's byte offsets): what you said, its replies (including
+// progress messages), a line per tool call named as Claude's are (the page counts them by
 // name); thinking and helper agents' doings left out. A turn's end, with how long it took, at its own place. In pieces as
 // history's: {from} the newest, {end} what's before; the last `keep` messages first. One running (live): read up to an item
 // of its turn in progress still being written (a reply mid-stream), which waits for the next read; one that died mid-turn
@@ -4842,6 +4842,7 @@ async function web() {
       t.outAt = Date.now();
       send(t, 'agent', frame);
       const done = frame.items.find((m) => m.role === 'done'), ask = frame.ask?.key;
+      if (frame.settings) invalidate();
       if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
       if (gem && done && !done.continuing && !gemQuotaRead)
         gemQuotaRead = refreshGemQuota(g, agy).catch(() => {}).finally(() => { gemQuotaRead = null; });
@@ -5824,10 +5825,12 @@ async function web() {
           });
           throw e;
         }
-      } else if (b.op === 'answer') await a.answer(b.question, b.value);
+      } else if (b.op === 'configure') await a.configure(b);
+      else if (b.op === 'answer') await a.answer(b.question, b.value);
       else if (b.op === 'stop') await a.stop(b.token);
       else if (b.op === 'end') await a.close(true);
       else if (b.op === 'terminal') {
+        if (a.updating) throw new Error('正在修改对话设置，请稍后再试');
         if (a.state().busy) throw new Error('请等这轮结束或先停止，再切换到终端');
         if (a.state().ask) throw new Error('请先回答当前问题，再切换到终端');
         if (doing.has(b.id)) throw new Error('对话正在切换，请稍后再试');

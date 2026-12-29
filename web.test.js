@@ -52,6 +52,12 @@ const server = http.createServer((req, res) => {
       chatPosts.push(r);
       res.setHeader('content-type', 'application/json');
       if (r.op === 'send' && failSend) { res.statusCode = 400; return res.end(JSON.stringify({ err: 'busy', uncertain: failSend === 'unknown' })); }
+      if (r.op === 'configure') {
+        if (r.value === 'blocked') { res.statusCode = 400; return res.end(JSON.stringify({ err: '该模型暂不可用' })); }
+        const s = chat.settings;
+        chat.settings = { rev: s.rev + 1, controls: s.controls.map((c) => c.field === r.field ? { ...c, value: r.value } : c) };
+        frame({ settings: chat.settings, busy: false });
+      }
       res.end(JSON.stringify(r.op === 'terminal' ? { key: 'fixture', kind: 'pty', terminal: true, id: r.id } : {}));
     });
   }
@@ -784,10 +790,36 @@ const press = async (key, shift = false) => {
       await until("pre.el.querySelector('.hOld')?.textContent.includes('旧消息')");
     }
     assert.equal(await evaluate("pre.el.querySelectorAll('.hm.claude').length"), 2);
+    const progress = [{ role: 'user', text: '还在吗' }, { role: 'claude', text: '我先检查进度。' },
+      { role: 'tool', call: 'one', text: 'Read  a.txt' }, { role: 'tool', call: 'two', text: 'Read  b.txt' },
+      { role: 'claude', text: '刚查到上次保存的位置。' }, { role: 'tool', call: 'three', text: 'Bash  npm test', status: 'running' }];
+    frame({ items: [...progress.slice(0, 4), { role: 'chunk', text: '刚查到' }] });
+    await until("pre.el.querySelector('.chunk')?.textContent === '刚查到'");
+    frame({ items: progress.slice(4) });
+    const timeline = "[...pre.el.querySelectorAll('.hNew > .claude, .hNew > .tools')].map(e => e.matches('.tools') ? [e.open, e.querySelectorAll('.tool').length] : e.innerText.trim())";
+    await until("pre.el.querySelectorAll('.hNew .tool').length === 3");
+    assert.deepEqual(await evaluate(timeline), ['new-reply', progress[1].text, [false, 2], progress[4].text, [false, 1]]);
+    chat.items = progress;
+    await evaluate('pre.sleep(); pre.wake()');
+    await until("!pre.el.querySelector('.hNew').textContent.includes('new-reply')");
+    assert.deepEqual(await evaluate(timeline), [progress[1].text, [false, 2], progress[4].text, [false, 1]]);
+    if (!gem) {
+      frame({ items: [progress[0], { role: 'chunk', text: '查到' }, { role: 'user', text: '顺便看权限' }] });
+      frame({ items: [{ role: 'chunk', text: '了' }, { role: 'claude', text: '查到了。' }] });
+      await until("pre.el.querySelector('.hNew').textContent.includes('查到了。')");
+      assert.deepEqual(await evaluate("[...pre.el.querySelectorAll('.hNew > *')].slice(-4).map(e => e.textContent.trim())"),
+        ['还在吗', 'GPT', '查到了。', '顺便看权限']);
+    }
     await evaluate('closeConv(pre)');
     const user = { role: 'user', text: '按时间排序文章，并跑一下测试' };
     const run = { role: 'tool', call: 'c', text: 'Bash  npm test', status: 'running' };
-    chat = { items: [user, { role: 'tool', call: 'r', text: 'Read  src/PostList.tsx', status: 'completed' }, run], before: 2, commands: gem ? [{ name: 'compact', desc: '整理' }] : [] };
+    const mode = gem ? 'accept-edits' : 'full', name = gem ? '允许编辑' : '完全访问权限';
+    const settings = { rev: 1, controls: [
+      { field: 'model', value: 'one', options: [{ value: 'one', name: gem ? 'Gemini Flash' : 'GPT-6.3 Astra' }, { value: 'two', name: '第二个模型' }, { value: 'blocked', name: '<img src=x>' }] },
+      { field: 'thought_level', value: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+      { field: 'mode', value: 'ask', options: [{ value: 'ask', name: '请求批准' }, { value: mode, name, description: '这项操作将改变工作区的权限。' }] },
+    ] };
+    chat = { items: [user, { role: 'tool', call: 'r', text: 'Read  src/PostList.tsx', status: 'completed' }, run], before: 2, settings, commands: gem ? [{ name: 'compact', desc: '整理' }] : [] };
     const typed = inputs.length;
     if (gem) {
       failHistory = true;
@@ -802,6 +834,18 @@ const press = async (key, shift = false) => {
     assert.equal(openBodies.at(-1).chat, true);
     assert.equal(openBodies.at(-1).gem, gem);
     assert.equal(await evaluate("!!findAgent('.xterm')"), false);
+    assert.equal(await evaluate("findAgent('[data-v=term]').textContent"), '转到终端');
+    assert.equal(await evaluate("findAgent('[data-setting=thought_level]').textContent.trim()"), '思考 高');
+    const command = async (cmd) => {
+      await evaluate(`(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '${cmd}'; t.dispatchEvent(new Event('input')); })()`);
+      await press('Enter');
+      await until("!!findAgent('.agentPick') && !findAgent('.send textarea').value");
+    };
+    await command('/permissions');
+    assert.equal(await evaluate("!!findAgent('.agentPick [data-option]:enabled')"), false);
+    await press('Escape');
+    assert.equal(await evaluate("document.activeElement === findAgent('[data-setting=mode]') && findAgent('.go').dataset.m === 'stop'"), true);
+    assert.equal(chatPosts.length, 0);
     await evaluate("ha.say('/tmp 目录满了')");
     assert.equal(chatPosts.at(-1)?.text, '/tmp 目录满了');
     assert.equal(await evaluate("ha.say('/unsupported')"), false);
@@ -889,7 +933,7 @@ const press = async (key, shift = false) => {
     const tail = [{ role: 'claude', text: '测试未通过，**排序顺序**需要调整。' }, { role: 'done', status: 'interrupted', text: '5400' }];
     frame({ items: tail, busy: false });
     await until("!findAgent('.chunk') && !!findAgent('.took')?.textContent.includes('已停止')");
-    chat = { items: [user, result, change, ...tail], before: histFeed.length, busy: false };
+    chat = { items: [user, result, change, ...tail], before: histFeed.length, busy: false, settings };
     if (gem) {
       retryOpen = true;
       await evaluate('nativeEvents.close(); nativeEvents.onerror()');
@@ -900,6 +944,40 @@ const press = async (key, shift = false) => {
     } else await evaluate('ha.sleep(); ha.wake()');
     await until("ha.el.querySelectorAll('.hm.tool').length === 1");
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.hm.user').length, ha.el.querySelectorAll('.hm.claude').length, ha.el.querySelectorAll('.chg').length]"), [2, 2, 1]);
+    await command('/model');
+    assert.equal(await evaluate("!!findAgent('.agentPick img')"), false);
+    assert.equal(await evaluate("findAgent('.agentPick').getBoundingClientRect().right <= innerWidth && findAgent('.agentPick').getBoundingClientRect().left >= 0"), true);
+    await evaluate(`findAgent('[data-option="2"]').click()`);
+    await until("$('#toast').textContent.includes('暂不可用') && !findAgent('[data-setting=model]').disabled");
+    assert.equal(await evaluate("findAgent('[data-setting=model]').textContent.trim()"), settings.controls[0].options[0].name);
+    await evaluate(`findAgent('[data-setting=model]').click(); findAgent('[data-option="1"]').click()`);
+    await until("findAgent('[data-setting=model]').textContent.includes('第二个模型') && !findAgent('[data-setting=model]').disabled");
+    assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 1, field: 'model', value: 'two' });
+    await evaluate(`findAgent('[data-setting=thought_level]').click(); findAgent('[data-option="0"]').click()`);
+    await until("findAgent('[data-setting=thought_level]').textContent.includes('低') && !findAgent('[data-setting=mode]').disabled");
+    assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 2, field: 'thought_level', value: 'low' });
+    const count = chatPosts.length;
+    const chooseMode = `findAgent('[data-setting=mode]').click(); findAgent('[data-option="1"]').click()`;
+    await evaluate(chooseMode);
+    await until("document.activeElement.id === 'keepMode'");
+    await evaluate("$('#keepMode').click()");
+    assert.equal(chatPosts.length, count);
+    await evaluate(chooseMode);
+    frame({ busy: false, settings: { ...chat.settings, rev: 4 }, items: [{ role: 'note', text: '另一台设备已更改设置' }] });
+    await until("findAgent('.hNew').textContent.includes('另一台设备')");
+    await evaluate("$('#changeMode').click()");
+    await until("$('#toast').textContent.includes('设置已变化')");
+    assert.equal(chatPosts.length, count);
+    chat.settings.rev = 4;
+    await evaluate(chooseMode);
+    await evaluate("$('#changeMode').click()");
+    await until(`findAgent('[data-setting=mode]').getAttribute('aria-label').includes('${name}') && !findAgent('[data-setting=mode]').disabled`);
+    assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 4, field: 'mode', value: mode, confirmed: true });
+    if (gem) await call('Emulation.setDeviceMetricsOverride', { width: 320, height: 700, deviceScaleFactor: 1, mobile: true });
+    assert.equal(await evaluate("['.agentOpts', '[data-setting=mode] span', '[data-setting=thought_level] span'].every(s => findAgent(s).scrollWidth <= findAgent(s).clientWidth)"), true);
+    if (gem) await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await evaluate("ha.sleep(); ha.wake()");
+    await until(`!findAgent('.hNew').textContent.includes('另一台设备') && findAgent('[data-setting=mode]')?.getAttribute('aria-label').includes('${name}')`);
     failSend = gem ? true : 'unknown';
     await evaluate("ha.say('请修复测试')");
     assert.equal(await evaluate("findAgent('.send textarea').value"), '请修复测试');
@@ -917,6 +995,10 @@ const press = async (key, shift = false) => {
     await until("!ha.el.classList.contains('hist')");
     assert.equal(await evaluate("!!findAgent('.xterm')"), true);
     assert.equal(chatPosts.at(-1).op, 'terminal');
+    assert.equal(await evaluate("findAgent('[data-v=term]').textContent"), '同步终端');
+    assert.equal(await evaluate("!!findAgent('[data-setting]')"), false);
+    await evaluate("findAgent('[data-v=hist]').click(); findAgent('[data-v=term]').click()");
+    assert.equal(chatPosts.filter((p) => p.op === 'terminal').length, 1);
     await evaluate('closeConv(ha)');
     {
       const plan = { role: 'tool', call: 'plan', text: 'Plan  执行计划', status: 'completed', output: '✓ 甲' };
@@ -1215,8 +1297,9 @@ const press = async (key, shift = false) => {
   // row gone while its answer streams: held still; 停止: not
   const codex = (row) => `\x1b[2J\x1b[H› 写一篇短文\r\n\r\n${row}\r\n\r\n› Ask Codex to do anything\r\n`;
   historyId = 'GPT1'; histFeed = []; termGem = codex('• Working (3s • esc to interrupt)');
-  await both("state.sessions.push({ id: 'GPT1', gpt: true, title: 'GPT', acct: 0, cwd: 'C:/test', at: Date.now(), pid: 123 })"); // running (its busy not said yet)
-  await evaluate("window.hg = makeConv({ id: 'GPT1', gpt: true }, 'GPT'); addConv(focusG, hg)");
+  // Restore in the same tick as the session list. An older poll between two CDP calls can remove the fixture's PID.
+  await both("state.sessions.push({ id: 'GPT1', gpt: true, title: 'GPT', acct: 0, cwd: 'C:/test', at: Date.now(), pid: 123 })",
+    "window.hg = makeConv({ id: 'GPT1', gpt: true }, 'GPT'); addConv(focusG, hg)");
   await until("hg.live === 'busy'");
   assert.match(await evaluate("hg.el.querySelector('.live .busy')?.textContent"), /^GPT 正在回复 · \d+s$/);
   gemRes.write(`event: data\ndata: ${JSON.stringify(codex('• # 短文'))}\n\n`);
