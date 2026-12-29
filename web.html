@@ -4059,7 +4059,7 @@ function makeConv(body, title, opened) {
     panel.setAttribute('role', 'group'); panel.setAttribute('aria-label', a.title);
     panel.innerHTML = `<div class="questionNav"><span>${svg('<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1-2 2.8m0 3h.01"/>')}问题</span>
       ${count > 1 ? `<button class="ico" data-prev aria-label="上一题">${svg(I.down)}</button><span aria-live="polite"></span><button class="ico" data-next aria-label="下一题">${svg(I.down)}</button>` : ''}
-      <button class="ico" data-dismiss aria-label="关闭问题" title="关闭，不发送回答">${svg(I.close)}</button></div>
+      <button class="ico" data-dismiss aria-label="关闭问题" title="关闭，相当于跳过">${svg(I.close)}</button></div>
       ${questionFields(a)}<div class="questionActions"><button class="btn" data-skip>跳过</button><button class="btn primary" data-submit></button></div>`;
     const find = (s) => panel.querySelector(s), submit = find('[data-submit]'), skip = find('[data-skip]');
     const pages = bindQuestions(panel, a, draw);

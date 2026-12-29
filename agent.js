@@ -178,7 +178,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   let settings, updating = false, onSettings, threadSettings, models = [], modes = [], canPlan = false;
   let available = [], nextMode, savingMode, gemFull = false, nativeMode, canResume = false, canFork = false, inherited = '';
   // Codex may keep working or finish without sleeping after an async question.
-  const followUps = [], seenQuestions = new Set(), pendingAnswers = new Map();
+  const followUps = [], seenQuestions = new Set(), pendingAnswers = new Map(), skips = [];
   let steering, lastCarried, sleeping;
   let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
   const processes = new Map(), acpTools = new Map(), children = new Map();
@@ -746,7 +746,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const stopped = stopping;
     // Drop only questions from the interrupted turn. Earlier groups wait in order until answered or skipped.
     if (status !== 'completed') followUps.length = followUps.indexOf(lastCarried) + 1;
-    lastCarried = sleeping = null;
+    lastCarried = sleeping = null; skips.length = 0;
     processes.clear(); acpTools.clear();
     if (closed) children.clear();
     for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
@@ -929,6 +929,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (q.m) q.m.wait = [...questions.values()].some((other) => other.m === q.m);
     publish(...(q.m ? [q.m] : []));
     if (pushed) settleWake();
+    tellSkips();
   }
   function answer(key, value) {
     const [rpc, q] = questions.entries().next().value ?? [];
@@ -937,7 +938,9 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (card.async && value === null) {
       if (card.itemId) dismissQuestion?.(id, card.itemId);
       followUps.shift();
-      return publish();
+      if (started) skips.push(card);
+      publish();
+      return tellSkips();
     }
     if (card.options ? !card.options.some((o) => o.value === value) : !Array.isArray(value) || value.length !== card.questions.length
       || !value.every((v) => card.async && v === null || typeof v === 'string' && v.trim() && v.length <= 8192)) throw new Error('选项无效');
@@ -948,6 +951,13 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     }
     write({ id: rpc, result: q.decide(value) });
     resolved(rpc);
+  }
+  // Codex hears of a skip only from a message. Asleep, it would wait on for an answer; still at work, it may never need one.
+  function tellSkips() {
+    if (!sleeping || !skips.length || followUps.length || questions.size || steering || stopping) return;
+    const asked = skips.splice(0).flatMap((c) => c.questions.map((q) => q.text)).join('\n');
+    return send(asked + '\n跳过，请你自己判断并继续', token)
+      .catch((e) => { if (!closed) record({ role: 'note', text: '没能告诉 GPT 你跳过了问题，请发一句话让它继续：' + e.message }); });
   }
   // Each thread reports only the children it started itself, so a grandchild is announced on its parent's thread.
   function startChild(i, parent) {
@@ -997,7 +1007,8 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (i.type === 'sleep') {
       if (!done) sleeping = i.id;
       else if (sleeping === i.id) sleeping = null;
-      return publish();
+      publish();
+      return tellSkips();
     }
     if (done && i.type === 'exitedReviewMode' && typeof i.review === 'string') reviewResult = i.review;
     if (i.type === 'agentMessage' || i.type === 'plan') {

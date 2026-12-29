@@ -1576,6 +1576,53 @@ test('ABC without sleep stays actionable after the final message, answers or ski
   assert.equal(a.snapshot().ask, null);
 });
 
+test('a skip reaches Codex only when it sleeps on the question, now or later, and once', async (t) => {
+  const { a, put, tell, sent, replies } = fixture(t);
+  await a.ready; await a.send('start');
+  const ask = (id) => tell('item/completed', { item: { id, type: 'agentMessage', delivery: 'async', questions: [{ title: id + '？' }] } });
+  const nap = (id, done) => tell(done ? 'item/completed' : 'item/started', { item: { id, type: 'sleep' } });
+  const steers = () => sent.filter((m) => m.method === 'turn/steer').map((m) => m.params.input[0].text.split('\n'));
+  const skip = () => a.answer(a.state().ask.key, null);
+  // asleep on two: told once the last is gone, both named
+  ask('甲'); ask('乙'); nap('s1');
+  await skip();
+  assert.deepEqual([steers().length, a.state().waiting], [0, true]);
+  await skip();
+  assert.deepEqual(steers(), [['甲？', '乙？', '跳过，请你自己判断并继续']]);
+  assert.equal(a.snapshot().items.at(-1).role, 'user');
+  nap('s1', true); nap('s2');
+  assert.equal(steers().length, 1);
+  nap('s2', true);
+  // skipped while it still works: told when it goes to sleep, after an approval in the way
+  ask('丙'); await skip();
+  assert.equal(steers().length, 1);
+  tell('item/commandExecution/requestApproval', { command: 'git status' }, 91);
+  nap('s3');
+  assert.equal(steers().length, 1);
+  a.answer(a.state().ask.key, 'decline');
+  await sleep(0);
+  assert.deepEqual(steers().at(-1), ['丙？', '跳过，请你自己判断并继续']);
+  nap('s3', true);
+  ask('己'); await skip(); nap('s6');
+  await sleep(0);
+  assert.equal(steers().at(-1)[0], '己？'); // the sleep itself sends it
+  nap('s6', true);
+  // refused: said so, not lost in silence
+  replies['turn/steer'] = undefined;
+  ask('丁'); nap('s4');
+  const refused = skip();
+  put({ id: sent.at(-1).id, error: { message: 'no' } });
+  await refused;
+  assert.match(a.snapshot().items.at(-1).text, /没能告诉 GPT.*no/);
+  nap('s4', true);
+  // its turn over: nothing left to tell the next one
+  ask('戊'); await skip();
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  const n = steers().length;
+  await a.send('next'); nap('s5');
+  assert.equal(steers().length, n);
+});
+
 test('Rejected answers keep pending questions for retry, closed sessions invalidate them', async (t) => {
   const { a, tell, sent, replies, put } = fixture(t);
   await a.ready; await a.send('start');
