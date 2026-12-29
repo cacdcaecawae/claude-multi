@@ -19,6 +19,8 @@ let claudeRes = null; // the last Claude terminal's stream, to show more on it l
 const inputs = []; // what was typed into the terminals (/api/input), in order
 const openBodies = []; // what each open asked for
 let chat, chatStream, failSend = false, retryOpen = false, failHistory = false;
+const mcpPosts = [], skillRequests = [];
+let chatSkills = [];
 const chatPosts = [], frame = (data) => chatStream.write(`event: agent\ndata: ${JSON.stringify({ id: 'thread', busy: true, token: data.busy === false ? null : 'turn', items: [], ...data })}\n\n`);
 let histHang = false, hung = null; // the next history read never answered (a phone's request left hanging); that one
 // set: the record, each read given what's past its from (as the service's: a read thrown away, or a closed one's still on
@@ -37,6 +39,7 @@ let stateHold = null, stateHeld = false; // a promise: the next /api/state answe
 // an API 额度 one as the service has it (/api/sdk), and what the page sent it: messages, answers, 停止
 let stopResult, rejectAnswer = false, sdkState = { busy: false }; const sdkPosts = [];
 const cmdAsks = []; // whose commands / asked for, in turn
+let branchOpen; // an already started replacement tab with a different key and conversation id
 const CMDS = [{ name: 'usage', desc: 'Show usage', hint: '' }, { name: 'usage-credits', desc: 'Credits', hint: '' }, { name: 'clear', desc: 'Start anew', hint: '[name]' }, { name: 'status', desc: 'Status', hint: '' }];
 dirs['D:\\figs'] = { path: 'D:\\figs', up: 'D:\\', dirs: ['D:\\figs\\old'], files: ['图7.pptx', 'a.png', 'x.exe'] };
 dirs['C:/test'] = { path: 'C:/test', up: 'C:/', dirs: ['C:/test/sub'], files: ['a.png', 'b.md'] }; // conversation A's folder
@@ -46,12 +49,26 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/input') { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { try { inputs.push(JSON.parse(b).data); } catch {} }); }
   if (url.pathname === '/api/open') { opens++; let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { try { openBodies.push(JSON.parse(b)); } catch {} }); }
   if (url.pathname === '/api/open' && retryOpen) { retryOpen = false; res.statusCode = 503; return res.end('{"err":"对话正在切换","retry":true}'); }
+  if (url.pathname === '/api/open' && branchOpen) {
+    if (branchOpen.err) res.statusCode = 400;
+    return res.end(JSON.stringify(branchOpen));
+  }
   if (url.pathname === '/api/agent') {
     let b = ''; req.on('data', (d) => (b += d));
     return req.on('end', () => {
       const r = JSON.parse(b);
-      chatPosts.push(r);
       res.setHeader('content-type', 'application/json');
+      if (r.op === 'skills') {
+        skillRequests.push(r);
+        return res.end(JSON.stringify({ skills: chatSkills }));
+      }
+      if (r.op === 'mcp') {
+        mcpPosts.push(r);
+        if (r.act === 'login') return res.end(JSON.stringify({ authorizationUrl: 'https://login.test/authorize?state=demo' }));
+        return res.end(JSON.stringify({ servers: [{ name: 'echo', status: r.act === 'disable' ? 'disabled' : 'connected', tools: ['echo'], version: 'v1' },
+          { name: 'remote', status: 'authenticationRequired', tools: [], login: true }] }));
+      }
+      chatPosts.push(r);
       if (r.op === 'send' && failSend) { res.statusCode = 400; return res.end(JSON.stringify({ err: 'busy', uncertain: failSend === 'unknown' })); }
       if (r.op === 'configure') {
         if (r.value === 'blocked') { res.statusCode = 400; return res.end(JSON.stringify({ err: '该模型暂不可用' })); }
@@ -101,6 +118,10 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/term') {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (url.searchParams.get('key') === 'native') { chatStream = res; frame({ ...chat, reset: true }); return; }
+    if (url.searchParams.get('key') === 'branch-key') {
+      res.write('event: agent\ndata: {"id":"child","items":[],"before":0,"reset":true,"busy":false}\n\n');
+      return;
+    }
     res.write('event: size\ndata: {"w":100,"h":30,"kind":"pty"}\n\n');
     // Claude Code's copies (OSC 52): one in the output sent again on connecting, one live after it
     const osc = (t) => `event: data\ndata: ${JSON.stringify(`x\x1b]52;c;${Buffer.from(t).toString('base64')}\x07y`)}\n\n`;
@@ -926,15 +947,132 @@ const press = async (key, shift = false) => {
     await press('Escape');
     assert.equal(await evaluate("document.activeElement === findAgent('[data-setting=mode]') && findAgent('.go').dataset.m === 'stop'"), true);
     assert.equal(chatPosts.length, 0);
+    frame({ busy: false });
+    await until("ha.live !== 'busy'");
+    await evaluate("(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '/mcp'; t.dispatchEvent(new Event('input')); })()");
+    await press('Enter');
+    await until("!!document.querySelector('#sheet.on .mcpPanel details code') && !findAgent('.send textarea').value");
+    assert.deepEqual(mcpPosts.at(-1), { op: 'mcp', act: 'list', key: 'native', id: 'thread' });
+    assert.equal(await evaluate("document.querySelector('.mcpPanel details code').textContent"), 'echo');
+    assert.equal(await evaluate("!!document.querySelector('[data-mcp-act=reload]')"), !gem);
+    const mcpClick = (act) => evaluate(`document.querySelector('[data-mcp-act=${act}]').click()`);
+    if (!gem) {
+      await mcpClick('reload');
+      await until("!!document.querySelector('[data-mcp-act=login]')");
+      assert.equal(mcpPosts.at(-1).act, 'reload');
+      await mcpClick('login');
+      await until("!!document.querySelector('.mcpPanel a[rel~=noreferrer]')");
+      assert.equal(mcpPosts.at(-1).name, 'remote');
+      assert.equal(await evaluate("document.querySelector('.mcpPanel a').href"), 'https://login.test/authorize?state=demo');
+      await mcpClick('refresh');
+      await until("!!document.querySelector('[data-mcp-act=disable]')");
+    }
+    await mcpClick('disable');
+    assert.equal(await evaluate(`document.querySelector('.mcpPanel').textContent.includes('${gem ? '所有 Gemini 账号' : '当前 GPT 账号'}')`), true);
+    await mcpClick('cancel');
+    assert.equal(mcpPosts.at(-1).act, 'list');
+    await mcpClick('disable');
+    await mcpClick('confirm');
+    await until("!!document.querySelector('[data-mcp-act=enable]')");
+    assert.deepEqual(mcpPosts.at(-1), { op: 'mcp', act: 'disable', key: 'native', id: 'thread', name: 'echo', version: 'v1', confirmed: true });
+    await mcpClick('close');
+    assert.equal(chatPosts.length, 0);
+    frame({});
+    await until("ha.live === 'busy'");
     await evaluate("ha.say('/tmp 目录满了')");
     assert.equal(chatPosts.at(-1)?.text, '/tmp 目录满了');
     assert.equal(await evaluate("ha.say('/unsupported')"), false);
     assert.equal(await evaluate("ha.say('/model gpt-x')"), false); // a command with words after it: not a message either
+    assert.equal(await evaluate("ha.say('/Default 帮我改文件')"), false);
+    await evaluate("findAgent('.send textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',isComposing:true,bubbles:true}))");
     assert.equal(chatPosts.at(-1).text, '/tmp 目录满了');
+    {
+      const before = chatPosts.length;
+      chatSkills = gem ? [{ name: 'team:tidy', desc: '整理数据', source: '插件' }] :
+        [{ name: 'tidy', desc: '整理数据', label: '数据整理', source: '项目', id: '1'.repeat(32) },
+         { name: 'tidy', desc: '<img src=x>', source: '用户', id: '2'.repeat(32) }];
+      frame({ skillsChanged: true });
+      await evaluate(`window.draftForSkill = (v,i=v.length) => { const t=findAgent('.send textarea'); t.focus(); t.value=v;
+        t.setSelectionRange(i,i); t.dispatchEvent(new Event('input')); }; draftForSkill('/')`);
+      await until("!!findAgent('.slash:not([hidden]) .skill')");
+      assert.equal(await evaluate("findAgent('.slash').querySelectorAll('img').length"), 0);
+      assert.equal(await evaluate("findAgent('.slash').textContent.includes('指令') && findAgent('.slash').textContent.includes('技能')"), true);
+      await evaluate("findAgent('.slash [data-only]').click()");
+      assert.ok(await evaluate("!findAgent('.slash').textContent.includes('/model') && document.getElementById(findAgent('.send textarea').getAttribute('aria-activedescendant')).querySelector('.skill') !== null"));
+      await press('Escape');
+      assert.ok(await evaluate("!findAgent('.send textarea').hasAttribute('aria-activedescendant')"));
+      const reads = skillRequests.length;
+      for (const word of ['$HOME', 'echo $5', 'echo $(pwd)', 'x$tidy', '/tmp/test']) {
+        await evaluate(`draftForSkill(${JSON.stringify(word)})`);
+        assert.equal(await evaluate("findAgent('.slash').hidden"), true, word);
+      }
+      await evaluate("draftForSkill('$')");
+      assert.equal(await evaluate("findAgent('.slash').hidden"), gem);
+      if (!gem) {
+        assert.equal(await evaluate("findAgent('.slash').querySelectorAll('[data-slash]').length"), 2);
+        assert.equal(await evaluate("findAgent('.slash').textContent.includes('/model')"), false);
+        await evaluate("draftForSkill('$整理')");
+        assert.equal(await evaluate("findAgent('.slash .skill').textContent"), '$tidy');
+        await press('Escape');
+        assert.equal(await evaluate("findAgent('.slash').hidden"), true);
+      }
+      const token = gem ? '/team:tidy' : '$tidy';
+      const draft = '请用 ' + token + '检查结果';
+      await evaluate(`draftForSkill(${JSON.stringify(draft)}, ${draft.indexOf('dy')})`);
+      if (!gem) await press('ArrowDown');
+      await press('Enter');
+      const message = '请用 ' + token + ' 检查结果';
+      assert.equal(await evaluate("findAgent('.send textarea').value"), message);
+      assert.equal(await evaluate("findAgent('.skillInk mark').textContent"), token);
+      assert.equal(chatPosts.length, before); // mid-text completions never send
+      assert.equal(skillRequests.length, reads);
+      failSend = true;
+      await evaluate("findAgent('.go').click()");
+      await until("!!findAgent('.skillInk mark') && findAgent('.send textarea').value.includes('检查结果') && $('#toast').textContent.includes('busy')");
+      failSend = false;
+      await evaluate("findAgent('.go').click()");
+      for (let i = 0; i < 40 && chatPosts.length < before + 2; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(chatPosts.at(-1).text, message);
+      assert.deepEqual(chatPosts.at(-1).skills, gem ? undefined : ['2'.repeat(32)]);
+      await until("findAgent('.go').dataset.m === 'stop' && !findAgent('.skillInk mark')");
+      await evaluate("draftForSkill('/skills')");
+      await press('Enter');
+      await until("!!findAgent('.slash:not([hidden]) .skill')");
+      await evaluate("findAgent('.slash .skill').click()");
+      assert.equal(await evaluate("findAgent('.send textarea').value"), token + ' ');
+      await press('Backspace');
+      assert.equal(await evaluate("findAgent('.send textarea').value"), '');
+      assert.equal(chatPosts.length, before + 2);
+      if (!gem) {
+        await evaluate("draftForSkill('请用 $tidy.检查',6); findAgent('.slash .skill').click()");
+        assert.equal(await evaluate("findAgent('.send textarea').value"), '请用 $tidy .检查');
+        await evaluate("draftForSkill('$ti');findAgent('.slash .skill').click();draftForSkill('$tidy $ti');findAgent('[data-slash=\"1\"]').click()");
+        await evaluate("findAgent('.send textarea').setSelectionRange(6,6)");
+        await press('Backspace');
+        assert.equal(await evaluate("findAgent('.send textarea').value"), '$tidy ');
+        await evaluate("findAgent('.go').click()");
+        await until("findAgent('.go').dataset.m === 'stop'");
+        assert.deepEqual(chatPosts.at(-1).skills, ['2'.repeat(32)]);
+        await evaluate("draftForSkill('$ti');findAgent('.slash .skill').click();draftForSkill('$tidy.md')");
+        assert.ok(await evaluate("!findAgent('.skillInk mark')"));
+        await evaluate("draftForSkill('$ti');findAgent('.slash .skill').click();draftForSkill('/review $tidy ');findAgent('.go').click()");
+        await until("$('#toast').textContent.includes('只接受文字') && !!findAgent('.skillInk mark')");
+        assert.equal(chatPosts.length, before + 3);
+        await evaluate("draftForSkill('')");
+      }
+      chatSkills = [];
+    }
     if (gem) {
       const searched = cmdAsks.length;
       await evaluate("(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '/'; t.dispatchEvent(new Event('input')); })()");
-      await until("findAgent('[data-slash]')?.textContent.includes('/compact')");
+      await until("findAgent('.slash')?.textContent.includes('/compact')");
+      frame({ commands: null, skillsChanged: true });
+      await until("findAgent('.slash').textContent.includes('等待 agy 确认') && !findAgent('.slash').textContent.includes('/compact')");
+      assert.equal(await evaluate("ha.say('/goal 测试')"), false);
+      frame({ commands: [{ name: 'goal', desc: '设置目标' }], skillsChanged: true });
+      await until("!findAgent('.slash').textContent.includes('等待 agy 确认') && findAgent('.slash').textContent.includes('/goal')");
+      assert.equal(await evaluate("ha.say('/goal 测试')"), true);
+      assert.equal(chatPosts.at(-1).text, '/goal 测试');
       assert.equal(cmdAsks.length, searched);
       await evaluate("findAgent('.send textarea').value = ''; findAgent('.send textarea').dispatchEvent(new Event('input')); ha.say('紧接着检查日期')");
       assert.deepEqual(chatPosts.at(-1), { op: 'send', id: 'thread', key: 'native', token: 'turn', text: '紧接着检查日期' });
@@ -1049,7 +1187,7 @@ const press = async (key, shift = false) => {
     } else await evaluate('ha.sleep(); ha.wake()');
     await until("ha.el.querySelectorAll('.hm.tool').length === 1");
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.hm.user').length, ha.el.querySelectorAll('.hm.claude').length, ha.el.querySelectorAll('.chg').length]"), [2, 2, 1]);
-    await command('/model');
+    await command('/MoDeL');
     assert.equal(await evaluate("!!findAgent('.agentPick img')"), false);
     assert.equal(await evaluate(`(() => { const s=findAgent('.agentPick input'); s.value='Blocked'; s.dispatchEvent(new Event('input')); return findAgent('.agentPick [data-option]:not([hidden])').textContent.trim(); })()`), '<img src=x>');
     assert.equal(await evaluate("findAgent('.agentPick').getBoundingClientRect().right <= innerWidth && findAgent('.agentPick').getBoundingClientRect().left >= 0"), true);
@@ -1097,6 +1235,24 @@ const press = async (key, shift = false) => {
     await until("!findAgent('.send textarea').value && !localStorage.getItem('cm-draft:thread')");
     assert.deepEqual(chatPosts.at(-1), { op: 'send', id: 'thread', key: 'native', text: '请修复测试' });
     assert.equal(inputs.length, typed);
+    // History is provider-specific; quota follows the account id even after the account list was reordered.
+    const sentBeforePanels = chatPosts.filter((p) => p.op === 'send').length;
+    assert.deepEqual(await evaluate(`(async () => {
+      const saved = state, line = findAgent('.send textarea'), gem = ${gem};
+      const enter = (v) => { line.value = v; line.dispatchEvent(new Event('input')); return findAgent('.go').onclick(); };
+      const hit = { title: '登录', cwd: 'C:/test', acct: 0, at: Date.now() };
+      state = { ...saved, sessions: [{ ...hit, id: 'other', gpt: gem, gem: !gem }, { ...hit, id: 'ours', gpt: !gem, gem },
+          { ...hit, id: 'thread', title: '当前', accountId: 'active', gpt: !gem, gem }],
+        [gem ? 'gemini' : 'gpt']: [{ id: 'old', label: 'wrong' }, { id: 'active', label: 'me', windows: [{ k: 'five_hour', pct: 31, reset: '1小时' }] }] };
+      try {
+        await enter('/resume 登录');
+        const out = [$('#findIn')?.value, ...[...document.querySelectorAll('#findList [data-open]')].map(r => r.dataset.open)];
+        sheetOff();
+        await enter('/usage');
+        return [...out, $('#sheetIn .cardHead b')?.textContent, $('#sheetIn .win b')?.textContent, line.value];
+      } finally { sheetOff(); state = saved; }
+    })()`), ['登录', 'ours', gem ? 'A2' : 'G2', '31%', '']);
+    assert.equal(chatPosts.filter((p) => p.op === 'send').length, sentBeforePanels);
     if (!gem) {
       chat.settings.controls.push({field:'plan', value:'default', options:[{value:'default'},{value:'plan'}]},
         {field:'speed', value:'default', options:[{value:'default'},{value:'priority'}]});
@@ -1112,6 +1268,91 @@ const press = async (key, shift = false) => {
       await evaluate("findAgent('.planBadge').click()");
       await until("findAgent('.planBadge').hidden");
       assert.equal(chatPosts.at(-1).value,'default');
+
+      const cmd = async (text) => {
+        await evaluate(`(() => {const t = findAgent('.send textarea'); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event('input')); findAgent('.go').click()})()`);
+        await until("!findAgent('.send textarea').value");
+      };
+      const sentCmd = async (data) => {
+        for (let i = 0; i < 40 && (chatPosts.at(-1)?.name !== data.name || chatPosts.at(-1)?.action !== data.action || chatPosts.at(-1)?.cancel !== data.cancel); i++)
+          await new Promise((r) => setTimeout(r, 50));
+        assert.deepEqual(chatPosts.at(-1), { op: 'command', id: 'thread', key: 'native', ...data });
+      };
+      for (const [text, field, value] of [['/Model one','model','one'],['/EFFORT 高','thought_level','high'],['/fast off','speed','default']]) {
+        await cmd(text);
+        assert.deepEqual([chatPosts.at(-1).field, chatPosts.at(-1).value], [field, value]);
+      }
+      frame({ busy: false, settings: { ...chat.settings, controls: chat.settings.controls.filter((c) => c.field !== 'thought_level') } });
+      await until("!findAgent('[data-setting=thought_level]')");
+      await command('/fast');
+      assert.ok(await evaluate("!!findAgent('.agentPick [data-fast]') && !findAgent('.agentPick input[type=range]')"));
+      await press('Escape');
+      const beforeEffort = chatPosts.length;
+      await evaluate("draftForSkill('/effort low');findAgent('.go').click()");
+      await until("$('#toast').textContent.includes('不支持 /effort')");
+      assert.equal(chatPosts.length, beforeEffort);
+      chatSkills = [{ name: 'tidy', id: '3'.repeat(32) }];
+      frame({ busy: false, settings: chat.settings, skillsChanged: true });
+      await evaluate("draftForSkill('/PLAN $ti')");
+      await until("!!findAgent('.slash .skill')");
+      await evaluate("findAgent('.slash .skill').click();findAgent('.go').click()");
+      await until("!findAgent('.planBadge').hidden && !findAgent('.send textarea').value");
+      assert.deepEqual([chatPosts.at(-1).text, chatPosts.at(-1).skills], ['$tidy', ['3'.repeat(32)]]);
+      await until("!!findAgent('[data-setting=model]:enabled')");
+      await cmd('/default /review 请解释这个指令');
+      assert.equal(chatPosts.at(-1).text, '/review 请解释这个指令');
+      chatSkills = [];
+      await cmd('/review 检查未提交的改动');
+      await sentCmd({ name: 'review', text: '检查未提交的改动' });
+      frame({ busy: true, commandTurn: 'review' });
+      await until("ha.live === 'busy' && findAgent('.live').textContent.includes('正在审查')");
+      await cmd('/compact');
+      await sentCmd({ name: 'compact', token: 'turn' });
+      frame({ compactQueued: true });
+      frame({ items: [{ role: 'note', text: '压缩前仍在执行' }] });
+      await until("!!findAgent('[data-cancel-compact]') && findAgent('.hNew').textContent.includes('压缩前仍在执行')");
+      await evaluate("findAgent('[data-cancel-compact]').click()");
+      await sentCmd({ name: 'compact', token: 'turn', cancel: true });
+      frame({ commandTurn: 'compact', compactQueued: false });
+      await until("findAgent('.live').textContent.includes('正在压缩上下文') && !!findAgent('.live [data-cancel]')");
+      frame({ busy: false, compactQueued: false });
+      await until("!findAgent('[data-cancel-compact]')");
+      await evaluate("draftForSkill('/goal PAUSE');findAgent('.go').click()");
+      await until("$('#toast').textContent.includes('还没有目标')");
+      await cmd('/goal');
+      await until("!!$('#sheet.on #goalSet:disabled')");
+      await evaluate("$('#goalText').value='确保测试通过'; $('#goalText').dispatchEvent(new Event('input')); $('#goalSet').click()");
+      await sentCmd({ name: 'goal', action: 'set', text: '确保测试通过', rev: 0 });
+      await until("!$('#sheet.on')");
+      const goal = { objective: '<img src=x> ' + '确认'.repeat(200), status: 'active', rev: 1 };
+      frame({ goal });
+      await until("!!findAgent('[data-goal=pause]')");
+      assert.equal(await evaluate("!findAgent('.cxTasks img') && findAgent('.cxTasks').scrollWidth <= findAgent('.cxTasks').clientWidth"), true);
+      await evaluate("findAgent('[data-goal=pause]').click()");
+      await sentCmd({ name: 'goal', action: 'pause', rev: 1 });
+      frame({ goal: { ...goal, status: 'paused', rev: 2 } });
+      await until("!!findAgent('[data-goal=resume]:disabled')");
+      frame({ busy: false });
+      await until("!!findAgent('[data-goal=resume]:enabled')");
+      await cmd('/GOAL RESUME');
+      await sentCmd({ name: 'goal', action: 'resume', rev: 2 });
+      frame({ busy: false, goal: { ...goal, rev: 3 } });
+      await until("!!findAgent('[data-goal=pause]')");
+      await evaluate("findAgent('[data-goal=open]').click(); $('#goalClear').click()");
+      assert.equal(await evaluate("$('#goalText').value"), goal.objective);
+      frame({ busy: false, goal: { ...goal, status: 'complete', rev: 4 } });
+      await until("findAgent('.cxTasks').textContent.includes('已完成')");
+      await evaluate("$('#goalClear').click()");
+      await until("$('#toast').textContent.includes('目标已变化')");
+      assert.equal(chatPosts.at(-1).action, 'resume');
+      await evaluate("$('#goalBack').click()");
+      await cmd('/goal clear');
+      assert.equal(await evaluate("$('#goalClear').textContent"), '确认清除');
+      assert.equal(chatPosts.at(-1).action, 'resume');
+      await evaluate("$('#goalClear').click()");
+      await sentCmd({ name: 'goal', action: 'clear', rev: 4 });
+      frame({ busy: false, goal: null });
+      await until("!$('#sheet.on') && !findAgent('.cxTasks')");
     }
     const pending = chat.settings.controls.map((o) => o.field === 'mode' ? { ...o, activeValue: 'ask', activeName: '请求批准' } : o);
     frame({ busy: true, settings: { rev: chat.settings.rev + 1, controls: pending } });
@@ -1137,8 +1378,45 @@ const press = async (key, shift = false) => {
       await evaluate('closeConv(copyTab)');
       await until("focusG.active === ha && !!findAgent('[data-setting]') && ha.where() === 'agent'");
     }
+    const beforeBranch = opens;
+    await evaluate(`window.askBranch = cmd => {
+      const line = findAgent('.send textarea');
+      line.value = cmd; line.dispatchEvent(new Event('input')); findAgent('.go').click();
+    }; askBranch('/clear')`);
+    await evaluate(gem ? "$('#branchCancel').click()" : "$('#branchCancel').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+    assert.ok(await evaluate("!$('#sheet').classList.contains('on') && findAgent('.send textarea').value === '/clear'"));
+    assert.equal(opens, beforeBranch);
+    branchOpen = { err: '测试启动失败' };
+    await evaluate("askBranch('/new'); $('#branchGo').click()");
+    await until("$('#toast').textContent.includes('测试启动失败')");
+    assert.ok(await evaluate("!ha.closed && focusG.active === ha && findAgent('.send textarea').value === '/new'"));
+    branchOpen = { key: 'branch-key', id: 'child', kind: 'agent' };
+    if (!gem) {
+      await evaluate("draftForSkill('/btw'); findAgent('.slash [data-slash]').click()");
+      assert.ok(await evaluate("!$('#sheet.on') && findAgent('.send textarea').value === '/btw '"));
+      await evaluate("askBranch('/fork 旁问')");
+      await until("$('#toast').textContent.includes('单独使用')");
+      assert.equal(await evaluate("findAgent('.send textarea').value"), '/fork 旁问');
+      await evaluate("askBranch('> 原文\\n\\n    /side 缩进代码')");
+      await until("findAgent('.go').dataset.m === 'send' && !findAgent('.send textarea').value");
+      assert.equal(chatPosts.at(-1).text, '> 原文\n\n    /side 缩进代码');
+      await evaluate("askBranch('> 原文\\n> 第二行\\n\\n/BtW 旁问'); $('#branchGo').click()");
+      await until("focusG.active?.id === 'child' && !findAgent('.send textarea').value");
+      assert.ok(await evaluate("!ha.closed && focusG.active.where() === 'agent' && ha.id === 'thread'"));
+      assert.deepEqual(openBodies.at(-1).fork, { key: 'native', id: 'thread' });
+      assert.equal(openBodies.at(-1).chat, true);
+      assert.deepEqual(chatPosts.at(-1), { key: 'branch-key', id: 'child', op: 'send', text: '> 原文\n> 第二行\n\n旁问' });
+      await evaluate("closeConv(focusG.active)");
+      await until("focusG.active === ha && !!findAgent('[data-setting]')");
+    }
+    await evaluate("askBranch('/clear'); $('#branchGo').click()");
+    await until("ha.closed && focusG.active?.where() === 'agent' && !localStorage.getItem('cm-draft:thread')");
+    assert.deepEqual(openBodies.at(-1).branch, { key: 'native', id: 'thread' });
+    assert.equal(openBodies.at(-1).gem, gem);
+    assert.equal(opens, beforeBranch + (gem ? 2 : 3)); // reuse the prepared key, no second open
     assert.ok(!chatPosts.some((m) => m.op === 'terminal' || m.op === 'end'));
-    await evaluate('closeConv(ha)');
+    await evaluate('closeConv(focusG.active)');
+    branchOpen = null;
     {
       const plan = { role: 'tool', call: 'plan', text: 'Plan  执行计划', status: 'completed', output: '✓ 甲' };
       const bg = { ...run, call: 'bg', status: 'background' };
@@ -1607,7 +1885,10 @@ const press = async (key, shift = false) => {
   await evaluate("preview('D:\\\\figs'); preview('D:\\\\figs\\\\a.png')"); await new Promise((r) => setTimeout(r, 300));
   await click(await at('#peek .pvTab.on .x')); assert.equal(await pvTabs(), 'figs');
   await evaluate("preview('D:\\\\figs\\\\a.png')"); await click(await at('#peek [data-pvt="0"] .x')); assert.equal(await pvTabs(), 'a.png');
-  await evaluate("preview('D:\\\\figs')"); await click(await at('#peek [data-pv=min]'));
+  await evaluate("preview('D:\\\\figs'); window.pvCloseButton = document.querySelector('#peek [data-pvx]')");
+  await click(await at('#peek [data-pv=min]'));
+  await until('pv.on.dir');
+  assert.ok(await evaluate('pvCloseButton.isConnected')); // loading a folder must not replace a button mid-click
   assert.equal(await evaluate("[document.querySelector('#peek').offsetWidth < 60, document.querySelector('#pvSash').hidden].join()"), 'true,true');
   assert.equal(await pvTabs(), 'a.png,figs min');
   await click(await at('#peek [data-pvt="0"] .x')); assert.equal(await pvTabs(), 'figs min');

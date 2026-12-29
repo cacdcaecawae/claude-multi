@@ -7,7 +7,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { connectAgent, codexCommand, textEdit } = require('./agent');
 
 // Exercise both sides of the stdio boundary, including arbitrary UTF-8 splits, without a login.
-function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus) {
+function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus, options = {}) {
   let proc;
   const launches = [];
   const replies = {};
@@ -45,10 +45,144 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
     proc.stdin.once('finish', () => proc.emit('close', 0));
     return proc;
   }
-  const a = connectAgent(launch(false), { gem, resume, cwd, restartGem: launch, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough, wakeStatus });
+  const a = connectAgent(launch(false), { gem, resume, cwd, restartGem: launch, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough, wakeStatus, ...options });
   t.after(() => a.close());
   return { a, id, put, tell, update, sent, events, proc, replies, launches };
 }
+
+test('Codex MCP exposes names and status, scopes requests to the current thread and guards account changes', async (t) => {
+  const fs = require('fs/promises'), path = require('path'), os = require('os');
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), 'cm-mcp-config-')), file = path.join(codexHome, 'config.toml');
+  await fs.writeFile(file, '');
+  t.after(async () => { await fs.unlink(file); await fs.rmdir(codexHome); });
+  const { a, replies, sent, id } = fixture(t, false, null, false, null, null, { codexHome });
+  await a.ready;
+  const version = 'sha256:' + 'a'.repeat(64), entry = { enabled: true, command: 'secret' };
+  const config = { mcp_servers: { echo: entry, plugin: entry, 'evil.key': entry, project: entry } };
+  const row = { runtimeStatus: 'connected', tools: { ping: { description: 'secret' } }, httpUrl: 'https://test/?token=secret', toolsError: 'secret' };
+  replies['config/read'] = { config, layers: [{ name: { type: 'user', file }, config, version },
+    { name: { type: 'project' }, config: { mcp_servers: { project: entry } } }] };
+  replies['mcpServerStatus/list'] = { data: [
+    { ...row, name: 'echo' }, { ...row, name: 'plugin', pluginId: 'plugin' }, { ...row, name: 'evil.key' },
+    { ...row, name: 'project' }, { name: 'remote', authStatus: 'notLoggedIn', runtimeStatus: 'authenticationRequired' }
+  ] };
+  const { servers } = await a.mcp({ act: 'list', threadId: 'wrong' });
+  assert.deepEqual(sent.at(-2).params, { threadId: id, cursor: null, detail: 'toolsAndAuthOnly' });
+  assert.doesNotMatch(JSON.stringify(servers), /secret/);
+  assert.deepEqual(servers[0], { name: 'echo', status: 'connected', tools: ['ping'], version });
+  assert.equal(servers[4].login, true);
+  const change = { act: 'disable', name: 'echo', confirmed: true, version };
+  for (const other of [{ name: 'evil.key' }, { name: 'plugin' }, { name: 'project' }, { name: 'missing' }, { act: 'enable' },
+    { confirmed: false }, { version: 'stale' }, { act: 'config/value/write' }]) await assert.rejects(a.mcp({ ...change, ...other }));
+  assert.equal(sent.some((m) => m.method === 'config/value/write'), false);
+  replies['config/value/write'] = { status: 'ok' };
+  replies['config/mcpServer/reload'] = {};
+  await a.mcp({ ...change, keyPath: 'other', value: true });
+  assert.deepEqual(sent.find((m) => m.method === 'config/value/write').params,
+    { keyPath: 'mcp_servers.echo.enabled', value: false, expectedVersion: version, mergeStrategy: 'upsert' });
+  assert.ok(sent.some((m) => m.method === 'config/mcpServer/reload'));
+  for (const url of ['javascript:alert(1)', 'https://u:pw@host/', 'https://test/?access_token=secret']) {
+    replies['mcpServer/oauth/login'] = { authorizationUrl: url };
+    await assert.rejects(a.mcp({ act: 'login', name: 'remote' }), /登录地址/);
+  }
+  const url = 'https://login.test/authorize?state=sample';
+  replies['mcpServer/oauth/login'] = { authorizationUrl: url };
+  assert.deepEqual(await a.mcp({ act: 'login', name: 'remote', scopes: ['x'] }), { authorizationUrl: url });
+  assert.deepEqual(sent.at(-1).params, { threadId: id, name: 'remote' });
+  await a.send('work');
+  await assert.rejects(a.mcp(change), /空闲/);
+  await assert.rejects(a.mcp({ act: 'reload' }), /空闲/);
+});
+
+test('MCP pages do not leak RPC errors, and Gemini rejects Codex-only operations', async (t) => {
+  const { a, sent, put } = fixture(t);
+  await a.ready;
+  const listing = a.mcp({ act: 'list' });
+  put({ id: sent.at(-1).id, result: { data: [], nextCursor: 'next' } });
+  await sleep(0);
+  assert.equal(sent.at(-1).params.cursor, 'next');
+  put({ id: sent.at(-1).id, error: { message: 'secret' } });
+  await assert.rejects(listing, (e) => !e.message.includes('secret'));
+  const gem = fixture(t, true);
+  await gem.a.ready;
+  await assert.rejects(gem.a.mcp({ act: 'login', name: 'remote' }), /不支持/);
+  await assert.rejects(gem.a.mcp({ act: 'reload' }), /不支持/);
+  await assert.rejects(gem.a.mcp({ act: 'enable', name: '--help', version: 'v', confirmed: true }), /无效/);
+});
+
+test('Gemini distinguishes pending command discovery from an empty menu and replaces stale commands', async (t) => {
+  const { a, update, events } = fixture(t, true, 'session-1');
+  await a.ready;
+  assert.equal(a.snapshot().commands, null);
+  update('available_commands_update', { availableCommands: [{ name: 'demo' }, { name: '/demo', input: { hint: '文件' } },
+    { name: '/bad name' }, { name: '/' }, { name: '//bad' }, null] });
+  assert.deepEqual(a.snapshot().commands, [{ name: 'demo', hint: '文件', desc: '' }]);
+  update('available_commands_update', { availableCommands: [] });
+  assert.equal(events.at(-1).skillsChanged, true);
+  assert.deepEqual(a.snapshot().commands, []);
+});
+
+test('Codex lists skills for this folder on demand, and a pick binds only its verified path', async (t) => {
+  const { a, replies, sent, tell, events } = fixture(t);
+  await a.ready;
+  assert.equal(sent.some((m) => m.method === 'skills/list'), false);
+  const local = { name: 'review', description: 'long', shortDescription: 'short', scope: 'repo', enabled: true, path: 'D:/work/.agents/skills/review/SKILL.md' };
+  const plugin = { ...local, path: 'C:/user/private/plugins/review/SKILL.md', pluginId: 'utils@repo',
+    interface: { displayName: '审查', shortDescription: '总结改动' } };
+  const catalog = (skills) => replies['skills/list'] = { data: [
+    { cwd: 'elsewhere', skills: [{ name: 'secret', path: 'x' }] }, { cwd: process.cwd(), skills, errors: [{}] }] };
+  catalog([local, plugin, { ...local, enabled: false, path: 'off' }, plugin, { name: 'broken' }, { path: 'bad', name: 'a b' }]);
+  const [list, same] = await Promise.all([a.skills(), a.skills()]);
+  assert.deepEqual(same, list);
+  assert.equal(sent.filter((m) => m.method === 'skills/list').length, 1);
+  assert.deepEqual(sent.at(-1).params.cwds, [process.cwd()]);
+  assert.equal(JSON.stringify(list).includes('private'), false);
+  assert.match(list.note, /1/);
+  assert.deepEqual(list.skills.map((s) => [s.name, s.source, s.desc]), [['review', '项目', 'short'], ['review', 'utils', '总结改动']]);
+  const [one, two] = list.skills.map((s) => s.id);
+  assert.notEqual(one, two);
+  for (const bad of [[local.path], ['0'.repeat(32)], [local], Array(17).fill(one)]) await assert.rejects(a.send('$review', null, bad), /技能/);
+  for (const msg of ['$review-more', 'abc$review', '$review:extra', '$review.md']) await assert.rejects(a.send(msg, null, [one]), /技能/);
+  await assert.rejects(a.send('$review', null, [one, two]), /技能/);
+  assert.equal(a.state().busy, false);
+  assert.equal(a.sent, 0);
+  await a.send('请用 $review, 看一下', null, [two, two]);
+  assert.deepEqual(sent.at(-1).params.input.slice(1), [{ type: 'skill', name: 'review', path: plugin.path }]);
+  const token = a.state().token;
+  await a.send('$review顺便检查', token, [one]);
+  assert.equal(sent.at(-1).method, 'turn/steer');
+  assert.equal(sent.at(-1).params.input[1].path, local.path);
+  await a.send('$review $review.', token, [one, two]);
+  assert.deepEqual(sent.at(-1).params.input.slice(1).map((x) => x.path), [local.path, plugin.path]);
+  replies['skills/list'] = { data: [] };
+  await assert.rejects(a.skills(), /当前目录/);
+  await assert.rejects(a.send('$review', token, [one]), /当前目录/);
+  tell('skills/changed', {});
+  assert.equal(events.at(-1).skillsChanged, true);
+  catalog([local]);
+  await assert.rejects(a.send('$review', token, [two]), /技能/);
+  assert.equal(sent.at(-1).method, 'skills/list');
+  await a.send('手打 $review', token);
+  assert.deepEqual(sent.at(-1).params.input, [{ type: 'text', text: '手打 $review', text_elements: [] }]);
+  assert.equal((await a.skills()).skills[0].id, one);
+});
+
+test('Stale or failed skill reads cannot replace the current catalog or break normal chat', async (t) => {
+  const { a, sent, tell, put } = fixture(t);
+  await a.ready;
+  const first = a.skills(), oldId = sent.at(-1).id;
+  tell('skills/changed', {});
+  const next = a.skills();
+  put({ id: sent.at(-1).id, result: { data: [{ cwd: process.cwd(), skills: [] }] } });
+  assert.deepEqual((await next).skills, []);
+  put({ id: oldId, result: { data: [{ cwd: process.cwd(), skills: [{ name: 'old', path: 'old' }] }] } });
+  await assert.rejects(first, /技能列表已更新/);
+  const read = a.skills();
+  put({ id: sent.at(-1).id, error: { message: 'method unavailable' } });
+  await assert.rejects(read, /unavailable/);
+  await a.send('正常发送');
+  assert.equal(sent.at(-1).method, 'turn/start');
+});
 
 test('Codex settings follow the active thread, its models and allowed profiles, without starting a turn', async (t) => {
   const { a, id, put, tell, sent, replies, events } = fixture(t, false, 'session-1');
@@ -176,6 +310,10 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
   await a.send('more', a.state().token);
   assert.equal(sent.some((m) => m.method === 'thread/settings/update'), false);
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  replies['skills/list'] = { data: [{ cwd: process.cwd(), skills: [] }] };
+  await assert.rejects(a.send('$gone', null, ['a'.repeat(32)]), /技能/);
+  assert.equal(sent.some((m) => m.method === 'thread/settings/update'), false);
+  assert.equal(mode().activeValue, 'ask');
   const fresh = a.send('second');
   assert.deepEqual(sent.at(-1).params, { threadId: id, permissions: ':danger-full-access', approvalPolicy: 'never' });
   tell('thread/settings/updated', { threadSettings: { ...ask, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } });
@@ -185,14 +323,257 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
   assert.equal(sent.at(-1).method, 'turn/start');
   await a.configure({ field: 'mode', value: 'ask', rev: a.snapshot().settings.rev, confirmed: true });
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
-  for (const text of ['third', 'retry']) {
-    const blocked = a.send(text);
+  for (const run of [() => a.send('third'), () => a.command({ name: 'review' }), () => a.command({ name: 'goal', action: 'set', text: 'test' }), () => a.send('retry')]) {
+    const blocked = run();
     assert.equal(sent.at(-1).method, 'thread/settings/update');
     put({ id: sent.at(-1).id, error: { message: 'refused' } });
     await assert.rejects(blocked, /refused/);
     assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
   }
   assert.equal(sent.filter((m) => m.method === 'turn/start').length, 2);
+  assert.equal(sent.some((m) => m.method === 'review/start' || m.method === 'thread/goal/set'), false);
+});
+
+test('inline Codex review uses the root turn for approval, output and interrupt even when its inner turn starts first', async (t) => {
+  const { a, id, put, tell, sent } = fixture(t);
+  await a.ready;
+  const start = a.command({ name: 'review' });
+  assert.equal(sent.at(-1).method, 'review/start');
+  assert.equal(a.state().commandTurn, 'review');
+  assert.deepEqual(sent.at(-1).params, { threadId: id, delivery: 'inline', target: { type: 'uncommittedChanges' } });
+  const rpc = sent.at(-1).id;
+  tell('turn/started', { turnId: undefined, turn: { id: 'inner', rootTurnId: 'turn-1' } });
+  tell('item/commandExecution/requestApproval', { command: 'git status' }, 71);
+  a.answer(a.state().ask.key, 'decline');
+  assert.equal(sent.at(-1).id, 71);
+  put({ id: rpc, result: { turn: { id: 'turn-1' }, reviewThreadId: id } });
+  await start;
+  assert.equal(a.sent, 1);
+  await assert.rejects(a.command({ name: 'review' }), /空闲/);
+  tell('item/completed', { item: { type: 'exitedReviewMode', review: 'looks good' } });
+  tell('item/completed', { item: { type: 'agentMessage', text: 'looks good' } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.deepEqual(a.snapshot().items.slice(0, -1).map((m) => m.text), ['/review', 'looks good']);
+  const fallback = a.command({ name: 'review' });
+  put({ id: sent.at(-1).id, result: { turn: { id: 'turn-1' }, reviewThreadId: id } });
+  await fallback;
+  tell('item/completed', { item: { type: 'exitedReviewMode', review: 'review result without agentMessage' } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.equal(a.snapshot().items.at(-2).text, 'review result without agentMessage');
+  const other = a.command({ name: 'review', text: '  检查错误处理  ' });
+  assert.deepEqual(sent.at(-1).params.target, { type: 'custom', instructions: '检查错误处理' });
+  put({ id: sent.at(-1).id, result: { turn: { id: 'root' }, reviewThreadId: id } });
+  await other;
+  tell('turn/started', { turnId: undefined, turn: { id: 'sub', rootTurnId: 'root' } });
+  await a.stop(a.state().token);
+  assert.equal(sent.at(-1).params.turnId, 'root');
+});
+
+test('Codex compresses only on the matching turn, supports cancelling a queued request, and never sends /compact to the model', async (t) => {
+  const { a, id, tell, sent, replies } = fixture(t);
+  replies['thread/compact/start'] = {};
+  await a.ready;
+  const compact = (values) => a.command({ name: 'compact', token: a.state().token, ...values });
+  await assert.rejects(compact(), /已有消息/);
+  await a.send('start');
+  await assert.rejects(compact({ text: 'extra' }), /单独/);
+  await assert.rejects(compact({ token: 'old' }), /轮次/);
+  await compact(); assert.equal(a.snapshot().compactQueued, true);
+  await assert.rejects(compact(), /已请求/);
+  await compact({ cancel: true }); assert.equal(a.snapshot().compactQueued, false);
+  await compact();
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  await sleep(0);
+  assert.equal(a.snapshot().compactQueued, false);
+  assert.equal(a.snapshot().items.at(-1).continuing, true);
+  assert.equal(a.snapshot().commandTurn, 'compact');
+  assert.equal(sent.at(-1).method, 'thread/compact/start');
+  assert.deepEqual(sent.at(-1).params, { threadId: id });
+  assert.equal(a.state().busy, true);
+  const turnId = 'compact-turn';
+  tell('turn/started', { turnId, turn: { id: turnId } });
+  await assert.rejects(compact(), /已请求/);
+  tell('item/completed', { turnId, item: { type: 'contextCompaction' } });
+  tell('turn/completed', { turnId, turn: { id: turnId, status: 'completed' } });
+  assert.equal(a.state().commandTurn, null);
+  assert.equal(a.state().busy, false);
+  assert.equal(a.snapshot().items.at(-2).text, '更早的内容已压缩');
+  assert.equal(sent.filter((m) => m.method === 'turn/start').length, 1);
+});
+
+test('stopping, errors, open questions and an immediate autonomous turn discard a queued compact', async (t) => {
+  for (const condition of ['stop', 'failed', 'ask', 'auto']) {
+    const { a, tell, sent, put } = fixture(t);
+    await a.ready; await a.send('go');
+    await a.command({ name: 'compact', token: a.state().token });
+    if (condition === 'stop') await a.stop(a.state().token);
+    if (condition === 'ask') tell('item/completed', { item: { type: 'agentMessage', questions: [{ title: '继续吗？' }] } });
+    tell('turn/completed', { turn: { id: 'turn-1', status: condition === 'failed' ? 'failed' : 'completed' } });
+    if (condition === 'auto') tell('turn/started', { turnId: 'auto', turn: { id: 'auto' } });
+    await sleep(0);
+    assert.equal(a.snapshot().compactQueued, false);
+    assert.equal(sent.some((m) => m.method === 'thread/compact/start'), false);
+    if (condition === 'ask') assert.ok(a.state().ask);
+    if (condition === 'failed') {
+      const failed = a.command({ name: 'compact' });
+      put({ id: sent.at(-1).id, error: { message: 'unsupported' } });
+      await assert.rejects(failed, /unsupported/);
+      assert.equal(a.state().busy, false);
+      assert.equal(a.snapshot().items.at(-1).error, 'unsupported');
+    }
+  }
+});
+
+test('a rejected command cannot adopt the immediately following autonomous turn', async (t) => {
+  for (const name of ['review', 'compact']) {
+    const { a, sent, put, tell } = fixture(t, false, 'session-1');
+    await a.ready;
+    const result = a.command({ name }), token = a.state().token;
+    put({ id: sent.at(-1).id, error: { message: 'rejected' } });
+    tell('turn/started', { turnId: 'auto', turn: { id: 'auto' } });
+    tell('item/commandExecution/requestApproval', { turnId: 'auto', command: 'echo ok' }, 42);
+    await assert.rejects(result, /rejected/);
+    await assert.rejects(a.stop(token), /下一轮/);
+    assert.equal(a.state().ask.detail, 'echo ok');
+  }
+});
+
+test('stop cancels a pending compact even before turn/started, and interrupt retries never hit another turn', async (t) => {
+  for (const next of [false, true]) {
+    const { a, put, sent, replies, tell } = fixture(t);
+    await a.ready; await a.send('go');
+    const token = a.state().token;
+    await a.command({ name: 'compact', token });
+    replies['turn/interrupt'] = undefined;
+    const stopping = a.stop(token);
+    assert.equal(a.snapshot().compactQueued, false);
+    put({ id: sent.at(-1).id, error: { message: 'no active turn to interrupt' } });
+    tell('turn/started', { turn: { id: 'turn-1' } });
+    if (next) {
+      tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+      tell('turn/started', { turnId: 'next', turn: { id: 'next' } });
+    }
+    replies['turn/interrupt'] = {};
+    await stopping;
+    const stops = sent.filter((m) => m.method === 'turn/interrupt');
+    assert.equal(stops.length, next ? 1 : 2);
+    assert.ok(stops.every((m) => m.params.turnId === 'turn-1'));
+    assert.ok(!sent.some((m) => m.method === 'thread/compact/start'));
+  }
+});
+
+test('Codex goal commands accept only the current goal and stop pauses automatic continuation', async (t) => {
+  const { a, id, tell, sent, replies, events } = fixture(t);
+  const active = { threadId: id, objective: '验证目标', status: 'active', createdAt: 1 };
+  const paused = { ...active, status: 'paused' };
+  const goal = (action, extra) => a.command({ name: 'goal', action, rev: a.snapshot().goal?.rev, ...extra });
+  await a.ready;
+  await assert.rejects(goal('set', { text: '  ' }));
+  await assert.rejects(goal('set', { text: '长'.repeat(4001) }));
+  await assert.rejects(goal('resume'));
+  replies['thread/goal/set'] = { goal: active };
+  const submitting = goal('set', { text: active.objective });
+  tell('thread/goal/updated', { goal: { ...active, tokensUsed: 7 } });
+  await submitting;
+  assert.equal(a.snapshot().goal.tokensUsed, 7);
+  assert.deepEqual(sent.at(-1).params, { threadId: id, objective: active.objective, origin: 'user', status: 'active' });
+  assert.equal(a.snapshot().items[0].text, '/goal 验证目标');
+  const { rev } = a.snapshot().goal;
+  await assert.rejects(goal('set', { text: 'new' }), /清除/);
+  tell('thread/goal/updated', { goal: { ...active, tokensUsed: 8 } });
+  assert.equal(events.at(-1).goal.rev, rev);
+  assert.equal(a.snapshot().goal.tokensUsed, 8);
+  tell('turn/started', { turn: { id: 'turn-1' } });
+  replies['thread/goal/set'] = { goal: paused };
+  await a.stop(a.state().token);
+  assert.deepEqual(sent.at(-2).params, { threadId: id, origin: 'user', status: 'paused' });
+  assert.equal(sent.at(-1).method, 'turn/interrupt');
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  await assert.rejects(goal('clear', { rev }), /已变化/);
+  replies['thread/goal/set'] = { goal: active };
+  await goal('resume');
+  assert.deepEqual(sent.at(-1).params, { threadId: id, origin: 'user', status: 'active' });
+  replies['thread/goal/set'] = { goal: paused };
+  await goal('pause');
+  replies['thread/goal/clear'] = { cleared: true };
+  await goal('clear');
+  assert.deepEqual(sent.at(-1).params, { threadId: id, origin: 'user' });
+  assert.equal(a.snapshot().goal, null);
+  assert.ok(!sent.some((m) => m.method === 'turn/start'));
+});
+
+test('stop interrupts a resumed turn immediately, then pauses only the same goal once its read finishes', async (t) => {
+  for (const update of ['none', 'same', 'replacement', 'recreated', 'cleared']) {
+    const { a, id, sent, put, tell, replies } = fixture(t, false, 'session-1');
+    replies['thread/resume'] = { thread: { id }, model: 'm' };
+    await a.ready;
+    const read = sent.find((m) => m.method === 'thread/goal/get');
+    const goal = { threadId: id, objective: 'A', status: 'active', createdAt: 1 };
+    replies['thread/goal/set'] = { goal: { ...goal, status: 'paused' } };
+    tell('turn/started', { turn: { id: 'turn-1' } });
+    const stopping = a.stop(a.state().token);
+    assert.equal(sent.at(-1).method, 'turn/interrupt');
+    tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+    if (update === 'same') tell('thread/goal/updated', { goal: { ...goal, tokensUsed: 8 } });
+    if (update === 'replacement') tell('thread/goal/updated', { goal: { ...goal, objective: 'B' } });
+    if (update === 'recreated') tell('thread/goal/updated', { goal: { ...goal, createdAt: 2 } });
+    if (update === 'cleared') tell('thread/goal/cleared', {});
+    put({ id: read.id, result: { goal } });
+    await stopping;
+    assert.equal(a.state().busy, false);
+    assert.equal(sent.filter((m) => m.method === 'thread/goal/get').length, 1);
+    const pauses = sent.filter((m) => m.method === 'thread/goal/set');
+    if (update === 'none' || update === 'same') {
+      assert.deepEqual(pauses.map((m) => m.params), [{ threadId: id, status: 'paused', origin: 'user' }]);
+      assert.equal(a.snapshot().goal.status, 'paused');
+    } else {
+      assert.equal(pauses.length, 0);
+      if (update === 'recreated') assert.equal(a.snapshot().goal.createdAt, 2);
+      else assert.equal(a.snapshot().goal?.objective, update === 'replacement' ? 'B' : undefined);
+    }
+  }
+});
+
+test('late goal mutation acknowledgements cannot overwrite a notification for another goal', async (t) => {
+  for (const action of ['pause', 'clear', 'resume', 'set']) {
+    const { a, id, sent, put, tell } = fixture(t);
+    await a.ready;
+    const goal = { threadId: id, objective: 'A', status: action === 'resume' ? 'paused' : 'active', createdAt: 1 };
+    if (action !== 'set') tell('thread/goal/updated', { goal });
+    const rev = a.snapshot().goal?.rev ?? 0;
+    const result = a.command({ name: 'goal', action, rev, text: action === 'set' ? 'A' : '' });
+    tell('thread/goal/updated', { goal: { ...goal, objective: 'B', status: 'active' } });
+    const next = a.snapshot().goal;
+    put({ id: sent.at(-1).id, result: action === 'clear' ? { cleared: true } :
+      { goal: { ...goal, status: action === 'pause' ? 'paused' : 'active' } } });
+    assert.deepEqual((await result).goal, next);
+    assert.equal(a.snapshot().goal.objective, 'B');
+    assert.equal(a.sent, 0);
+    await assert.rejects(a.command({ name: 'goal', action: 'clear', rev }), /已变化/);
+  }
+});
+
+test('a slow goal read cannot replace a newer update or expose another thread', async (t) => {
+  const { a, id, sent, put, tell, replies } = fixture(t, false, 'session-1');
+  replies['thread/resume'] = { thread: { id }, model: 'm' };
+  await a.ready;
+  const read = sent.find((m) => m.method === 'thread/goal/get');
+  const goal = { threadId: id, status: 'active', objective: 'current' };
+  tell('thread/goal/updated', { goal });
+  put({ id: read.id, result: { goal: null } });
+  await sleep(0);
+  tell('thread/goal/cleared', { threadId: 'other' });
+  tell('thread/goal/updated', { goal: { ...goal, threadId: 'other', objective: 'private' } });
+  assert.equal(a.snapshot().goal.objective, 'current');
+  tell('thread/goal/cleared', {});
+  assert.equal(a.snapshot().goal, null);
+  const stale = a.command({ name: 'goal', action: 'get' });
+  tell('thread/goal/cleared', {});
+  put({ id: sent.at(-1).id, result: { goal } });
+  assert.equal((await stale).goal, null);
+  const gem = fixture(t, true).a;
+  await gem.ready;
+  await assert.rejects(gem.command({ name: 'review' }), /不支持/);
 });
 
 test('Gemini Full access restarts on the next prompt in both directions, retaining the session and asking real questions', async (t) => {
@@ -290,6 +671,44 @@ test('a failed Gemini permission relaunch cannot send on a different session or 
   await a.exited;
 });
 
+test('agy skill menu merges the current repository, CLI, user and ACP plugin skills without exposing file contents', async (t) => {
+  const fs = require('fs/promises'), path = require('path'), os = require('os'), { gemSkills } = require('./agent');
+  const tmp = await fs.realpath(os.tmpdir()), dir = await fs.mkdtemp(path.join(tmp, 'cm-agy-skills-'));
+  t.after(async () => {
+    assert.equal(path.dirname(await fs.realpath(dir)), tmp);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const home = path.join(dir, 'home'), repo = path.join(dir, 'project'), cwd = path.join(repo, 'app');
+  t.mock.method(os, 'homedir', () => home);
+  await fs.mkdir(cwd, { recursive: true });
+  await fs.writeFile(path.join(repo, '.git'), 'gitdir: worktree');
+  const skill = async (root, key, fields) => {
+    const folder = path.join(root, key);
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, 'SKILL.md'), '\uFEFF---\r\n' + fields + '\r\n---\r\nsecret instructions');
+  };
+  await skill(home, '.gemini/antigravity-cli/skills/build', 'description: CLI');
+  await skill(home, '.gemini/skills/check', 'description: shared');
+  await skill(home, '.gemini/config/skills/list', 'description: config');
+  await skill(home, '.agents/skills/list', 'description: hidden');
+  await skill(home, '.agents/skills/notes', 'description: hidden');
+  await skill(repo, '.agents/skills/build', 'description: hidden');
+  await skill(repo, '.agents/skills/notes', 'description: >-\r\n  生成\r\n  周报');
+  await skill(cwd, '.agent/skills/legacy', 'name: "整理"\ndescription: disk');
+  await skill(cwd, '.agents/skills/private', 'disable-slash-command: true');
+  await skill(cwd, '.agents/skills/plan', 'description: shadow');
+  await skill(cwd, '.agents/skills/bad', 'description: ' + 'x'.repeat(10000));
+  await skill(dir, '.agents/skills/foreign', 'description: outside');
+  await fs.symlink(path.join(dir, '.agents', 'skills', 'foreign'), path.join(cwd, '.agents', 'skills', 'linked'), 'junction');
+  const skills = await gemSkills(cwd, [{ name: '整理', desc: '会话' }, { name: 'compact' },
+    { name: 'ordinary' }, { name: 'tools:publish', desc: '发布' }, { name: 'x:bad /name' }]);
+  assert.deepEqual(Object.fromEntries(skills.map(({ name, desc, source }) => [name, [desc, source]])), {
+    build: ['CLI', '用户'], check: ['shared', '用户'], list: ['config', '用户'],
+    notes: ['生成 周报', '项目'], 整理: ['会话', '项目'], 'tools:publish': ['发布', '插件']
+  });
+  assert.ok(skills.every((s) => Object.keys(s).length === 3));
+});
+
 test('agy config selects only advertised options, replaces the effort list and follows server updates', async (t) => {
   const { a, id, replies, sent, update, put } = fixture(t, true);
   const select = (id, currentValue, ...values) => ({ type: 'select', id, category: id, currentValue, options: values.map((value) => ({ value, name: value })) });
@@ -322,6 +741,42 @@ test('agy config selects only advertised options, replaces the effort list and f
   await pending;
   assert.equal(settings().controls.at(-1).value, 'default');
   assert.deepEqual(a.snapshot().items, []);
+});
+
+test('Web forks load the saved prefix in a new, read-only thread and clear only its copied goal', async (t) => {
+  const claims = [], fork = { id: 'parent', model: 'chosen', claim: (id) => claims.push(id) };
+  const safe = { approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
+  const newCopy = (overrides) => {
+    const test = fixture(t, false, null, false, null, null, { fork, historyEnd(id) { assert.equal(id, test.id); return 23; } });
+    test.replies['thread/fork'] = { thread: { id: test.id, forkedFromId: fork.id }, ...safe, ...overrides };
+    test.replies['thread/goal/clear'] = { cleared: true };
+    return test;
+  };
+  const { a, id, sent, tell, replies, put } = newCopy();
+  delete replies['thread/goal/clear'];
+  await new Promise(setImmediate);
+  assert.deepEqual(claims, [id]);
+  await assert.rejects(a.send('too early'), /连接/);
+  await assert.rejects(a.command({ name: 'compact' }), /指令/);
+  assert.equal(sent.at(-1).method, 'thread/goal/clear');
+  put({ id: sent.at(-1).id, result: { cleared: true } });
+  assert.equal(await a.ready, id);
+  assert.equal(a.snapshot().before, 23);
+  assert.deepEqual(sent.map((m) => m.method), ['initialize', 'initialized', 'thread/fork', 'thread/goal/clear']);
+  assert.deepEqual(sent[2].params, { cwd: process.cwd(), threadId: fork.id, model: fork.model, threadSource: 'user',
+    permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user', excludeTurns: true, deferGoalContinuation: true });
+  assert.deepEqual(sent[3].params, { threadId: id, origin: 'user' });
+  await a.send('另问一句');
+  assert.equal(sent.at(-1).params.threadId, id);
+  tell('item/completed', { threadId: fork.id, item: { type: 'agentMessage', text: 'ongoing parent reply' } });
+  assert.deepEqual(a.snapshot().items.map((m) => m.text), ['另问一句']);
+  for (const unsafe of [{ thread: { id: fork.id, forkedFromId: fork.id } }, { thread: { id, forkedFromId: 'other' } },
+    { approvalPolicy: 'never' }, { sandbox: { type: 'workspaceWrite' } }]) {
+    const bad = newCopy(unsafe);
+    await assert.rejects(bad.a.ready, /副本/);
+    assert.equal(bad.sent.at(-1).method, 'thread/fork');
+  }
+  assert.deepEqual(claims, [id]);
 });
 
 test('Codex streams only the requested thread and turn, final text wins, history stays separate', async (t) => {

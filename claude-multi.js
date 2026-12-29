@@ -1280,7 +1280,7 @@ function codexDb(home, name) {
   if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
   return new sqlite.DatabaseSync(path.join(home, name), { readOnly: true });
 }
-// Codex leaves has_user_event at 0. A new CLI fork has its inherited preview but no first_user_message yet.
+// CLI forks and app-server threads started with a goal can have only a preview.
 // Skip archived and helper threads and missing folders. An account's read again only once its list changed (the database or
 // its write-ahead log written); a read that fails (a write in flight) keeps the last one.
 const gptHeads = new Map();
@@ -1311,7 +1311,7 @@ function listGpt(reg = load()) {
       const d = codexDb(g.home, 'state_5.sqlite');
       try {
         r = { at, rows: d.prepare(`select id, cwd, title, name, preview, first_user_message first, updated_at_ms up, created_at_ms made, model, reasoning_effort effort from threads
-          where archived = 0 and (first_user_message != '' or (source = 'cli' and preview != ''))
+          where archived = 0 and (first_user_message != '' or (source in ('cli','vscode') and preview != ''))
           and source not like '%subagent%' order by updated_at_ms desc`).all() };
       } finally { d.close(); }
       gptHeads.set(f, r);
@@ -1386,11 +1386,21 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
   const scope = (column) => '(thread_id = ?' + ` or (thread_id = ? and ${column} < ?)`.repeat(parents) + ')';
   const threads = scope('rollout_ordinal');
   const d = codexDb(home, 'thread_history_1.sqlite');
+  // A review can be the only reply, or be repeated as an agentMessage in either order.
+  // Keep the first occurrence so appending another item never changes a page already shown.
+  const replies = new Map();
+  function repeated(r) {
+    if (!r.tu || r.k === 'plan' || typeof r.v !== 'string') return false;
+    const key = r.th + '\0' + r.tu + '\0' + r.v.trim(), prev = replies.get(key);
+    if (!prev || r.k === 'exitedReviewMode') replies.set(key, r.k);
+    return prev && (prev === 'exitedReviewMode' || r.k === 'exitedReviewMode');
+  }
   let rows, turns, first, going;
   try {
-    const shown = `item_type in ('userMessage', 'agentMessage', 'plan', 'contextCompaction', ${Object.keys(GPT_TOOL).map((k) => `'${k}'`).join(', ')})`;
-    const pick = `select rollout_ordinal o, turn_id tu, item_type k, created_at_ms at, completed_at_ms done, case item_type
-      when 'userMessage' then json_extract(item_json, '$.content') when 'agentMessage' then json_extract(item_json, '$.text')
+    const shown = `item_type in ('userMessage', 'agentMessage', 'exitedReviewMode', 'plan', 'contextCompaction', ${Object.keys(GPT_TOOL).map((k) => `'${k}'`).join(', ')})`;
+    const reply = `when 'agentMessage' then json_extract(item_json, '$.text') when 'exitedReviewMode' then json_extract(item_json, '$.review')`;
+    const pick = `select rollout_ordinal o, thread_id th, turn_id tu, item_type k, created_at_ms at, completed_at_ms done, case item_type
+      when 'userMessage' then json_extract(item_json, '$.content') ${reply}
       when 'plan' then json_extract(item_json, '$.text')
       when 'commandExecution' then json_extract(item_json, '$.command') when 'webSearch' then json_extract(item_json, '$.query')
       when 'fileChange' then item_json
@@ -1404,6 +1414,13 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
       : end != null ? d.prepare(`${pick} and rollout_ordinal < ? order by rollout_ordinal desc limit 1000`).all(...args, Number(end)).reverse()
       : d.prepare(`${pick} order by rollout_ordinal desc limit 1000`).all(...args).reverse();
     first = d.prepare(`select min(rollout_ordinal) o from thread_items where ${threads} and ${shown}`).get(...args)?.o ?? 0;
+    // Only the turn split by the cursor or row limit needs a look behind the page.
+    const head = rows[0];
+    if (head?.tu && head.o > first && rows.some((r) => r.tu === head.tu && (r.k === 'agentMessage' || r.k === 'exitedReviewMode'))) {
+      const prior = d.prepare(`select thread_id th, turn_id tu, item_type k, case item_type ${reply} end v from thread_items
+        where thread_id = ? and turn_id = ? and rollout_ordinal < ? and item_type in ('agentMessage', 'exitedReviewMode')`);
+      for (const r of prior.iterate(head.th, head.tu, head.o)) repeated(r);
+    }
     turns = d.prepare(`select rollout_end_ordinal e, duration_ms ms, status from thread_turns where ${scope('rollout_end_ordinal')} and status != 'inProgress' and rollout_end_ordinal is not null and duration_ms > 0`).all(...args);
     const last = live ? d.prepare('select turn_id, status from thread_turns where thread_id = ? order by rollout_ordinal desc limit 1').get(id) : null;
     going = last?.status === 'inProgress' ? last.turn_id : null;
@@ -1417,8 +1434,10 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
       try { parts = JSON.parse(r.v ?? '[]'); } catch {}
       const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n').trim(), pics = parts.filter((p) => /image/i.test(p.type)).length;
       if (text || pics) items.push({ role: 'user', text: [text, pics ? `🖼 ${pics} 张图片` : ''].filter(Boolean).join('\n'), at: r.at, o: r.o });
-    } else if (r.k === 'agentMessage' || r.k === 'plan') { if (String(r.v ?? '').trim()) items.push({ role: 'claude', text: String(r.v).trim(), at: r.at, o: r.o }); }
-    else if (r.k === 'contextCompaction') items.push({ role: 'note', text: '更早的内容已压缩', at: r.at, o: r.o });
+    } else if (r.k === 'agentMessage' || r.k === 'plan' || r.k === 'exitedReviewMode') {
+      const text = String(r.v ?? '').trim();
+      if (text && !repeated(r)) items.push({ role: 'claude', text, at: r.at, o: r.o });
+    } else if (r.k === 'contextCompaction') items.push({ role: 'note', text: '更早的内容已压缩', at: r.at, o: r.o });
     else if (r.k === 'fileChange') { // its files on the tool's line; done, each one's lines added and taken out (as Claude's Edit)
       let j = {};
       try { j = JSON.parse(r.v ?? '{}'); } catch {}
@@ -1439,9 +1458,10 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
     let cut = 0;
     if (items.length > keep) { cut = items.length - keep; while (cut > 0 && items[cut].role !== 'user') cut--; }
     items.splice(0, cut);
-    start = !items.length || (!cut && got[0]?.o === first) ? 0 : items[0].o;
+    start = cut ? items[0].o : got[0]?.o > first ? got[0].o : 0;
   }
-  const last = Math.max(-1, ...items.map((m) => m.o), from != null ? Number(from) - 1 : -1);
+  // A page containing only an echo still advances the cursor.
+  const last = Math.max(got.at(-1)?.o ?? -1, items.at(-1)?.o ?? -1, from != null ? Number(from) - 1 : -1);
   return { items: items.map(({ o, ...m }) => m), start, end: hi === Infinity ? last + 1 : hi };
 }
 // A GPT account's usage, as Codex last heard it: each reply brings the plan's windows (how much of each is used, when it
@@ -1765,6 +1785,37 @@ function removeGemini(n) {
   if (fs.existsSync(g.home)) console.log(`已移除 Gemini 账号 ${g.label}，但文件夹没能放进回收站（${(r.stderr || '').trim().split('\n')[0]}），可以之后手动删：${g.home}`);
   else console.log(`已移除 Gemini 账号 ${g.label}，文件夹在回收站里。`);
 }
+// ACP does not report live MCP tools. Read configured names only; agy owns every write.
+let agyMcpBusy = false;
+async function agyMcp(agy, { act, name, version }) {
+  const file = path.join(GEMINI_HOME, 'config', 'mcp_config.json');
+  function read() {
+    try {
+      const st = fs.lstatSync(file);
+      if (!st.isFile() || st.size > 2 << 20) throw new Error();
+      const raw = fs.readFileSync(file, 'utf8'), entries = JSON.parse(raw.trim()).mcpServers ?? {};
+      const version = require('crypto').createHash('sha256').update(raw).digest('hex');
+      return Object.entries(entries).filter(([n]) => /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,159}$/u.test(n))
+        .map(([name, s]) => ({ name, status: s.disabled ? 'disabled' : 'enabled', tools: [], version }));
+    } catch (e) {
+      if (e.code === 'ENOENT') return [];
+      throw new Error('无法读取 agy 的 MCP 配置，请在电脑上检查');
+    }
+  }
+  const servers = read(), note = '显示本机 agy 配置。连接状态和工具列表由 agy 管理，重新打开进程后生效。';
+  if (act === 'list') return { servers, note };
+  const row = servers.find((s) => s.name === name);
+  if (agyMcpBusy || !['enable', 'disable'].includes(act) || !row || row.version !== version || (row.status === 'disabled') !== (act === 'enable'))
+    throw new Error('MCP 配置已变化，请刷新再选择');
+  agyMcpBusy = true;
+  try {
+    const r = await execA(agy, ['mcp', act, name], { cwd: HOME, timeout: 15000 });
+    const after = read();
+    if (r.status || !after.some((s) => s.name === name && row.status !== s.status)) throw new Error('agy 未确认更改，请刷新状态并检查 MCP 配置');
+    return { servers: after, note };
+  } finally { agyMcpBusy = false; }
+}
+
 // agy's / commands, as its own menu lists them (they're listed nowhere else): read off its screen once per agy (a new
 // one: again), its menu typed open in a pseudo-terminal in your home folder and gone down to its end, each its name and
 // what it does. Only with an account on (signed out, started bare it would ask you to sign in). Nothing sent, no model
@@ -4902,9 +4953,10 @@ async function web() {
         list.unshift(s);
       }
       if (s) Object.assign(s, { pid: t.pid, key: t.key, web: true, agent: true, wait: !!ask, busy: busy && !ask, line: t.agent.line });
+      if (s && t.copied) s.title += ' · 副本';
     }
   }
-  function startAgent(g, cwd, resume, agy, fallback) {
+  function startAgent(g, cwd, resume, agy, fallback, fork, branchKey) {
     const gem = !!agy, key = `a${++ptys}-${Date.now().toString(36)}`;
     cwd = path.resolve(cwd);
     const launch = (full) => require('child_process').spawn(agy || codex.file,
@@ -4912,8 +4964,15 @@ async function web() {
       { cwd, env: gem ? process.env : codexEnv(codex, g.home), windowsHide: true });
     const proc = launch(false);
     const info = { id: resume, since: Date.now(), ...(gem ? { enters: [] } : { home: g.home }) };
-    const t = { kind: 'agent', key, proc, pid: proc.pid, cwd, clients: new Set(), accountId: g.id, outAt: Date.now(), resumed: !!resume, [gem ? 'gem' : 'gpt']: info };
+    const t = { kind: 'agent', key, proc, pid: proc.pid, cwd, clients: new Set(), accountId: g.id, outAt: Date.now(),
+      resumed: !!(resume || fork), copied: !!fork, branchKey, [gem ? 'gem' : 'gpt']: info };
     const invalidate = () => { if (gem) gemCache = null; else gptCache = null; };
+    function claim(id) {
+      if (fork && [...terms.values()].some((x) => x !== t && !x.gone && x.gpt?.id === id)) throw new Error('GPT 副本已被打开');
+      info.id = id;
+      if (!gem) { t.marked = t.pid; markWeb(t); }
+      invalidate();
+    }
     const emit = (frame) => {
       if (t.switching || t.gone) return;
       t.outAt = Date.now();
@@ -4935,7 +4994,11 @@ async function web() {
       } catch {}
       t.ask = ask;
     };
-    t.agent = connectAgent(proc, { gem, cwd, resume, emit,
+    t.agent = connectAgent(proc, { gem, cwd, resume, fork: fork && { ...fork, claim }, emit,
+      codexHome: g.home, runGemMcp: (b) => {
+        if (!gem || t.switching || t.gone || t.discarded || load().geminiOn !== g.id) throw new Error('对话已切换或结束');
+        return agyMcp(agy, b);
+      },
       resumeQuestions: (id) => gptQuestions(g.home, id), dismissQuestion,
       restartGem: (full) => {
         if (!gem || t.switching || t.gone || t.discarded || load().geminiOn !== g.id) throw new Error('对话已切换或结束');
@@ -4958,15 +5021,14 @@ async function web() {
     });
     t.ready = t.agent.ready.then((id) => {
       if (t.gone || t.switching || gem && load().geminiOn !== g.id) throw new Error('对话已切换或结束，请重新打开');
-      info.id = id;
+      if (!fork) claim(id);
       t.ask = t.agent.state().ask?.key; // an already visible question is not a new notification on resume
-      if (!gem) { t.marked = t.pid; markWeb(t); }
-      invalidate(); saveTerms(); unDoze(resume);
+      saveTerms(); unDoze(resume);
       logSession(g.id, cwd, gem ? 'acp' : 'app-server');
       return t;
     }).catch(async (e) => {
       await t.agent.close(); // a resume must never have two writers
-      if (t.discarded || t.switching || t.agent.state().id || gem && load().geminiOn !== g.id) throw e;
+      if (!fallback || t.discarded || t.switching || t.agent.state().id || gem && load().geminiOn !== g.id) throw e;
       const next = await fallback();
       next.fallback = true;
       return next;
@@ -5718,10 +5780,16 @@ async function web() {
     // comes back with its Claude's pid, once the pseudo-terminal knows it (a moment): the 管家's chat new and say find
     // its Claude by that, not by its folder (two started in one folder at once got each other's)
     'POST /api/open': async (q, b) => {
+      if (b.branch || b.fork) {
+        const src = terms.get((b.branch || b.fork).key);
+        if (src?.branchKey) delete src.branchKey;
+        if (src?.agent && src.ready) await src.ready;
+      }
       const switching = () => Object.assign(new Error('对话正在切换，请稍后再试'), { retry: true });
-      const opened = async (t) => {
+      const opened = async (t, branch = false) => {
+        if (!branch && t.branchKey) delete t.branchKey; // another tab has claimed the pending command's result
         if (t.ready) t = await t.ready;
-        if (t.switching) throw switching();
+        if (t.switching || t.discarded) throw switching();
         for (let k = 0; k < (t.mac ? 450 : 50) && !t.pid && !t.gone; k++) await sleep(100); // a Mac's: ssh first, tried again on a drop
         if (t.gone || !t.pid) throw new Error('终端尚未就绪或已结束，未取得 PID；请先确认启动状态再重试');
         return { key: t.key, kind: t.kind, pid: t.pid, ...(t.agent && { id: t.agent.state().id }),
@@ -5731,10 +5799,22 @@ async function web() {
       if ((b.gpt || b.gem) && b.id && (doing.get(b.id) === 'swap'
         || [...terms.values()].some((t) => t.switching && !t.moved && (b.gem ? t.gem : t.gpt)?.id === b.id))) throw switching();
       if (b.dir != null) b.dir = String(b.dir).trim().replace(/^"(.*)"$/, '$1'); // a typed path, maybe as Explorer's 复制为路径 quotes it
+      if (b.branch || b.chat && b.fork) {
+        const from = b.branch || b.fork, src = terms.get(from.key);
+        if (b.chat !== true || !!b.gpt === !!b.gem || b.id || !src?.agent || src.gone || src.switching || src.discarded ||
+          !from.id || (b.gpt ? src.gpt : src.gem)?.id !== from.id) throw new Error('对话已变化，请重新打开');
+        if (b.fork && (b.branch || !b.gpt || !src.resumed && !src.agent.sent)) throw new Error('没有可以复制的 GPT 记录');
+        const g = accountById(b.gpt ? gptAccounts(reg) : geminiAccounts(reg), src.accountId);
+        const agy = b.gem && agyCmd();
+        if (b.gem && (!agy || reg.geminiOn !== g.id)) throw new Error('Gemini 账号或程序已变化，请重新打开');
+        // Reuse only the live session's owner and directory. Never fall back to a terminal for an in-chat command.
+        const fork = b.fork && { id: src.gpt.id, model: src.agent.line?.model };
+        return opened(await startAgent(g, src.cwd, null, agy, null, fork, from.key), true);
+      }
       if (b.gpt) { // a GPT conversation always stays on its own account
         if (b.fork) {
           const src = terms.get(b.fork.key);
-          if (!src?.agent || !src.gpt?.id || src.gpt.id !== b.fork.id || src.gone || src.switching || !src.resumed && !src.agent.sent)
+          if (!src?.agent || !src.gpt?.id || src.gpt.id !== b.fork.id || src.gone || src.switching || src.discarded || !src.resumed && !src.agent.sent)
             throw new Error('找不到可以复制的 GPT 对话，请刷新后重试');
           // The CLI gives the copy its own id. Never bind a second writer to the source.
           return opened(startGpt(src.accountId, src.cwd, null, cols, rows, false, src.gpt.id));
@@ -5905,16 +5985,30 @@ async function web() {
     },
     'POST /api/agent': async (q, b) => {
       const t = terms.get(b.key), a = t?.agent;
-      if (!a || t.gone || t.switching || !b.id || b.id !== a.state().id) throw new Error('对话已变化，请重新打开');
-      if (b.by === 'butler') {
-        if (b.op !== 'send' || Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户正在操作，请稍后再发');
-      } else t.typed = Date.now();
+      if (a && t.ready) await t.ready;
+      if (!a || terms.get(b.key) !== t || t.gone || t.switching || t.discarded || !b.id || b.id !== a.state().id) throw new Error('对话已变化，请重新打开');
+      if (b.by === 'butler' && (b.op !== 'send' || Date.now() - (t.typed ?? 0) < 120000)) throw new Error('用户正在操作，请稍后再发');
+      if (b.op === 'release') {
+        // An obsolete /new or /fork may release only its own unused result. Never stop a claimed or active tab.
+        if (!t.branchKey || b.from !== t.branchKey || t.clients.size || a.sent || a.hasChildren || a.updating || a.state().busy || a.state().ask) return {};
+        t.discarded = true;
+        await a.close();
+        return {};
+      }
+      if (t.branchKey) delete t.branchKey;
+      if (b.by !== 'butler' && b.op !== 'skills' && !(b.op === 'mcp' && b.act === 'list')) t.typed = Date.now();
+      if (b.op === 'skills') return a.skills();
+      if (b.op === 'mcp') return a.mcp(b);
+      if (b.op === 'command') {
+        t.at = Date.now();
+        return (await a.command(b)) ?? {};
+      }
       if (b.op === 'send') {
         if ((b.by === 'butler' || b.give) && a.state().ask) throw new Error('对话里有问题等你回答，暂时不能派发任务');
         if (a.state().busy && (!b.token || b.by === 'butler' || b.give)) throw new Error('上条消息还在处理中，等完成后再发送');
         const reserved = b.give && editTickets((all) => ticketOp(all, { ...b.give, op: 'reserve', conv: b.id }));
         t.at = Date.now();
-        try { await a.send(b.text, b.token); }
+        try { await a.send(b.text, b.token, b.skills); }
         catch (e) {
           if (reserved && !e.uncertain) editTickets((all) => {
             const ticket = all.find((x) => x.id === reserved.id), pending = ticket?.sending;

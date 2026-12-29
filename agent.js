@@ -1,7 +1,9 @@
 'use strict';
 
 // One CLI per web conversation. Only the CLI speaks to the provider. No RPC forwarding to the browser.
-const { randomUUID } = require('crypto');
+const { randomUUID, createHash } = require('crypto');
+const fs = require('fs/promises');
+const os = require('os');
 const path = require('path');
 const { isDeepStrictEqual } = require('util');
 const limit = (s, n = 8192) => typeof s !== 'string' ? '' : s.length <= n ? s : s.slice(0, n) + '\n…（已截断）';
@@ -56,6 +58,60 @@ function textEdit(file, before, after, full = false) {
   if (full && before && after && before.endsWith('\n') !== after.endsWith('\n')) patch += after.endsWith('\n') ? '+（文件末尾换行）\n' : '-（文件末尾换行）\n';
   return { text: file, add, del, patch: patch.slice(0, -1), ...(clipped && { clipped }) };
 }
+// agy reports both commands and skills over ACP. Match its menu to installed skills without sending files or paths.
+async function gemSkills(cwd, commands) {
+  const home = os.homedir(), stat = (file) => fs.lstat(file).catch(() => null);
+  const reserved = new Set(('model permissions effort fast plan default new clear compact mcp skills goal usage review ' +
+    'fork side btw resume schedule browser grill-me teamwork learn boost').split(' '));
+  const safe = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.-]{0,127}$/u;
+  const reported = new Map(commands.map((c) => [c.name, c.desc])), found = new Map();
+  const dirs = [];
+  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+    dirs.push(dir);
+    if (await stat(path.join(dir, '.git')) || await stat(path.join(dir, '.jj'))) break;
+    if (path.dirname(dir) === dir || dirs.length >= 32) { dirs.length = 1; break; }
+  }
+  // The CLI's own folders outrank the workspace, then the shared user folders.
+  const roots = [[home, '.gemini/antigravity-cli'], [home, '.gemini'],
+    ...dirs.flatMap((dir) => [[dir, '.agents'], [dir, '.agent']]), [home, '.gemini/config'], [home, '.agents']];
+  // Bound optional discovery, and never follow a repository's directory links to other folders.
+  const bytes = Buffer.alloc(8192), unquote = (value) => value?.trim().replace(/^(['"])(.*)\1$/, '$2') ?? '';
+  let remaining = 512;
+  scan: for (const [dir, folder] of roots) {
+    let root = dir;
+    for (const part of [...folder.split('/'), 'skills']) {
+      root = path.join(root, part);
+      if (!(await stat(root))?.isDirectory()) continue scan;
+    }
+    for await (const entry of await fs.opendir(root).catch(() => [])) {
+      if (!remaining--) break scan;
+      if (!entry.isDirectory()) continue;
+      const file = path.join(root, entry.name, 'SKILL.md');
+      if (!(await stat(file))?.isFile()) continue;
+      let handle;
+      try {
+        handle = await fs.open(file, 'r');
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(bytes.toString('utf8', 0, bytesRead))?.[1];
+        if (!header) continue;
+        const title = unquote(/^name:[ \t]*(.*)$/m.exec(header)?.[1]);
+        const name = safe.test(title) ? title : entry.name;
+        if (!safe.test(name) || reserved.has(name.toLowerCase()) || found.has(name)) continue;
+        if (/^disable-slash-command:[ \t]*true\b/im.test(header)) { found.set(name, null); continue; }
+        let desc = unquote(/^description:[ \t]*(.*)$/m.exec(header)?.[1]);
+        if (/^[>|][-+]?$/.test(desc)) desc = /^description:.*((?:\r?\n[ \t]+.+)+)/m.exec(header)?.[1].trim().replace(/\s+/g, ' ');
+        found.set(name, { name, desc: limit(reported.get(name) || desc, 240), source: dir === home ? '用户' : '项目' });
+      } catch {} // A removed or unreadable skill must not hide the rest of the menu.
+      finally { await handle?.close(); }
+    }
+  }
+  // Only the running agent knows which plugins are enabled.
+  for (const [name, desc] of reported) {
+    const pair = name.split(':');
+    if (pair.length === 2 && pair.every((part) => safe.test(part))) found.set(name, { name, desc: limit(desc, 240), source: '插件' });
+  }
+  return [...found.values()].filter(Boolean);
+}
 // agy sends args and rawInput together or separately. Never pair the old copy with new arguments.
 function acpTool(prev, update) {
   const { args, rawInput = args, ...fields } = update ?? {};
@@ -107,10 +163,12 @@ const GEM_MODES = new Map([
   ['full', ['完全访问', '允许 Gemini 自动改文件和执行命令，不再逐次询问。']],
 ]);
 const catalogReads = ['model/list', 'permissionProfile/list', 'configRequirements/read', 'collaborationMode/list'];
-function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem, resumeQuestions, dismissQuestion }) {
+const keepSession = new Set([...catalogReads, 'skills/list', 'thread/goal/get', 'mcpServerStatus/list', 'mcpServer/oauth/login',
+  'config/mcpServer/reload', 'config/read', 'config/value/write']);
+function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem, resumeQuestions, dismissQuestion, codexHome, runGemMcp }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
-  let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
+  let part, buffer = '', timer, output = '', title = '', sent = 0, commands = gem ? null : [], initialCommands, model, ctx;
   let settings, updating = false, onSettings, threadSettings, models = [], modes = [], canPlan = false;
   let available = [], nextMode, gemFull = false, nativeMode, canResume = false;
   // Codex may keep working or finish without sleeping after an async question.
@@ -128,7 +186,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     followUps.push({ key: randomUUID(), itemId: item.id, async: true, title: 'GPT 需要你补充信息', questions: qs.map((q) =>
       ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) });
   }
-  const state = () => ({ id, token, busy: !!started, stopping, ask: current() });
+  const state = () => ({ id, token, busy: !!started, stopping, ask: current(), commandTurn });
   function emit(frame) {
     // Cards are immutable per key. A new connection always gets the full card in snapshot().
     const key = frame.ask?.key;
@@ -148,7 +206,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       const timer = timeout && setTimeout(() => {
         pending.delete(id);
         reject(Object.assign(new Error(`${method} 等待超时，请重新打开对话`), { uncertain: true }));
-        if (!catalogReads.includes(method) && !method.startsWith('thread/backgroundTerminals/') && !(method === 'thread/resume' && id)) close(); // the CLI could still be writing this turn
+        if (!keepSession.has(method) && !method.startsWith('thread/backgroundTerminals/') && !(method === 'thread/resume' && id)) close(); // the CLI could still be writing this turn
       }, timeout);
       pending.set(id, { method, resolve, reject, timer, onResult, token });
     });
@@ -218,6 +276,63 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     ).map(({ value, name, description }) => ({ value, name, description }));
     codexSettings(threadSettings);
   }
+  // Resolve a picked skill against this CLI's catalog. The browser never supplies a local file path.
+  let skillRead, skillCatalog;
+  function invalidateSkills(extra) {
+    skillCatalog = skillRead = null;
+    emit({ ...state(), items: [], skillsChanged: true, ...extra });
+  }
+  async function skills() {
+    if (closed || !id || attaching) throw new Error('对话还没连接好');
+    if (skillRead) return skillRead;
+    skillCatalog = null;
+    const read = async () => {
+      if (gem) {
+        const list = await gemSkills(cwd, commands ?? []);
+        if (closed || skillRead !== task) throw new Error('技能列表已更新，请重新选择');
+        return { skills: list };
+      }
+      const { data } = await request('skills/list', { cwds: [cwd], forceReload: true }, 12000);
+      const dir = (s) => acpPath(cwd, s).replace(/^\\\\\?\\/, '');
+      const entry = data?.find((e) => dir(e?.cwd) === dir(cwd));
+      if (!Array.isArray(entry?.skills)) throw new Error('Codex 没有返回当前目录的技能');
+      const byKey = new Map(), rows = [];
+      for (const s of entry.skills) {
+        if (!s || s.enabled === false || typeof s.name !== 'string' || !s.name || /[\s/\\$\x00-\x1f]/.test(s.name) ||
+            typeof s.path !== 'string' || !s.path) continue;
+        const key = createHash('sha256').update(s.name + '\0' + s.path).digest('hex').slice(0, 32);
+        if (byKey.has(key)) continue;
+        byKey.set(key, { type: 'skill', name: s.name, path: s.path });
+        const source = limit(s.pluginId, 120).split('@')[0] || ({ repo: '项目', user: '用户', system: '内置', admin: '管理员' })[s.scope] || 'Codex';
+        rows.push({ id: key, name: s.name, label: limit(s.interface?.displayName, 120), source,
+          desc: limit(s.interface?.shortDescription || s.shortDescription || s.description, 300) });
+      }
+      if (closed || skillRead !== task) throw new Error('技能列表已更新，请重新选择');
+      const names = new Map();
+      for (const row of rows) {
+        const k = row.source + '\0' + row.name, n = (names.get(k) ?? 0) + 1;
+        names.set(k, n);
+        if (n > 1) row.source += ' ' + n;
+      }
+      skillCatalog = byKey;
+      return { skills: rows, ...(entry.errors?.length && { note: `有 ${entry.errors.length} 个技能未能加载` }) };
+    };
+    const task = skillRead = read();
+    try { return await task; } finally { if (skillRead === task) skillRead = null; }
+  }
+  function pickedSkills(text, selected) {
+    if (selected == null) return [];
+    const bad = () => { throw new Error('技能已变化或已移除，请重新选择'); };
+    const words = text.split(/\s+/);
+    return [...new Set(selected)].map((key) => {
+      const skill = skillCatalog?.get(key);
+      if (!skill) bad();
+      const i = words.findIndex((w) => w.startsWith('$' + skill.name) && !/^(?:[\w:-]|\.[\w.-])/.test(w.slice(1 + skill.name.length)));
+      if (i < 0) bad();
+      words[i] = ''; // two different paths for one name need two mentions
+      return skill;
+    });
+  }
   const offered = (control, value) => control?.options.some((o) => o.value === value) || control?.plan && value === 'plan';
   async function configure({ field, value, rev, confirmed }) {
     if (closed || !id || !settings || settings.rev !== rev) throw new Error('对话设置已变化，请重新选择');
@@ -277,7 +392,8 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       if (closed) throw new Error('对话已结束');
       proc = restartGem(full);
       replacing = false;
-      attaching = true; output = ''; commands = []; nativeMode = undefined;
+      attaching = true; output = ''; commands = null; nativeMode = undefined;
+      invalidateSkills({ commands });
       gemFull = full;
       terminate = watch(proc);
       await init(id);
@@ -308,6 +424,122 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     // A refused downgrade must not let a retry silently use the old permissions.
     nextMode = undefined;
     showSettings();
+  }
+  let goal = null, goalSeq = 0, goalKnown = !resume, goalRead, compactQueued = false, commandTurn, reviewResult;
+  const sameGoal = (g) => goal && g?.threadId === id && goal.objective === g.objective && goal.createdAt === g.createdAt;
+  function showGoal(g) {
+    if (closed || g !== null && (g?.threadId !== id || typeof g.objective !== 'string' || typeof g.status !== 'string')) return;
+    goalKnown = true;
+    // Usage ticks should not invalidate the pause button on another device.
+    if (!sameGoal(g) || goal.status !== g.status) goalSeq++; // a clear during an in-flight read also supersedes it
+    const next = g && { ...g, rev: goalSeq };
+    if (isDeepStrictEqual(next, goal)) return;
+    goal = next;
+    emit({ ...state(), items: [], goal });
+  }
+  async function readGoal() {
+    if (goalRead) return goalRead;
+    const prior = goal, seq = goalSeq;
+    goalRead = request('thread/goal/get', { threadId: id }, 10000).then((r) => {
+      const g = r?.goal;
+      if (prior === goal && seq === goalSeq) showGoal(g);
+      if (!goalKnown) throw new Error('未能确认当前目标，请重新打开对话');
+      // A matching notification may have arrived first. A clear or replacement invalidates the read for stop().
+      if (goalSeq === seq + 1 && sameGoal(g) && goal.status === g.status) return goal.rev;
+    }).finally(() => { goalRead = null; });
+    return goalRead;
+  }
+  async function pauseGoal(key) {
+    // On resume, turn/started may arrive before the current goal. Never pause a replacement.
+    const rev = goal?.rev ?? (!goalKnown && goalRead && await goalRead);
+    if (stopping && token === key && goal?.status === 'active' && goal.rev === rev && !updating)
+      await changeGoal('pause');
+  }
+  async function changeGoal(action, objective) {
+    const params = { threadId: id, origin: 'user' }, prior = goal, seq = goalSeq;
+    updating = true;
+    try {
+      if (action === 'clear') {
+        await request('thread/goal/clear', params, 30000, (r) => {
+          if (typeof r?.cleared !== 'boolean') throw new Error('未能确认目标已清除');
+          if (prior === goal && seq === goalSeq) showGoal(null);
+        });
+      } else {
+        const status = action === 'pause' ? 'paused' : 'active';
+        await request('thread/goal/set', { ...params, status, ...(action === 'set' && { objective }) }, 30000, (r) => {
+          const g = r?.goal;
+          if (g?.threadId !== id || typeof g.objective !== 'string' || typeof g.status !== 'string')
+            throw new Error('未能确认对话目标，请重新打开对话');
+          if (prior === goal && seq === goalSeq) showGoal(g);
+          if (action === 'set' && sameGoal(g)) recordPrompt('/goal ' + g.objective);
+        });
+      }
+    } finally { updating = false; }
+    return { goal };
+  }
+  function recordPrompt(text) {
+    sent++; title ||= limit(text.split('\n')[0], 100);
+    record({ role: 'user', text });
+  }
+  function queueCompact(value) {
+    compactQueued = value;
+    emit({ ...state(), items: [], compactQueued });
+  }
+  async function command({ name, text = '', token: active, cancel, action, rev = 0 }) {
+    if (closed || !id || attaching || gem || !['review', 'compact', 'goal'].includes(name)) throw new Error('当前对话不支持这个指令');
+    if (typeof text !== 'string' || text.length > (name === 'goal' ? 4000 : 8192)) throw new Error('指令内容无效或过长');
+    text = text.trim();
+    if (name === 'goal') {
+      if (action === 'get') { await readGoal(); return { goal }; }
+      if (!goalKnown) await readGoal();
+      if (rev !== (goal?.rev ?? 0)) throw new Error('目标已变化，请重新选择');
+      if (action === 'set' && goal) throw new Error('请先清除当前目标');
+      if (!(action === 'set' && text || action === 'clear' && goal || action === 'pause' && goal?.status === 'active' ||
+        action === 'resume' && ['paused', 'blocked', 'usageLimited'].includes(goal?.status))) throw new Error('当前目标不支持这个操作');
+    }
+    if (closed || updating || stopping || steering) throw new Error('对话状态正在变化，请稍后重试');
+    if (name === 'goal' && (action === 'pause' || action === 'clear')) return changeGoal(action);
+    if (name === 'compact') {
+      if (text || !sent && !resume && !fork) throw new Error('请在已有消息的对话中单独使用 /compact');
+      if ((active || started) && active !== token) throw new Error('对话轮次已变化，请重新选择');
+      if (cancel) {
+        if (cancel !== true || !compactQueued) throw new Error('没有等待压缩的任务');
+        return queueCompact(false);
+      }
+      if (commandTurn === 'compact' || compactQueued) throw new Error('已请求压缩上下文');
+      if (started && !current()) return queueCompact(true);
+    }
+    if (started || current() || children.size) throw new Error('请等对话和子任务空闲并处理完提问后再试');
+    if (nextMode) {
+      await applyNextMode();
+      if (closed || started || current() || updating || nextMode || name === 'goal' && rev !== (goal?.rev ?? 0))
+        throw new Error('对话状态已变化，请确认后再试');
+    }
+    if (name === 'goal') return changeGoal(action, text);
+    begin(false);
+    const key = token;
+    commandTurn = name;
+    publish();
+    try {
+      if (name === 'compact') {
+        // /compact acknowledges with {}. The real turn id follows in turn/started.
+        await request('thread/compact/start', { threadId: id });
+        if (token === key && !turn) quiet = setTimeout(() => {
+          if (token === key && !turn) { record({ role: 'note', text: '未收到压缩轮次，请重新打开对话' }); close(); }
+        }, 30000);
+      } else {
+        const target = text ? { type: 'custom', instructions: text } : { type: 'uncommittedChanges' };
+        await request('review/start', { threadId: id, target, delivery: 'inline' }, 30000, (r) => {
+          if (key !== token) return;
+          if (r?.reviewThreadId !== id || !r.turn?.id) throw new Error('未收到审查轮次，请核实后再试');
+          turn = r.turn.id;
+          recordPrompt(text ? '/review ' + text : '/review');
+        });
+      }
+    } catch (e) {
+      if (key === token && !turn) finish('failed', e.message);
+      throw e;
+    }
   }
   const size = (m) => m.text.length + (m.patch?.length ?? 0) + (m.output?.length ?? 0);
   function record(m) {
@@ -385,7 +617,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (!started) return;
     clearTimeout(quiet);
     if (stopping && status === 'completed') status = 'interrupted'; // cancellation can race the last token
-    reply();
+    // Some versions send both exitedReviewMode.review and a final agentMessage with the same text.
+    if (!part && status === 'completed' && reviewResult && items.at(-1)?.text !== reviewResult) reply(reviewResult);
+    else reply();
+    reviewResult = null;
     for (const [key, m] of calls) {
       if (m?.agentPath && !closed) {
         if (m.status === 'running') { m.status = 'background'; publish(m); }
@@ -404,6 +639,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     }
     const ms = Date.now() - started;
     lastTurn = status === 'completed' && (gem ? !pushed : turn);
+    commandTurn = null;
     pushed = false;
     const stopped = stopping;
     // A rejected turn/start never began and must leave the previous questions available for retry.
@@ -411,10 +647,26 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     processes.clear(); acpTools.clear();
     if (closed) children.clear();
     for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
+    const compact = compactQueued && status === 'completed' && !current() && !children.size && !closed;
+    if (compactQueued) {
+      queueCompact(false);
+      if (!compact && !closed) record({ role: 'note', text: '已取消排队的上下文压缩' });
+    }
     token = started = turn = null; stopping = false; changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
-    record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0,
+    record({ role: 'done', text: String(ms), status, continuing: compact || status === 'completed' && queue.length > 0,
       ...(stopped && { stopped }), ...(error && { error: limit(error, 1000) }) });
+    if (compact) {
+      // A goal may already have started another turn in this stdout packet.
+      const finished = lastTurn;
+      queueMicrotask(() => {
+        if (closed) return;
+        if (started || lastTurn !== finished) return record({ role: 'note', text: '已进入下一轮，取消排队的上下文压缩' });
+        command({ name: 'compact' }).catch((e) => {
+          if (!closed && lastTurn === finished) record({ role: 'note', text: '未压缩上下文：' + e.message });
+        });
+      });
+    }
     if (queue.length) {
       // Never run a follow-up after an interrupted/failed prompt.
       const next = status === 'completed' && queue.shift();
@@ -616,8 +868,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (method !== 'item/started' && method !== 'item/completed') return;
     const i = p.item, done = method === 'item/completed';
     if (!i?.type) return;
+    if (done && i.type === 'exitedReviewMode' && typeof i.review === 'string') reviewResult = i.review;
     if (i.type === 'agentMessage' || i.type === 'plan') {
       if (!done) return;
+      if (i.type === 'agentMessage' && i.text) reviewResult = null;
       if (i.type === 'agentMessage' && !stopping) addQuestion(i);
       reply(i.text || (Array.isArray(i.questions) && i.questions.map((q) => q?.title).join('\n')));
       return;
@@ -736,7 +990,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         req.onResult?.(result); req.resolve(result);
       } catch (e) {
         req.reject(e);
-        if (req.token === token && (req.method === 'session/prompt' || req.method === 'turn/start')) {
+        if (req.token === token && ['session/prompt', 'turn/start', 'review/start', 'thread/compact/start'].includes(req.method)) {
           // A goal can start while our prompt is awaiting acknowledgement. Only its own completion ends it.
           if (turn) record({ role: 'note', text: '无法确认消息是否送达：' + e.message });
           else finish('failed', e.message);
@@ -744,7 +998,12 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       }
       return;
     }
+    if (!gem && id && rpc == null && p?.threadId === id) {
+      if (method === 'thread/goal/updated') return showGoal(p.goal);
+      if (method === 'thread/goal/cleared') return showGoal(null);
+    }
     if (rpc != null && questions.has(rpc)) return;
+    if (!gem && id && rpc == null && method === 'skills/changed') return invalidateSkills();
     if (!gem && id && rpc == null && p?.threadId === id && method === 'thread/settings/updated' && p.threadSettings?.model)
       return codexSettings(p.threadSettings);
     // The command list can arrive in the same read as session/new, before init resumes.
@@ -756,8 +1015,15 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (gem && method === 'session/update' && id && p?.sessionId === id) {
       const u = p.update;
       if (u.sessionUpdate === 'available_commands_update') {
-        commands = u.availableCommands.map((c) => ({ name: c.name, hint: c.input?.hint ?? '', desc: c.description }));
-        return emit({ ...state(), items: [], commands });
+        if (!Array.isArray(u.availableCommands)) return;
+        const unique = new Map();
+        for (const c of u.availableCommands) {
+          const name = typeof c?.name === 'string' && c.name.replace(/^\//, '');
+          if (!name || name.length > 160 || /[\s/\\\x00-\x1f]/.test(name)) continue;
+          unique.set(name, { name, hint: limit(c.input?.hint, 120), desc: limit(c.description, 300) });
+        }
+        commands = [...unique.values()];
+        return invalidateSkills({ commands });
       }
       if (u.sessionUpdate === 'config_option_update') return acpSettings(u.configOptions);
       if (u.sessionUpdate === 'session_info_update' && u.title) title = limit(u.title, 100);
@@ -777,7 +1043,8 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         finish(done.status, done.error?.message);
       }
       if (!started && p.turn.id !== lastTurn) { turn = p.turn.id; begin(true); }
-      else if (started && !turn) turn = p.turn.id;
+      // Inline review starts an inner turn but its prompts, approvals and completion use the root id.
+      else if (started && !turn) turn = commandTurn === 'review' && p.turn.rootTurnId || p.turn.id;
     }
     if (gem && !started && id && p?.sessionId === id) {
       if (cancelledWake) {
@@ -906,9 +1173,15 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     function attached(r) {
       const actual = gem ? r?.sessionId ?? session : r?.thread?.id;
       if (typeof actual !== 'string' || !/^[\w-]{1,128}$/.test(actual) || session && actual !== session) throw new Error('对话编号不匹配');
-      if (!id && session) before = historyEnd(actual);
+      if (fork) {
+        if (actual === fork.id || r.thread.forkedFromId !== fork.id) throw new Error('没有取得独立的 GPT 副本');
+        if (r.approvalPolicy !== 'on-request' || r.approvalsReviewer !== 'user' || r.sandbox?.type !== 'readOnly' || r.sandbox.networkAccess)
+          throw new Error('无法确认副本的只读权限，已停止打开');
+        fork.claim?.(actual); // reserve the child before another tab can resume it while goal/clear is pending
+      }
+      if (!id && (session || fork)) before = historyEnd(actual);
       id = actual;
-      attaching = false;
+      attaching = !!fork;
       if (gem) acpSettings(r?.configOptions);
       else if (r.model) codexSettings(r);
       if (!gem && session) for (const item of resumeQuestions?.(actual) ?? []) addQuestion(item);
@@ -925,16 +1198,31 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     } else {
       await request('initialize', { clientInfo, capabilities: { experimentalApi: true } });
       write({ method: 'initialized', params: {} });
-      await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...CODEX_MODES[0].params,
+      const params = { cwd, ...CODEX_MODES[0].params };
+      if (fork) {
+        // Codex copies the goal too. Defer it, then clear it only on the verified child before any prompt.
+        await request('thread/fork', { ...params, threadId: fork.id, model: fork.model, threadSource: 'user',
+          excludeTurns: true, deferGoalContinuation: true }, 30000, attached);
+        await request('thread/goal/clear', { threadId: id, origin: 'user' });
+        attaching = false;
+      } else await request(resume ? 'thread/resume' : 'thread/start', { ...params,
         ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
       if (model) loadCatalog().catch(() => {});
+      if (model && resume) readGoal().catch(() => {});
     }
     return id;
   }
-  async function send(text, active) {
+  async function send(text, active, selected) {
+    if (attaching) throw new Error('对话还没连接好');
+    if (selected != null) {
+      if (gem || !Array.isArray(selected) || selected.length > 16 || selected.some((v) => typeof v !== 'string' || !/^[0-9a-f]{32}$/.test(v)))
+        throw new Error('技能选择无效，一次最多选择 16 个');
+      if (!skillCatalog || skillRead) await skills();
+    }
     if (updating) throw new Error('正在修改对话设置，请稍后再发');
     if (closed || !id || !proc.stdin.writable) throw new Error('对话还没连接好');
     if (typeof text !== 'string' || !text.trim() || text.length > 1 << 20) throw new Error('消息为空或过长');
+    const input = () => [{ type: 'text', text, text_elements: [] }, ...pickedSkills(text, selected)];
     if (active && token !== active) throw new Error('对话轮次已变化，请确认后再发');
     if (questions.size) throw new Error('请先回答当前问题');
     if (started) {
@@ -950,7 +1238,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         try {
           let recorded = false;
           // The ACK and turn/completed can share one stdout read. Record before consuming the next frame.
-          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] }, 30000, () => {
+          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: input() }, 30000, () => {
             if (token !== active) return;
             if (asked && asked === followUps[0]) followUps.shift();
             record({ role: 'user', text });
@@ -964,14 +1252,15 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (steering) throw new Error('正在确认上一条补充消息，请稍后再试');
     const asked = followUps[0];
     if (nextMode) {
+      if (selected) pickedSkills(text, selected); // reject stale picks before changing permissions
       await applyNextMode();
       if (closed || started || questions.size || updating || nextMode || asked !== followUps[0]) throw new Error('对话状态已变化，请确认后再发');
     }
+    const parts = gem ? null : input();
     if (asked) followUps.shift();
     begin(false);
     const key = token;
-    sent++; title ||= limit(text.split('\n')[0], 100);
-    record({ role: 'user', text });
+    recordPrompt(text);
     try {
       if (gem) {
         request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] }, 0, ({ stopReason }) => {
@@ -981,7 +1270,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
           else finish('failed', '本轮提前结束：' + stopReason);
         }).catch((e) => { if (token === key) finish('failed', e.message); });
       } else {
-        await request('turn/start', { threadId: id, input: [{ type: 'text', text, text_elements: [] }] }, 30000, (r) => {
+        await request('turn/start', { threadId: id, input: parts }, 30000, (r) => {
           if (token !== key) return;
           if (!r?.turn?.id) throw Object.assign(new Error('未收到轮次编号，请核实消息是否送达'), { uncertain: true });
           turn = r.turn.id; publish();
@@ -1008,9 +1297,25 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       cursor = page.nextCursor;
     } while (cursor && running.size);
   }
+  async function mcp({ act, name, version, confirmed }) {
+    if (!id || closed || updating) throw new Error('对话状态已变化，请稍后重试');
+    const change = act === 'enable' || act === 'disable', list = act === 'list';
+    if (!(list || change || !gem && (act === 'reload' || act === 'login'))) throw new Error('不支持这项 MCP 操作');
+    if ((change || act === 'login') && !mcpName(name)) throw new Error('MCP 服务器名称无效');
+    if (change && (!version || typeof version !== 'string' || confirmed !== true)) throw new Error('请先确认 MCP 配置变更');
+    const check = () => {
+      if (closed || started || questions.size || children.size) throw new Error('请等当前对话和子任务空闲后再操作 MCP');
+    };
+    if (!list) { check(); updating = true; }
+    try {
+      if (gem) return await runGemMcp({ act, name, version });
+      return await codexMcp(request, check, id, cwd, codexHome, act, name, version);
+    } finally { if (!list) updating = false; }
+  }
   async function stop(key) {
     if (!started || stopping) return;
     if (key !== token) throw new Error('对话已进入下一轮，请重试');
+    if (compactQueued) queueCompact(false);
     if (!gem && !turn) throw new Error('对话正在启动，请稍后再试');
     stopping = true; publish();
     try {
@@ -1026,7 +1331,20 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       } else {
         const running = new Map(processes);
         draining = { running }; // a new goal can start before this interrupt is acknowledged
-        await request('turn/interrupt', { threadId: id, turnId: turn });
+        // Interrupting a single turn leaves an active Codex goal free to start the next one.
+        const pause = pauseGoal(key).catch(() => {
+          if (!closed) record({ role: 'note', text: '未能确认目标已暂停，请检查目标状态。' });
+        });
+        // Codex can acknowledge turn/start just before the turn becomes interruptible.
+        for (let retry = 0; ; retry++) {
+          try { await request('turn/interrupt', { threadId: id, turnId: turn }); break; }
+          catch (e) {
+            if (retry === 4 || !/no active turn to interrupt/i.test(e.message)) throw e;
+            await new Promise((r) => setTimeout(r, 75 << retry));
+            if (token !== key || draining?.done) break;
+          }
+        }
+        await pause;
         if (running.size) try { await stopCommands(running); }
         catch { if (!closed) record({ role: 'note', text: '无法确认命令是否已退出，请检查后台进程。' }); }
         // Codex lets children go on after the parent's interrupt, and the page has no other way to stop them.
@@ -1049,12 +1367,81 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     const tail = items.slice();
     if (part) tail.splice(part.index, 0, { role: 'chunk', at: part.at, text: part.text.slice(0, part.text.length - buffer.length) });
     if (clipped) tail.unshift({ role: 'note', text: '本轮过程很长，重连时只显示最近的部分' });
-    return { ...state(), before, queue, commands, settings, items: tail, reset: true };
+    return { ...state(), before, queue, commands, settings, goal, compactQueued, items: tail, reset: true };
   }
-  return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, configure, state, snapshot,
-    get updating() { return updating; },
+  return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, configure, command, state, snapshot,
+    skills, mcp, get updating() { return updating; },
     get hasChildren() { return children.size > 0; },
     get before() { return before; }, get title() { return title; }, get sent() { return sent; }, get line() { return { model, ctx }; } };
 }
 
-module.exports = { connectAgent, codexCommand, codexEdit, textEdit, limit };
+const mcpName = (s) => typeof s === 'string' && /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,159}$/u.test(s);
+
+async function codexMcp(request, check, threadId, cwd, home, act, name, version) {
+  // Raw errors and MCP records may contain headers, command arguments or URLs with credentials.
+  const rpc = async (method, params, message) => {
+    try { return await request(method, params, 15000); } catch { throw new Error(message); }
+  };
+  const reload = (error) => rpc('config/mcpServer/reload', {}, error);
+  async function list() {
+    const rows = [], cursors = new Set(), names = new Set(), duplicate = new Set();
+    let cursor = null;
+    do {
+      const error = '无法获取 Codex 的 MCP 状态，请刷新后重试';
+      const page = await rpc('mcpServerStatus/list', { threadId, cursor, detail: 'toolsAndAuthOnly' }, error);
+      if (!Array.isArray(page?.data) || cursors.has(page.nextCursor)) throw new Error(error);
+      for (const r of page.data) {
+        if (!mcpName(r?.name)) continue;
+        if (names.has(r.name)) duplicate.add(r.name);
+        names.add(r.name);
+        const status = ['notStarted', 'starting', 'connected', 'authenticationRequired', 'failed', 'cancelled', 'disabled'].includes(r.runtimeStatus)
+          ? r.runtimeStatus : 'unknown';
+        const login = status !== 'disabled' && (r.authStatus === 'notLoggedIn' || status === 'authenticationRequired');
+        rows.push({ name: r.name, status, tools: Object.keys(r.tools ?? {}).filter(mcpName), login, plugin: !!r.pluginId, env: r.environmentId });
+      }
+      cursor = page.nextCursor;
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    // No plugin, project or managed setting may be changed by an account-level toggle.
+    const config = home && rows.length ? await request('config/read', { cwd, includeLayers: true }, 8000).catch(() => null) : null;
+    const layers = config?.layers ?? [], file = home && path.join(home, 'config.toml');
+    const user = file && await fs.lstat(file).then((s) => s.isFile() && s.nlink === 1, () => false) &&
+      layers.find((l) => l.name?.type === 'user' && !l.name.profile && !l.disabledReason &&
+        typeof l.name.file === 'string' && !path.relative(file, l.name.file));
+    return rows.map(({ name, status, tools, login, plugin, env }) => {
+      const row = { name, status, tools };
+      if (!duplicate.has(name) && (!env || env === 'local')) {
+        if (login) row.login = true;
+        const owns = (l) => Object.hasOwn(l.config?.mcp_servers ?? {}, name);
+        if (!plugin && /^sha256:[a-f0-9]{64}$/.test(user?.version) && /^[a-zA-Z0-9_-]+$/.test(name) && owns(user) &&
+          !layers.some((l) => l !== user && owns(l)) &&
+          config.config?.mcp_servers?.[name]?.enabled === (status !== 'disabled')) row.version = user.version;
+      }
+      return row;
+    });
+  }
+  if (act === 'reload') await reload('Codex 未确认重新连接，请刷新状态');
+  const servers = await list();
+  if (act === 'list' || act === 'reload') return { servers };
+  check();
+  const row = servers.find((s) => s.name === name);
+  if (act === 'login') {
+    if (!row?.login) throw new Error('这台服务器当前不能登录，请刷新状态');
+    const error = '无法取得安全的登录地址，请在电脑上登录';
+    const result = await rpc('mcpServer/oauth/login', { threadId, name }, error);
+    let url;
+    try { url = new URL(result?.authorizationUrl); } catch { throw new Error(error); }
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash ||
+      [...url.searchParams.keys()].some((k) => /token|password|secret|api[_-]?key|^code$/i.test(k))) throw new Error(error);
+    return { authorizationUrl: url.href };
+  }
+  if (row?.version !== version || (row.status === 'disabled') !== (act === 'enable')) throw new Error('MCP 配置已变化，请刷新再选择');
+  const error = 'Codex 未确认更改，请刷新状态并检查账号配置';
+  const result = await rpc('config/value/write', { keyPath: `mcp_servers.${name}.enabled`, value: act === 'enable',
+    mergeStrategy: 'upsert', expectedVersion: version }, error);
+  if (result?.status !== 'ok') throw new Error(error);
+  await reload('MCP 配置已保存，重新连接失败，请稍后重试');
+  return { servers: await list(), note: '已保存到当前 GPT 账号。其他对话可重新连接以应用更改。' };
+}
+
+module.exports = { connectAgent, codexCommand, codexEdit, textEdit, limit, gemSkills };

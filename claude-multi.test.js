@@ -845,6 +845,9 @@ if (SESSION0) {
   thread.run('t2', null, work, '归档了的', null, null, '说过', 2000, 900, null, null, 1, 0, 'cli');
   thread.run('t3', null, work, '帮手', null, null, '说过', 2500, 950, null, null, 0, 0, j({ subagent: {} }));
   thread.run('t4', null, work, '还没说话', null, null, null, 2600, 960, null, null, 0, 0, 'cli');                  // no first message yet
+  thread.run('g1', null, work, '', null, '整理测试目标', '', 2000, 900, null, null, 0, 0, 'vscode');
+  assert.equal(listGpt({ gpt: [{ home }] }).find((s) => s.id === 'g1')?.title, '整理测试目标');
+  st.exec("delete from threads where id='g1'");
   st.close();
   const h = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
   h.exec('create table thread_items (thread_id text, turn_id text, rollout_ordinal integer, item_type text, item_json text, created_at_ms integer, completed_at_ms integer)');
@@ -1015,6 +1018,25 @@ if (SESSION0) {
   addForkItem.run(15, j({ content: [{ type: 'text', text: '下一条不继承' }] }));
   assert.deepEqual(roles(gptHistory(home, 'nested')), [...roles(inherited), 'user:只在副本中']);
   assert.deepEqual(roles(gptHistory(home, 'fork', { from: 15 })), ['user:下一条不继承']);
+  // Codex can store the review by itself, or echo it in either order. Poll between the two writes.
+  const review = copied.prepare("insert into thread_items values ('fork', ?, ?, ?, ?, 4100, 4100)");
+  review.run('u1', 16, 'exitedReviewMode', j({ review: '修好了' })); // same turn id and text as the parent
+  review.run('f2', 17, 'exitedReviewMode', j({ review: '只有结论' }));
+  review.run('f3', 18, 'exitedReviewMode', j({ review: '审查结果' }));
+  const reviews = gptHistory(home, 'fork', { from: 16 });
+  assert.deepEqual(roles(reviews), ['claude:修好了', 'claude:只有结论', 'claude:审查结果']);
+  review.run('f3', 19, 'agentMessage', j({ text: '审查结果\n' }));
+  assert.deepEqual(gptHistory(home, 'fork', { from: reviews.end, live: true }), { items: [], start: 0, end: 20 });
+  review.run('f4', 20, 'agentMessage', j({ text: '审查结果' }));
+  review.run('f4', 21, 'exitedReviewMode', j({ review: '审查结果' }));
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 16 })), [...roles(reviews), 'claude:审查结果']);
+  // The 1000-row SQL limit splits a pair. Neither page may swallow the earlier result.
+  copied.exec('begin');
+  for (let i = 22; i < 1021; i++) addForkItem.run(i, j({ content: [{ type: 'text', text: '后续' }] }));
+  copied.exec('commit');
+  const newer = gptHistory(home, 'fork', { keep: 1000 }), older = gptHistory(home, 'fork', { end: newer.start });
+  assert.deepEqual([newer.items.length, newer.start, newer.end], [999, 21, 1021]);
+  assert.deepEqual(roles(older).slice(-4), [...roles(reviews), 'claude:审查结果']);
   makeFork('loop', 'loop', 8);
   assert.deepEqual(gptHistory(home, 'loop').items, []);
   copied.close();
@@ -1907,6 +1929,31 @@ if (SESSION0) {
     assert.equal(asked, 3);
   }
 
+  // agy has a shared MCP file. Only its CLI changes the server named in the confirmed snapshot.
+  {
+    const dir = path.join(TEST_HOME, 'agy-mcp'), file = path.join(dir, 'config', 'mcp_config.json'), sent = [];
+    const config = { mcpServers: { tool: { command: 'secret', env: { KEY: 'secret' } }, '--help': { serverUrl: 'secret' } } };
+    const agyMcp = vm.runInNewContext('let agyMcpBusy = false;\n' + fn(js, 'agyMcp') + ';agyMcp;', {
+      fs, path, require, GEMINI_HOME: dir, HOME: TEST_HOME,
+      execA: async (program, args) => {
+        sent.push([program, ...args]);
+        config.mcpServers.tool.disabled = true;
+        fs.writeFileSync(file, JSON.stringify(config));
+        return { status: 0 };
+      }
+    });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(config));
+    const result = await agyMcp('agy', { act: 'list' });
+    assert.doesNotMatch(JSON.stringify(result), /secret|--help/);
+    const change = { act: 'disable', name: 'tool', version: result.servers[0].version };
+    await assert.rejects(agyMcp('agy', { ...change, name: '--help' }), /已变化/);
+    await assert.rejects(agyMcp('agy', { ...change, version: 'stale' }), /已变化/);
+    assert.equal((await agyMcp('agy', change)).servers[0].status, 'disabled');
+    assert.deepEqual(sent, [['agy', 'mcp', 'disable', 'tool']]);
+    assert.equal(config.mcpServers.tool.env.KEY, 'secret');
+  }
+
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
   for (const gem of [true, false]) {
     const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
@@ -1941,12 +1988,27 @@ if (SESSION0) {
     await assert.rejects(post(null, { op: 'terminal', key: t.key, id: 'id' }), /刷新/);
     const open = vm.runInNewContext(api('open', 'switch'), Object.assign(ctx, {
       accountById: (_, id) => { assert.equal(id, g.id); return g; }, gptAccounts: () => [g], gptTrust() {},
+      geminiAccounts: () => [g], agyCmd: () => agy,
+      startAgent: (owner, cwd, resume, cli, fallback, fork, branchKey) => {
+        assert.equal(owner, g); assert.equal(cwd, t.cwd); assert.equal(resume, null); assert.equal(!!cli, gem);
+        assert.equal(fallback, null); assert.equal(branchKey, t.key);
+        return { key: 'new', kind: 'agent', pid: 43, agent: { state: () => ({ id: fork ? 'copy' : 'blank' }) } };
+      },
       sqliteReady: () => true, gptNotifyArgs: () => [], pty: { spawn(_, args, o) {
         assert.equal(o.cwd, t.cwd); launches.push(args); return { pid: 42, onData() {}, onExit() {} };
       } },
       startGpt: vm.runInNewContext(fn(js, 'startGpt', '  ') + ';startGpt;', ctx)
     }));
     const fork = (id) => open(null, { gpt: true, fork: { key: t.key, id }, accountId: 'wrong', dir: 'wrong' });
+    const origin = { key: t.key, id: 'id' };
+    const cmd = (opts) => open(null, { ...opts, chat: true, gem, gpt: !gem, accountId: 'wrong', dir: 'wrong' });
+    assert.equal((await cmd({ branch: origin })).id, 'blank');
+    await assert.rejects(cmd({ branch: { ...origin, id: 'other' } }), /变化/);
+    t.switching = true;
+    await assert.rejects(cmd({ branch: origin }), /变化/);
+    t.switching = false;
+    if (gem) await assert.rejects(cmd({ fork: origin }), /复制/);
+    else assert.equal((await cmd({ fork: origin })).id, 'copy');
     await assert.rejects(fork('wrong'), /复制/);
     if (gem) {
       await assert.rejects(fork('id'), /复制/);
@@ -1965,10 +2027,69 @@ if (SESSION0) {
     fail = true;
     const fallback = () => { assert.ok(closed); return { kind: 'pty' }; };
     assert.equal((await start(g, 'work', 'id', agy, fallback)).kind, 'pty');
+    await assert.rejects(start(g, 'work', null, agy, null), /unsupported/);
     if (gem) {
       account = 'different';
       await assert.rejects(start(g, 'work', 'id', agy, fallback), /unsupported/);
     }
+  }
+
+  // A fork belongs to one writer even while the copied goal is being cleared. An abandoned command
+  // can release its new process, never the source, an already claimed copy or a running task.
+  {
+    let claim, ready, sent = 0, closed = 0;
+    const terms = new Map(), id = 'child';
+    const a = { state: () => ({ id }), send: () => sent++, close: () => closed++,
+      ready: new Promise((r) => { ready = r; }), exited: new Promise(() => {}) };
+    const ctx = { terms, path, ptys: 0, doing: new Map(), load: () => ({}), codex: { file: 'codex', pre: [] }, codexEnv() {},
+      require: () => ({ spawn: () => ({ pid: 45 }) }), connectAgent: (_, { fork }) => { claim = fork.claim; return a; },
+      dismissQuestion() {}, saveTerms() {}, unDoze() {}, logSession() {}, markWeb(t) { assert.equal(t.gpt.id, id); },
+      gptLive: () => [...terms.values()], gptSessions: () => assert.fail('unexpected second resume') };
+    const start = vm.runInNewContext(fn(js, 'startAgent', '  ') + ';startAgent;', ctx);
+    const open = vm.runInNewContext(api('open', 'switch'), ctx), post = vm.runInNewContext(api('agent', 'input'), ctx);
+    const boot = start({ id: 'acct' }, 'work', null, null, null, { id: 'parent' }, 'origin');
+    claim(id);
+    const [child] = terms.values(), { key } = child;
+    assert.equal(child.gpt.id, id);
+    const joined = open(null, { gpt: true, id }), writing = post(null, { op: 'send', text: 'hi', key, id });
+    await new Promise(setImmediate);
+    assert.equal(sent, 0);
+    ready(id);
+    assert.equal(await boot, child);
+    assert.equal((await joined).key, key);
+    await writing;
+    assert.equal(sent, 1);
+    const release = () => post(null, { op: 'release', key, id, from: 'origin' });
+    await release();
+    assert.equal(closed, 0);
+    const unused = { key, agent: a, clients: new Set(), branchKey: 'origin' };
+    terms.set(key, unused);
+    await post(null, { op: 'release', key, id, from: 'other' });
+    unused.clients.add(1); await release(); unused.clients.clear();
+    a.sent = 1; await release(); a.sent = 0;
+    a.state = () => ({ id, busy: true }); await release(); a.state = () => ({ id });
+    assert.equal(closed, 0);
+    await release();
+    assert.equal(closed, 1);
+    await assert.rejects(post(null, { op: 'send', key, id }), /变化/);
+  }
+  for (const name of ['new', 'clear', 'fork', 'side', 'btw']) {
+    const c = { id: 'src', gpt: true }, line = { value: '/' + name }, calls = [], el = {};
+    c.g = { active: c };
+    const branch = vm.runInNewContext(fn(page, 'branchCommand', '  ') + ';branchCommand;', {
+      c, line, agent: { id: c.id }, key: 'origin', shown: true, atts: [], sheetOff() {}, toast() {},
+      $: (s) => el[s] ??= { classList: { add: () => el['#branchGo'].onclick() } },
+      post: async (url, b) => {
+        if (url === '/api/open') {
+          if (name === 'fork') c.g.active = null; else line.value = 'new draft';
+          return { kind: 'agent', key: 'new', id: 'copy' };
+        }
+        calls.push([url, b.op, b.key, b.id, b.from]);
+      }
+    });
+    assert.equal(await branch(name, ''), false);
+    assert.deepEqual(calls, [['/api/agent', 'release', 'new', 'copy', 'origin']]);
+    assert.equal(line.value, name === 'fork' ? '/fork' : 'new draft');
   }
 
   // Keep quota snapshots on the active account. A delayed usage response cannot overwrite a different account.
@@ -2334,13 +2455,26 @@ if (SESSION0) {
   sctx.gptCache = null;
   assert.equal(gptSessions()[0].key, 'copy');
   assert.equal(gptSessions()[0].title, '问我 · 副本');
-  const native = { key: 'chat', pid: 10, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
+  const native = { key: 'chat', pid: 10, copied: true, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
   sctx.gptLive = () => [native];
   assert.deepEqual(look(), [true, false]);
+  assert.equal(gptSessions()[0].title, '问我 · 副本');
   native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
   assert.deepEqual(look(), [false, true]);
   const agentApi = vm.runInNewContext(api('agent', 'input'), { terms: new Map([['chat', native]]), doing: new Map() });
   const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };
+  native.agent.skills = async () => ({ skills: [] });
+  native.agent.mcp = async (b) => ({ act: b.act });
+  native.agent.command = async (b) => ({ name: b.name });
+  const typed = native.typed;
+  assert.deepEqual(await agentApi(null, { ...op, op: 'skills' }), { skills: [] });
+  assert.deepEqual(await agentApi(null, { ...op, op: 'mcp', act: 'list' }), { act: 'list' });
+  assert.equal(native.typed, typed);
+  for (const action of ['skills', 'mcp', 'command', 'release']) {
+    await assert.rejects(agentApi(null, { ...op, op: action, by: 'butler' }), /用户正在操作/);
+    await assert.rejects(agentApi(null, { ...op, op: action, id: 'other' }), /已变化/);
+  }
+  assert.deepEqual(await agentApi(null, { ...op, op: 'command', name: 'compact' }), { name: 'compact' });
   await assert.rejects(agentApi(null, op), /处理/);
   await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /保持运行/);
   native.agent.state = () => ({ id: 'T2', busy: false, ask: { key: 'helper' } });
@@ -2384,6 +2518,8 @@ if (SESSION0) {
       const hist = { innerHTML: '', scrollHeight: 1000, scrollTop: 0, clientHeight: 100 };
       const localStorage = { setItem: (k,v) => store.set(k,v), getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) };
       const noop = () => {}, fitLine = noop, goMode = noop, drawAtts = noop, redraw = noop, markRows = noop, save = noop, slashDraw = noop, peekWarm = noop;
+      const paintSkills = noop, storeMarks = noop;
+      let marks = [], goingMarks = [], marked = '';
       const claim = async () => {}, toast = t => messages.push(t), shownText = t => t, filesOf = () => [], addItems = noop, topNote = noop, loadOlder = noop;
       const histGet = async () => ({ id: nextId, start: 0, end: 0, items: [] });
       let post = async (url, b) => { writes.push(b.data); };
@@ -2401,6 +2537,10 @@ if (SESSION0) {
     return { run, store };
   };
   let h = harness();
+  h.run("marks = [{ id: 'second', start: 2 }]; line.value = '  $beta'; c.restoreInput('$alpha', [{ id: 'first', start: 0 }]);");
+  assert.equal(h.run('line.value'), '$alpha\n$beta');
+  assert.equal(h.run('marks.map(m => m.id + m.start).join()'), 'first0,second7');
+  h = harness();
   h.run("kind='agent'; agent={ token:'t' }; c.gpt=true; line.value='draft'; post=async (url,b)=>writes.push([url,b.op,b.text,b.token].join('|'));");
   assert.equal(await h.run("c.say('follow up')"), true);
   assert.equal(h.run("writes.join()"), '/api/agent|send|follow up|t');
