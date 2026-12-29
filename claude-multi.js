@@ -1365,15 +1365,7 @@ function gptBase(home, id) {
     return base;
   } catch {} // older or unavailable rollout: its own SQLite rows still work
 }
-// A GPT conversation's record as the page's messages (as history() makes Claude's): Codex's items in the order it wrote
-// them, by their place in its rollout (rollout_ordinal, as history's byte offsets): what you said, its replies (including
-// progress messages), a line per tool call named as Claude's are (the page counts them by
-// name); thinking and helper agents' doings left out. A turn's end, with how long it took, at its own place. In pieces as
-// history's: {from} the newest, {end} what's before; the last `keep` messages first. One running (live): read up to an item
-// of its turn in progress still being written (a reply mid-stream), which waits for the next read; one that died mid-turn
-// left items unfinished for good, shown as they are. start 0: nothing before it.
-const GPT_TOOL = { commandExecution: 'Bash', fileChange: 'Edit', webSearch: 'WebSearch', imageView: 'Read', mcpToolCall: 'MCP', dynamicToolCall: 'Tool', collabAgentToolCall: 'Agent' };
-function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
+function gptScope(home, id, from) {
   const args = [id];
   let cap = Infinity, parents = 0;
   // Bound both file reads and SQL size for a corrupt or deeply chained fork.
@@ -1384,6 +1376,44 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
     parents++;
   }
   const scope = (column) => '(thread_id = ?' + ` or (thread_id = ? and ${column} < ?)`.repeat(parents) + ')';
+  return { args, scope };
+}
+// A live thread can start another turn between clicking and forking. Always pin a complete root reply,
+// using the same inherited prefix as the history view. An async question can outlive a "completed" turn.
+function gptForkTurn(home, id) {
+  const { args, scope } = gptScope(home, id);
+  let d;
+  try {
+    d = codexDb(home, 'thread_history_1.sqlite');
+    const turns = d.prepare(`select thread_id, turn_id, rollout_end_ordinal e from thread_turns
+      where ${scope('rollout_end_ordinal')} and status = 'completed' and rollout_end_ordinal is not null order by rollout_end_ordinal desc`);
+    const replies = d.prepare(`select item_type, item_json, completed_at_ms from thread_items where thread_id = ? and turn_id = ?
+      and rollout_ordinal <= ? and item_type in ('userMessage','agentMessage','exitedReviewMode') order by rollout_ordinal desc`);
+    for (const t of turns.iterate(...args)) {
+      let answered = false;
+      for (const r of replies.iterate(t.thread_id, t.turn_id, t.e)) {
+        if (r.item_type === 'userMessage') break;
+        const item = JSON.parse(r.item_json);
+        if (r.completed_at_ms == null || item.questions?.length) { answered = false; break; }
+        if ((!item.phase || item.phase === 'final_answer') && (item.review || item.text)?.trim()) answered = true;
+      }
+      if (answered) return t.turn_id;
+    }
+  } catch {
+    throw new Error('GPT 记录尚不可读，请等回复完成后再复制');
+  } finally { d?.close(); }
+  throw new Error('还没有完整的 GPT 回复，请等第一轮回答完成后再复制');
+}
+// A GPT conversation's record as the page's messages (as history() makes Claude's): Codex's items in the order it wrote
+// them, by their place in its rollout (rollout_ordinal, as history's byte offsets): what you said, its replies (including
+// progress messages), a line per tool call named as Claude's are (the page counts them by
+// name); thinking and helper agents' doings left out. A turn's end, with how long it took, at its own place. In pieces as
+// history's: {from} the newest, {end} what's before; the last `keep` messages first. One running (live): read up to an item
+// of its turn in progress still being written (a reply mid-stream), which waits for the next read; one that died mid-turn
+// left items unfinished for good, shown as they are. start 0: nothing before it.
+const GPT_TOOL = { commandExecution: 'Bash', fileChange: 'Edit', webSearch: 'WebSearch', imageView: 'Read', mcpToolCall: 'MCP', dynamicToolCall: 'Tool', collabAgentToolCall: 'Agent' };
+function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
+  const { args, scope } = gptScope(home, id, from);
   const threads = scope('rollout_ordinal');
   const d = codexDb(home, 'thread_history_1.sqlite');
   // A review can be the only reply, or be repeated as an agentMessage in either order.
@@ -1877,7 +1907,27 @@ async function runGem(g, args = []) {
 // call's result (RUNNING for one sent to the background, for good). Also SYSTEM_MESSAGE, ERROR_MESSAGE. A turn is over
 // when its newest step is a reply calling no tool. Read again only once it changed (a line still being written left out
 // till then); the last 30 read kept. shortcut: read whole on each change; read its tail if one grows to megabytes
-const gemSaid = (c) => String(/<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/.exec(c ?? '')?.[1] ?? c ?? '').trim();
+// A busy ACP session has no fork-at-turn operation. Keep the completed text with the child's first prompt.
+const gemContext = (id) => `\n\n以下是原对话的历史，仅供参考。请按上方本轮要求执行。 [${id}]\n`;
+const gemRows = (rows) => Array.isArray(rows) && rows.length <= 500 && rows.at(-1)?.[0] === 'elapsed_ms' && rows.every((r) =>
+  Array.isArray(r) && r.length === 2 && typeof r[1] === 'string' && (r[0] === 'user' || r[0] === 'assistant' || r[0] === 'elapsed_ms' && /^\d+$/.test(r[1])));
+function gemInherited(rows) {
+  return [{ role: 'note', inherited: true, text: '以下文字来自原对话，随副本的首条消息发送' },
+    ...rows.map(([role, text]) => role === 'elapsed_ms' ? { role: 'done', status: 'completed', text }
+      : { role: role === 'assistant' ? 'claude' : 'user', text })];
+}
+function gemSaid(c, id, inherited) {
+  const text = String(/<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/.exec(c ?? '')?.[1] ?? c ?? '').trim();
+  const marker = gemContext(id), i = text.lastIndexOf(marker);
+  if (i > 0 && text.length - i < 1 << 20) try {
+    const rows = JSON.parse(text.slice(i + marker.length));
+    if (gemRows(rows)) {
+      inherited?.(gemInherited(rows));
+      return text.slice(0, i);
+    }
+  } catch {}
+  return text;
+}
 const gemCalls = (s) => (s?.type === 'PLANNER_RESPONSE' && Array.isArray(s.tool_calls) ? s.tool_calls : []);
 const gemReads = new Map();
 function gemSteps(id) {
@@ -1914,7 +1964,7 @@ function gemSteps(id) {
 // a Gemini conversation's last words of yours (mine) or its last reply: a note's gist, the 管家's look; '' for none
 function gemLast(id, mine = false) {
   const s = gemSteps(id).findLast((x) => (mine ? x.type === 'USER_INPUT' && x.source === 'USER_EXPLICIT' : x.type === 'PLANNER_RESPONSE' && String(x.content ?? '').trim()));
-  return s ? (mine ? gemSaid(s.content) : String(s.content).trim()) : '';
+  return s ? (mine ? gemSaid(s.content, id) : String(s.content).trim()) : '';
 }
 // what the list needs of one (its record read only once it changed): your first message and when, your last one's time,
 // its last step's time, and what it's at by that step: 'busy' (a turn not over: yours just in, a tool called or its
@@ -1927,7 +1977,7 @@ function gemSum(id) {
   const r = gemSums.get(id);
   if (r?.mt === mt) return r.sum;
   const steps = gemSteps(id), yours = steps.filter((x) => x.type === 'USER_INPUT' && x.source === 'USER_EXPLICIT'), you = yours[0], last = steps[steps.length - 1];
-  const sum = you ? { first: gemSaid(you.content).split('\n')[0].trim(), made: gemTime(you.created_at), said: gemTime(yours.at(-1).created_at), lastAt: gemTime(last.created_at),
+  const sum = you ? { first: gemSaid(you.content, id).split('\n')[0].trim(), made: gemTime(you.created_at), said: gemTime(yours.at(-1).created_at), lastAt: gemTime(last.created_at),
     going: last.status === 'WAITING' ? 'wait' : (last.type === 'PLANNER_RESPONSE' && !gemCalls(last).length) || last.type === 'ERROR_MESSAGE' ? null : 'busy', n: steps.length,
     err: last.type === 'ERROR_MESSAGE' ? String(last.error ?? last.content ?? '').split('\n')[0].slice(0, 200) || '出错了' : null } : null;
   if (!steps.some((s) => s.partial)) gemSums.set(id, { mt, sum }); // (read again once whole)
@@ -2100,23 +2150,27 @@ function gemEdit(file, a, r) {
   gemEdits.set(r, edit);
   return edit;
 }
-function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
+function gemHistory(id, { from, end, keep = 120, live = false, textOnly = false } = {}) {
   const all = gemSteps(id), cut = all.findIndex((s) => s.partial), got = cut < 0 ? all : all.slice(0, cut); // (a partial step: it and what follows next time)
   if (from != null && +from >= (got.at(-1)?.step_index ?? -1) + 1) return { items: [], start: 0, end: +from };
   if (cut >= 0) live = true; // (its turn not over as far as this read goes)
-  let items = [], turn = null, calls = []; // the turn going (when it began, its last step's time); the calls of the last reply not answered yet
+  let items = [], turn = null, calls = [], inherited = false; // the turn going (when it began, its last step's time); the calls of the last reply not answered yet
   const over = (o, status = 'completed') => { if (turn) items.push({ role: 'done', text: String(Math.max(1000, turn.last - turn.at)), status, o }); turn = null; };
   for (const s of got) {
     const o = s.step_index, at = gemTime(s.created_at);
     if (s.type === 'USER_INPUT') {
       if (s.source !== 'USER_EXPLICIT') continue;
       over(o, 'interrupted'); turn = { at, last: at };
-      const text = gemSaid(s.content);
+      const text = gemSaid(s.content, id, (rows) => {
+        if (!inherited) for (const m of rows) items.push({ ...m, o });
+        inherited = true;
+      });
       if (text) items.push({ role: 'user', text, at, o });
     } else if (s.type === 'PLANNER_RESPONSE' || s.type === 'ERROR_MESSAGE') {
       if (turn) turn.last = at; else turn = { at, last: at }; // (going on by itself: after a background task, say)
       if (s.type === 'ERROR_MESSAGE') { items.push({ role: 'note', text: `出错了：${String(s.error ?? s.content ?? '').split('\n')[0].slice(0, 200)}`, at, o }); over(o, 'failed'); continue; }
       if (String(s.content ?? '').trim()) items.push({ role: 'claude', text: String(s.content).trim(), at, o });
+      if (textOnly) { if (!gemCalls(s).length) over(o); continue; }
       calls = gemCalls(s).map((c, k) => {
         const m = { role: 'tool', text: gemTool(c), call: `${o}-${k}`, at, o };
         items.push(m);
@@ -2146,12 +2200,44 @@ function gemHistory(id, { from, end, keep = 120, live = false } = {}) {
   if (from == null && items.length > keep) { // the newest messages, back to one of yours; more before them: where they begin
     let cut = items.length - keep;
     while (cut > 0 && items[cut].role !== 'user') cut--;
-    if (cut > 0 && items[cut - 1].role === 'done' && items[cut - 1].o === items[cut].o) cut--; // (a turn cut short: its end by your next message, with it)
+    while (cut > 0 && items[cut - 1].o === items[cut].o) cut--; // keep one transcript step on the same page
     items = items.slice(cut); start = cut ? items[0].o : 0;
   }
   // Only compute diffs on the requested page. Neither the tool arguments nor the result leave the server.
   return { items: items.map(({ o, args, result, ...m }) => args ? { ...m, ...gemEdit(m.text, args, result) } : m),
     start, end: (got.at(-1)?.step_index ?? -1) + 1 };
+}
+
+function gemFork(id, agent) {
+  const { items, before, busy, ask, queue, clipped } = agent.snapshot();
+  const prefix = before ? gemHistory(id, { end: before, keep: Infinity, textOnly: true }).items : [];
+  // A cut-short turn's end may share the first live message's ordinal and fall outside the saved prefix.
+  const cut = prefix.findLastIndex((m) => m.role === 'done') + 1, partial = cut < prefix.length;
+  prefix.length = cut;
+  const all = prefix.concat(items), rows = [];
+  let complete = 0, reply = false, last;
+  for (const m of all) {
+    if (m.role === 'user') rows.push(['user', m.text]);
+    if (m.role === 'claude' && m.text.trim()) { rows.push(['assistant', m.text]); reply = true; }
+    if (m.role !== 'done') continue;
+    if (reply && m.status === 'completed') {
+      complete = rows.push(['elapsed_ms', m.text]);
+      last = m;
+    } else rows.length = complete;
+    reply = false;
+  }
+  if (!complete) throw new Error('请等 Gemini 完成一次回复后再复制');
+  if (agent.canFork && !partial && !busy && !ask && !queue.length && last === all.at(-1) && !all.some((m) => m.inherited)) return { id };
+  if (clipped) throw new Error('原对话记录过长，请等回复结束后重试或重新打开对话');
+  rows.length = complete;
+  return gemTextFork(id, rows);
+}
+function gemTextFork(id, rows) {
+  if (!gemRows(rows)) throw new Error('副本的原对话记录过长或不完整，请重新复制');
+  // Keep slash commands and agy's USER_REQUEST tags in the quoted history inert.
+  const json = JSON.stringify(rows).replaceAll('<', '\\u003c').replaceAll('/', '\\u002f');
+  if (json.length > 512 * 1024) throw new Error('原对话文字过多，请等回复结束后重试或新开对话');
+  return { id, rows, messages: gemInherited(rows), context: (child) => gemContext(child) + json };
 }
 
 // A newer row may be just the user's prompt. Discard the web replay only at a confirmed turn boundary.
@@ -3422,7 +3508,7 @@ async function usage(args) {
 // browser that had the old one is out.
 const NOTES = path.join(ROOT, 'notes.jsonl');
 const WEB_TERMS = path.join(ROOT, 'web-terms.json'); // terminal PIDs and the live ACP session associated with each agy PID
-const WEB_RUN = path.join(ROOT, 'web-running.json'); // the conversations running in it (their ids): continued after a restart
+const WEB_RUN = path.join(ROOT, 'web-running.json'); // ids, plus the unsent context of any Gemini text copy
 const WEB_USAGE = path.join(ROOT, 'web-usage.json'); // the quota as the page last got it
 const WEB_PORT = 7788;
 const BUTLER = path.join(__dirname, 'butler'), BUTLER_MODELS = ['sonnet', 'opus', 'haiku'], BUTLER_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // the page's 管家 runs here (its CLAUDE.md beside the code); its newest conversation is the 管家
@@ -4707,6 +4793,7 @@ async function web() {
         if (reg.geminiOn === g.id) return [];
       }
       if (gemLive().length && await gemForeign()) throw new Error('电脑的终端窗口里还有 agy 在运行：先在那里结束它，再换 Gemini 账号（同一时间只能一个 Gemini 账号在线）');
+      if (gemLive().some((t) => t.copied && (!t.gem.id || t.discarded))) throw new Error('正在打开或关闭 Gemini 副本，请稍后再换账号');
       if (gemLive().some((t) => t.agent?.updating)) throw new Error('正在修改 Gemini 对话设置，请稍后再换账号');
       if (!g) return releaseGemBlanks(); // the CLI handles sign-in after checking again for agy
       const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive().filter((t) => !gemBlank(t));
@@ -4737,7 +4824,7 @@ async function web() {
   // Restart the displaced terminals on the selected account and move their pages with them.
   const gemRestart = (list, id, why) => {
     const n = geminiAccounts().findIndex((x) => x.id === id) + 1;
-    for (const x of list) (n ? startGem(id, x.cwd, x.agent && !x.resumed && !x.agent.sent ? null : x.gem.id, x.w, x.h, false, !!x.agent) : Promise.reject(new Error(why)))
+    for (const x of list) (n ? startGem(id, x.cwd, x.agent && !x.resumed && !x.agent.sent ? null : x.gem.id, x.w, x.h, false, !!x.agent, x.seed) : Promise.reject(new Error(why)))
       .then((t) => movedTo(x, { key: t.key, kind: t.kind, id: t.gem.id, terminal: t.fallback, acct: n }), (e) => { send(x, 'swapfail', { err: `没换成：${e.message}` }); send(x, 'gone', {}); })
       .finally(() => { x.switching = false; });
   };
@@ -4765,7 +4852,7 @@ async function web() {
   };
   setInterval(() => gemPcScan().catch(() => {}), 10000);
   setTimeout(() => gemPcScan().catch(() => {}), 2000);
-  async function startGem(accountId, cwd, resume, cols = 100, rows = 30, move = false, chat = false) {
+  async function startGem(accountId, cwd, resume, cols = 100, rows = 30, move = false, chat = false, seed) {
     const g = accountById(geminiAccounts(), accountId), agy = agyCmd();
     if (!agy) throw new Error(`没找到 agy，先装好 Antigravity 的命令行：${AGY_GET}`);
     if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
@@ -4780,6 +4867,10 @@ async function web() {
     if (twice) return twice.ready ?? twice;
     if (load().geminiOn !== g.id) throw new Error('Gemini 账号已切换，请重新打开');
     try { gemTrust(cwd); } catch {} // its folder trusted first, as a GPT one's (agy's question there isn't one 对话 can show)
+    if (seed && !gemSum(resume)?.first) {
+      if (resume !== seed.gemCopy || !sameDir(seed.cwd, cwd)) throw new Error('Gemini 副本的编号或文件夹已变化');
+      return startAgent(g, cwd, resume, agy, null, gemTextFork(seed.origin, seed.rows));
+    }
     if (chat) return startAgent(g, cwd, resume, agy, () => startGem(g.id, cwd, resume, cols, rows));
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
     const proc = pty.spawn(agy, resume ? ['--conversation', resume] : [], { name: 'xterm-256color', cols, rows, cwd, env: { ...process.env, TERM: 'xterm-256color' } });
@@ -4805,8 +4896,9 @@ async function web() {
   const GEM_QUOTA = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted|rate.?limit|credits balance/i;
   const gemNote = (x, kind, s) => {
     const err = kind === 'done' && s?.err;
+    const title = listGemini().find((g) => g.id === x.id)?.title || x.title || null;
     dropNote({ kind, project: path.basename(x.cwd), msg: kind === 'ask' ? '需要你确认一下' : !err ? '任务完成，等你下一步指示' : GEM_QUOTA.test(err) ? `额度用完了，可以换个 Gemini 账号接着聊：${err}` : `出错停下了：${err}`,
-      title: listGemini().find((g) => g.id === x.id)?.title || x.title || null, id: x.id, gem: true, agent: !!x.agent }, x.pid);
+      title: x.copied ? `${title || path.basename(x.cwd)} · 副本` : title, id: x.id, gem: true, agent: !!x.agent }, x.pid);
   };
   const gemFrom = Date.now(), told = new Map(); // id → { done: its steps at the last end told, ask: the last question told (its time) }
   setInterval(() => {
@@ -4946,10 +5038,11 @@ async function web() {
       const { id, busy, ask } = t.agent.state();
       if (!id) continue;
       let s = list.find((x) => x.id === id);
-      if (!s && t.agent.sent) {
+      if (!s && (t.agent.sent || t.gem && t.copied)) {
         const acct = (t.gem ? geminiAccounts() : gptAccounts()).findIndex((g) => g.id === t.accountId);
         if (acct < 0) continue;
-        s = { id, acct, accountId: t.accountId, cwd: t.cwd, title: t.agent.title, at: t.at, ...(t.gem ? { gem: true } : { gpt: true, home: t.gpt.home }) };
+        const title = t.agent.title || (t.gem && gemSum(id)?.first?.slice(0, 100)) || path.basename(t.cwd);
+        s = { id, acct, accountId: t.accountId, cwd: t.cwd, title, at: t.at ?? t.gem?.since, ...(t.gem ? { gem: true } : { gpt: true, home: t.gpt.home }) };
         list.unshift(s);
       }
       if (s) Object.assign(s, { pid: t.pid, key: t.key, web: true, agent: true, wait: !!ask, busy: busy && !ask, line: t.agent.line });
@@ -4968,9 +5061,11 @@ async function web() {
       resumed: !!(resume || fork), copied: !!fork, branchKey, [gem ? 'gem' : 'gpt']: info };
     const invalidate = () => { if (gem) gemCache = null; else gptCache = null; };
     function claim(id) {
-      if (fork && [...terms.values()].some((x) => x !== t && !x.gone && x.gpt?.id === id)) throw new Error('GPT 副本已被打开');
+      if (fork && (gem && gemPc.has(id) || [...terms.values()].some((x) => x !== t && !x.gone && (gem ? x.gem : x.gpt)?.id === id)))
+        throw new Error('副本已被打开');
       info.id = id;
       if (!gem) { t.marked = t.pid; markWeb(t); }
+      else if (fork) saveTerms();
       invalidate();
     }
     const emit = (frame) => {
@@ -4978,6 +5073,7 @@ async function web() {
       t.outAt = Date.now();
       send(t, 'agent', frame);
       const done = frame.items.find((m) => m.role === 'done'), ask = frame.ask?.key;
+      if (t.seed && done && t.agent.sent && (done.status === 'completed' || gemSum(info.id)?.first)) { delete t.seed; saveRun(); }
       if (frame.settings) invalidate();
       if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
       if (gem && done && !done.continuing && !gemQuotaRead)
@@ -4985,7 +5081,7 @@ async function web() {
       if (ask ? ask !== t.ask : done && !done.continuing && !done.stopped) try {
         const kind = ask ? 'ask' : 'done';
         const error = done && done.status !== 'completed' && (done.error?.split('\n')[0].slice(0, 200) || '本轮已停止，请查看对话');
-        if (gem) gemNote({ cwd, pid: t.pid, id: info.id, title: t.agent.title, agent: true }, kind, { err: error });
+        if (gem) gemNote({ cwd, pid: t.pid, id: info.id, title: t.agent.title, copied: t.copied, agent: true }, kind, { err: error });
         else {
           const title = gptSessions().find((s) => s.id === info.id)?.title || t.agent.title;
           const msg = ask ? '需要你确认一下' : error || '任务完成，等你下一步指示';
@@ -5022,6 +5118,8 @@ async function web() {
     t.ready = t.agent.ready.then((id) => {
       if (t.gone || t.switching || gem && load().geminiOn !== g.id) throw new Error('对话已切换或结束，请重新打开');
       if (!fork) claim(id);
+      // Until agy records the first prompt the CLI has no copy of this text to resume after a switch or restart.
+      if (fork?.rows) { t.seed = { gemCopy: id, origin: fork.id, cwd, rows: fork.rows }; fork = null; saveRun(); }
       t.ask = t.agent.state().ask?.key; // an already visible question is not a new notification on resume
       saveTerms(); unDoze(resume);
       logSession(g.id, cwd, gem ? 'acp' : 'app-server');
@@ -5263,7 +5361,7 @@ async function web() {
     try {
       const pids = new Set([...terms.values()].filter((t) => t.kind === 'pty' && !t.gone && t.pid).map(termPid));
       const now = JSON.stringify([...sessions().filter((s) => s.pid && pids.has(termPid(s))).map((s) => s.id), // (a Gemini one's: gem:<id>)
-        ...gemLive().filter((t) => t.gem.id && (!t.agent || t.resumed || t.agent.sent)).map((t) => `gem:${t.agent ? 'chat:' : ''}${t.gem.id}`)]);
+        ...gemLive().filter((t) => t.gem.id && (!t.agent || t.resumed || t.agent.sent)).map((t) => t.seed ?? `gem:${t.agent ? 'chat:' : ''}${t.gem.id}`)]);
       if (now !== ranHere) { writeWhole(WEB_RUN, now); ranHere = now; }
     } catch {}
   }
@@ -5784,6 +5882,7 @@ async function web() {
         const src = terms.get((b.branch || b.fork).key);
         if (src?.branchKey) delete src.branchKey;
         if (src?.agent && src.ready) await src.ready;
+        if (b.gem) await gemMoveQ;
       }
       const switching = () => Object.assign(new Error('对话正在切换，请稍后再试'), { retry: true });
       const opened = async (t, branch = false) => {
@@ -5799,16 +5898,18 @@ async function web() {
       if ((b.gpt || b.gem) && b.id && (doing.get(b.id) === 'swap'
         || [...terms.values()].some((t) => t.switching && !t.moved && (b.gem ? t.gem : t.gpt)?.id === b.id))) throw switching();
       if (b.dir != null) b.dir = String(b.dir).trim().replace(/^"(.*)"$/, '$1'); // a typed path, maybe as Explorer's 复制为路径 quotes it
-      if (b.branch || b.chat && b.fork) {
+      if (b.branch || b.fork && (b.chat || b.gem)) {
         const from = b.branch || b.fork, src = terms.get(from.key);
         if (b.chat !== true || !!b.gpt === !!b.gem || b.id || !src?.agent || src.gone || src.switching || src.discarded ||
           !from.id || (b.gpt ? src.gpt : src.gem)?.id !== from.id) throw new Error('对话已变化，请重新打开');
-        if (b.fork && (b.branch || !b.gpt || !src.resumed && !src.agent.sent)) throw new Error('没有可以复制的 GPT 记录');
+        if (b.fork && (b.branch || !src.resumed && !src.agent.sent)) throw new Error('没有可以复制的对话记录');
+        if (b.gem && src.agent.updating) throw switching();
         const g = accountById(b.gpt ? gptAccounts(reg) : geminiAccounts(reg), src.accountId);
         const agy = b.gem && agyCmd();
         if (b.gem && (!agy || reg.geminiOn !== g.id)) throw new Error('Gemini 账号或程序已变化，请重新打开');
         // Reuse only the live session's owner and directory. Never fall back to a terminal for an in-chat command.
-        const fork = b.fork && { id: src.gpt.id, model: src.agent.line?.model };
+        const fork = b.fork && (b.gem ? gemFork(from.id, src.agent)
+          : { id: from.id, model: src.agent.line?.model, lastTurnId: gptForkTurn(g.home, from.id) });
         return opened(await startAgent(g, src.cwd, null, agy, null, fork, from.key), true);
       }
       if (b.gpt) { // a GPT conversation always stays on its own account
@@ -5850,13 +5951,14 @@ async function web() {
           // an agy elsewhere (a terminal window's, the one that read the / menu): the switch would be refused once this one's ended
           if (g.id !== load().geminiOn && await gemForeign())
             throw new Error('电脑的终端窗口里还有 agy 在运行（或刚读过 / 命令的那个）：同一时间只能一个 Gemini 账号在线，等它们结束再换');
+          if (gemLive().some((x) => x.copied && (!x.gem.id || x.discarded))) throw switching();
           const others = gemLive().filter((x) => x !== t && !gemBlank(x)).length;
           if (g.id !== load().geminiOn && others && !b.move) throw gemBusy(g, others);
           if (t.agent?.updating) throw new Error('正在修改 Gemini 对话设置，请稍后再换账号');
           const free = hold(b.id, 'swap'); // (not deleted meanwhile)
           t.switching = true;
           const reopen = async (account, move) => {
-            const r = await opened(await startGem(account, cwd, b.id, cols, rows, move, !!t.agent));
+            const r = await opened(await startGem(account, cwd, b.id, cols, rows, move, !!t.agent, t.seed));
             movedTo(t, { ...r, acct: geminiAccounts().findIndex((x) => x.id === account) + 1 });
             return r;
           };
@@ -6316,11 +6418,12 @@ async function web() {
       if (p && !s.sdk && !stillStarting(previous, id, sessions) && !(s.pid && where(s)) && !resuming(id) && !sdk.busy(id) && !doing.has(id)) try { if (s.mac) startMac(s.mac, { resume: s.id, cwd: s.macCwd }); else startPty(p, s.cwd, ['--resume', s.id]); log('web_resumed', { session_id: s.id }); } catch (e) { log('web_resume_fail', { session_id: s.id, err: e.message }); }
     }
     // a Gemini one (gem:<id>): on the account on (its record is every account's: nothing to switch)
-    const on = reg.geminiOn, gl = ranBefore.some((x) => String(x).startsWith('gem:')) ? listGemini(reg) : [];
-    if (gl.length) await gemPcScan().catch(() => {}); // one opened in a terminal window meanwhile: not a second agy on it
-    for (const x of ranBefore.filter((y) => String(y).startsWith('gem:'))) {
-      const chat = x.startsWith('gem:chat:'), s = gl.find((g) => g.id === x.slice(chat ? 9 : 4));
-      if (s && on && !gemPc.has(s.id)) try { await startGem(on, s.cwd, s.id, 100, 30, false, chat); log('web_resumed', { session_id: s.id, gem: true }); } catch (e) { log('web_resume_fail', { session_id: s.id, gem: true, err: e.message }); }
+    const on = reg.geminiOn, gems = ranBefore.filter((x) => x?.gemCopy || String(x).startsWith('gem:')), gl = gems.length ? listGemini(reg) : [];
+    if (gems.length) await gemPcScan().catch(() => {}); // one opened in a terminal window meanwhile: not a second agy on it
+    for (const x of gems) {
+      const seed = x.gemCopy ? x : null, chat = !!seed || x.startsWith('gem:chat:'), id = seed?.gemCopy ?? x.slice(chat ? 9 : 4);
+      const cwd = gl.find((g) => g.id === id)?.cwd ?? seed?.cwd;
+      if (cwd && on && !gemPc.has(id)) try { await startGem(on, cwd, id, 100, 30, false, chat, seed); log('web_resumed', { session_id: id, gem: true }); } catch (e) { log('web_resume_fail', { session_id: id, gem: true, err: e.message }); }
     }
     const open = readTickets().some((x) => !x.end), p = butlerOn() && me && !me.pid && (ranBefore.includes(me.id) || open) && reg.profiles[me.acct];
     if (!p || stillStarting(previous, me.id, sessions) || resuming(me.id) || sdk.busy(me.id) || doing.has(me.id)) return;
@@ -6886,7 +6989,7 @@ async function setup() {
   if (!process.env.SSH_CONNECTION) openBrowser(link);
 }
 
-module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gptQuestions, dismissQuestion, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, agentSavedThrough, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptForkTurn, gptUsage, gptTrust, gptLast, gptTurn, gptQuestions, dismissQuestion, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, gemFork, agentSavedThrough, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);

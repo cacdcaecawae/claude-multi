@@ -1328,6 +1328,9 @@ const press = async (key, shift = false) => {
       frame({ goal });
       await until("!!findAgent('[data-goal=pause]')");
       assert.equal(await evaluate("!findAgent('.cxTasks img') && findAgent('.cxTasks').scrollWidth <= findAgent('.cxTasks').clientWidth"), true);
+      await evaluate("findAgent('[data-setting=mode]').click();findAgent('[data-option=\\\"0\\\"]').click()");
+      await until("$('#sheet.on #keepMode') && $('#sheetIn').textContent.includes('会先暂停目标')");
+      await evaluate("$('#keepMode').click()");
       await evaluate("findAgent('[data-goal=pause]').click()");
       await sentCmd({ name: 'goal', action: 'pause', rev: 1 });
       frame({ goal: { ...goal, status: 'paused', rev: 2 } });
@@ -1338,7 +1341,9 @@ const press = async (key, shift = false) => {
       await sentCmd({ name: 'goal', action: 'resume', rev: 2 });
       frame({ busy: false, goal: { ...goal, rev: 3 } });
       await until("!!findAgent('[data-goal=pause]')");
-      await evaluate("findAgent('[data-goal=open]').click(); $('#goalClear').click()");
+      await evaluate("findAgent('[data-goal=open]').click()");
+      await until("!!$('#sheet.on #goalClear')");
+      await evaluate("$('#goalClear').click()");
       assert.equal(await evaluate("$('#goalText').value"), goal.objective);
       frame({ busy: false, goal: { ...goal, status: 'complete', rev: 4 } });
       await until("findAgent('.cxTasks').textContent.includes('已完成')");
@@ -1346,7 +1351,7 @@ const press = async (key, shift = false) => {
       await until("$('#toast').textContent.includes('目标已变化')");
       assert.equal(chatPosts.at(-1).action, 'resume');
       await evaluate("$('#goalBack').click()");
-      await cmd('/goal clear');
+      await cmd('/goal CLEAR');
       assert.equal(await evaluate("$('#goalClear').textContent"), '确认清除');
       assert.equal(chatPosts.at(-1).action, 'resume');
       await evaluate("$('#goalClear').click()");
@@ -1391,20 +1396,29 @@ const press = async (key, shift = false) => {
     await until("$('#toast').textContent.includes('测试启动失败')");
     assert.ok(await evaluate("!ha.closed && focusG.active === ha && findAgent('.send textarea').value === '/new'"));
     branchOpen = { key: 'branch-key', id: 'child', kind: 'agent' };
-    if (!gem) {
+    {
       await evaluate("draftForSkill('/btw'); findAgent('.slash [data-slash]').click()");
-      assert.ok(await evaluate("!$('#sheet.on') && findAgent('.send textarea').value === '/btw '"));
+      assert.ok(await evaluate("!$('#sheet.on') && findAgent('.send textarea').value === '/btw ' && !findAgent('.sideBadge').hidden"));
       await evaluate("askBranch('/fork 旁问')");
       await until("$('#toast').textContent.includes('单独使用')");
       assert.equal(await evaluate("findAgent('.send textarea').value"), '/fork 旁问');
+      frame({ busy: false });
       await evaluate("askBranch('> 原文\\n\\n    /side 缩进代码')");
+      assert.ok(await evaluate("findAgent('.sideBadge').hidden"));
       await until("findAgent('.go').dataset.m === 'send' && !findAgent('.send textarea').value");
       assert.equal(chatPosts.at(-1).text, '> 原文\n\n    /side 缩进代码');
-      await evaluate("askBranch('> 原文\\n> 第二行\\n\\n/BtW 旁问'); $('#branchGo').click()");
+      frame({ busy: true });
+      await until("findAgent('.go').dataset.m === 'stop'");
+      await evaluate("askBranch('> 原文\\n> 第二行\\n\\n/BtW 旁问')");
+      assert.ok(await evaluate("!findAgent('.sideBadge').hidden && $('#sheetIn').textContent.includes('最近一次完整回复')"));
+      assert.equal(await evaluate("$('#sheetIn').textContent.includes('增加用量')"), gem);
+      await evaluate("$('#branchGo').click()");
       await until("focusG.active?.id === 'child' && !findAgent('.send textarea').value");
       assert.ok(await evaluate("!ha.closed && focusG.active.where() === 'agent' && ha.id === 'thread'"));
+      assert.ok(await evaluate("NARROW.matches ? focusG === ha.g : focusG !== ha.g && ha.g.active === ha"));
       assert.deepEqual(openBodies.at(-1).fork, { key: 'native', id: 'thread' });
       assert.equal(openBodies.at(-1).chat, true);
+      assert.equal(openBodies.at(-1).gem, gem);
       assert.deepEqual(chatPosts.at(-1), { key: 'branch-key', id: 'child', op: 'send', text: '> 原文\n> 第二行\n\n旁问' });
       await evaluate("closeConv(focusG.active)");
       await until("focusG.active === ha && !!findAgent('[data-setting]')");
@@ -1413,7 +1427,7 @@ const press = async (key, shift = false) => {
     await until("ha.closed && focusG.active?.where() === 'agent' && !localStorage.getItem('cm-draft:thread')");
     assert.deepEqual(openBodies.at(-1).branch, { key: 'native', id: 'thread' });
     assert.equal(openBodies.at(-1).gem, gem);
-    assert.equal(opens, beforeBranch + (gem ? 2 : 3)); // reuse the prepared key, no second open
+    assert.equal(opens, beforeBranch + 3); // reuse the prepared key, no second open
     assert.ok(!chatPosts.some((m) => m.op === 'terminal' || m.op === 'end'));
     await evaluate('closeConv(focusG.active)');
     branchOpen = null;

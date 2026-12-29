@@ -24,7 +24,7 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus,
     assert.equal(m.jsonrpc, gem ? '2.0' : undefined);
     if (!m.method || !m.id || m.method === 'session/prompt' || m.method.startsWith('thread/backgroundTerminals/')) return;
     const result = {
-      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: load ? {} : { resume: {} } } },
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: load ? {} : { resume: {}, fork: {} } } },
       'session/new': { sessionId: id }, 'session/load': {}, 'session/resume': {},
       'thread/start': { thread: { id } }, 'thread/resume': { thread: { id } },
       'collaborationMode/list': { data: [] },
@@ -115,11 +115,14 @@ test('Gemini distinguishes pending command discovery from an empty menu and repl
   await a.ready;
   assert.equal(a.snapshot().commands, null);
   update('available_commands_update', { availableCommands: [{ name: 'demo' }, { name: '/demo', input: { hint: '文件' } },
-    { name: '/bad name' }, { name: '/' }, { name: '//bad' }, null] });
+    { name: '/bad name' }, { name: '/' }, { name: '//bad' }, { name: 'logout' }, { name: '/LOGOUT' }, null] });
   assert.deepEqual(a.snapshot().commands, [{ name: 'demo', hint: '文件', desc: '' }]);
   update('available_commands_update', { availableCommands: [] });
   assert.equal(events.at(-1).skillsChanged, true);
   assert.deepEqual(a.snapshot().commands, []);
+  await assert.rejects(a.send('/logout'), /所有 Gemini/);
+  await assert.rejects(a.send('然后\u0085/LOGOUT 退出'), /所有 Gemini/);
+  assert.equal(a.sent, 0);
 });
 
 test('Codex lists skills for this folder on demand, and a pick binds only its verified path', async (t) => {
@@ -165,6 +168,12 @@ test('Codex lists skills for this folder on demand, and a pick binds only its ve
   await a.send('手打 $review', token);
   assert.deepEqual(sent.at(-1).params.input, [{ type: 'text', text: '手打 $review', text_elements: [] }]);
   assert.equal((await a.skills()).skills[0].id, one);
+  catalog(['frontend', 'backend'].map((dir) => ({ ...local, path: `C:\\private\\${dir}\\.agents\\skills\\review\\SKILL.md` })));
+  const copies = await a.skills();
+  assert.deepEqual(copies.skills.map((s) => s.source), ['项目 1 · frontend/.agents', '项目 2 · backend/.agents']);
+  assert.ok(!JSON.stringify(copies).includes('private'));
+  await a.send('$review', token, [copies.skills[1].id]);
+  assert.match(sent.at(-1).params.input[1].path, /backend/);
 });
 
 test('Stale or failed skill reads cannot replace the current catalog or break normal chat', async (t) => {
@@ -188,6 +197,7 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   const { a, id, put, tell, sent, replies, events } = fixture(t, false, 'session-1');
   const base = { model: 'first', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
   replies['thread/resume'] = { ...base, thread: { id }, reasoningEffort: 'high' };
+  replies['thread/goal/get'] = { goal: null };
   replies['model/list'] = { data: [
     { model: 'first', displayName: 'One', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
     { model: 'second', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium' },
@@ -332,6 +342,119 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
   }
   assert.equal(sent.filter((m) => m.method === 'turn/start').length, 2);
   assert.equal(sent.some((m) => m.method === 'review/start' || m.method === 'thread/goal/set'), false);
+});
+
+async function goalPermissions(t, resume) {
+  const f = fixture(t, false, resume);
+  const { a, id, replies } = f;
+  replies[resume ? 'thread/resume' : 'thread/start'] = {
+    thread: { id }, model: 'm', approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' }
+  };
+  replies['model/list'] = { data: [] };
+  replies['permissionProfile/list'] = { data: [':read-only', ':danger-full-access'].map((id) => ({ id, allowed: true })) };
+  replies['configRequirements/read'] = {};
+  await a.ready; await sleep(0);
+  const active = { threadId: id, objective: 'A', createdAt: 1, status: 'active' };
+  const ask = () => a.configure({ field: 'mode', value: 'ask', rev: a.snapshot().settings.rev, confirmed: true });
+  const mode = () => a.snapshot().settings.controls.at(-1);
+  const readOnly = { model: 'm', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
+  return { ...f, active, paused: { ...active, status: 'paused' }, ask, mode, readOnly };
+}
+
+test('changing permissions pauses an active Codex goal without interrupting its turn, and resume waits for confirmed permissions', async (t) => {
+  const { a, id, put, tell, sent, replies, active, paused, ask, mode, readOnly } = await goalPermissions(t);
+  tell('thread/goal/updated', { goal: active });
+  tell('turn/started', { turn: { id: 'turn-1' } });
+  const change = ask();
+  assert.equal(sent.at(-1).method, 'thread/goal/set');
+  assert.deepEqual(sent.at(-1).params, { threadId: id, origin: 'user', status: 'paused' });
+  assert.equal(mode().value, 'full');
+  await assert.rejects(a.send('more', a.state().token), /修改/);
+  put({ id: sent.at(-1).id, result: { goal: paused } });
+  await change;
+  assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
+  assert.ok(a.snapshot().items.some((m) => m.role === 'note' && m.text.includes('手动继续')));
+  await assert.rejects(a.send('more', a.state().token), /原权限/);
+  assert.equal(sent.some((m) => ['turn/steer', 'turn/interrupt', 'thread/settings/update'].includes(m.method)), false);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  const resume = () => a.command({ name: 'goal', action: 'resume', rev: a.snapshot().goal.rev });
+  const failed = resume();
+  assert.equal(sent.at(-1).method, 'thread/settings/update');
+  assert.equal(sent.at(-1).params.permissions, ':read-only');
+  put({ id: sent.at(-1).id, error: { message: 'refused' } });
+  await assert.rejects(failed, /refused/);
+  assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
+  replies['thread/goal/set'] = { goal: active };
+  const retry = resume();
+  put({ id: sent.at(-1).id, result: {} });
+  await sleep(0);
+  assert.equal(sent.filter((m) => m.method === 'thread/goal/set').length, 1);
+  tell('thread/settings/updated', { threadSettings: readOnly });
+  await retry;
+  assert.deepEqual([mode().value, mode().activeValue], ['ask', undefined]);
+  assert.equal(sent.at(-1).method, 'thread/goal/set');
+  assert.equal(sent.at(-1).params.status, 'active');
+});
+
+test('Codex cannot promise next-turn permissions before a resumed goal is known or its pause is confirmed', async (t) => {
+  const { a, put, tell, sent, active, paused, ask, mode } = await goalPermissions(t, 'session-1');
+  const read = sent.find((m) => m.method === 'thread/goal/get');
+  tell('turn/started', { turn: { id: 'turn-1' } });
+  await assert.rejects(ask(), /读取目标/);
+  put({ id: read.id, result: { goal: active } });
+  await sleep(0);
+  for (const reply of [{ error: { message: 'refused' } }, { result: { goal: active } }, { result: { goal: paused } }]) {
+    const change = ask();
+    assert.equal(sent.at(-1).method, 'thread/goal/set');
+    if (reply.result?.goal === paused) tell('thread/goal/updated', { goal: { ...active, objective: 'B' } });
+    put({ id: sent.at(-1).id, ...reply });
+    await assert.rejects(change, /暂停目标/);
+    assert.deepEqual([mode().value, mode().activeValue], ['full', undefined]);
+  }
+  assert.equal(a.snapshot().goal.objective, 'B');
+  assert.equal(sent.some((m) => ['thread/settings/update', 'turn/interrupt'].includes(m.method)), false);
+});
+
+test('a Codex permission change between goal turns waits for the pause, applies immediately and never resumes the goal', async (t) => {
+  const { a, put, tell, sent, active, paused, ask, mode, readOnly } = await goalPermissions(t);
+  tell('thread/goal/updated', { goal: active });
+  const change = ask();
+  const pause = sent.at(-1);
+  assert.equal(pause.params.status, 'paused');
+  tell('thread/goal/updated', { goal: paused });
+  assert.equal(sent.at(-1), pause);
+  put({ id: pause.id, result: { goal: paused } });
+  await sleep(0);
+  assert.equal(sent.at(-1).method, 'thread/settings/update');
+  tell('thread/settings/updated', { threadSettings: readOnly });
+  put({ id: sent.at(-1).id, result: {} });
+  await change;
+  assert.deepEqual([mode().value, mode().activeValue], ['ask', undefined]);
+  assert.equal(a.snapshot().goal.status, 'paused');
+  assert.equal(sent.filter((m) => m.method === 'thread/goal/set').length, 1);
+});
+
+test('a Codex continuation racing a permission change stops only the new turn even if the goal arrived late', async (t) => {
+  for (const late of [false, true]) {
+    const { a, put, tell, sent, active, paused, ask, mode } = await goalPermissions(t);
+    await a.send('work');
+    if (!late) tell('thread/goal/updated', { goal: active });
+    const change = ask();
+    if (late) tell('thread/goal/updated', { goal: active });
+    const pause = sent.at(-1);
+    assert.equal(pause.method, 'thread/goal/set');
+    tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+    tell('turn/started', { turnId: 'turn-2', turn: { id: 'turn-2' } });
+    assert.deepEqual(sent.filter((m) => m.method === 'turn/interrupt').map((m) => m.params.turnId), ['turn-2']);
+    put({ id: pause.id, result: { goal: paused } });
+    tell('turn/completed', { turnId: 'turn-2', turn: { id: 'turn-2', status: 'interrupted' } });
+    await sleep(0);
+    await change;
+    assert.equal(a.state().busy, false);
+    assert.equal(a.snapshot().goal.status, 'paused');
+    assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
+    assert.equal(sent.filter((m) => m.method === 'thread/goal/set').length, 1);
+  }
 });
 
 test('inline Codex review uses the root turn for approval, output and interrupt even when its inner turn starts first', async (t) => {
@@ -709,6 +832,65 @@ test('agy skill menu merges the current repository, CLI, user and ACP plugin ski
   assert.ok(skills.every((s) => Object.keys(s).length === 3));
 });
 
+test('agy variant effort writes the advertised model ID and follows the active family', async (t) => {
+  const { a, id, replies, sent, update } = fixture(t, true);
+  const models = ['vendor:x:high', 'vendor:x', 'vendor:x:low', 'vendor:x:custom', 'other:medium', 'plain'];
+  const selector = (currentValue, values = models) => ({ id: 'provider-model', category: 'model', type: 'select',
+    currentValue, options: [{ group: 'models', options: values.map((value) => ({ value })) }] });
+  replies['session/new'] = { sessionId: id, configOptions: [selector('vendor:x:high')] };
+  await a.ready;
+  const control = (field) => a.snapshot().settings.controls.find((c) => c.field === field);
+  const effort = () => control('thought_level');
+  const configure = (field, value) => a.configure({ field, value, rev: a.snapshot().settings.rev });
+  assert.deepEqual(control('model').options.map((o) => o.value), models);
+  assert.deepEqual(effort().options.map((o) => o.value), ['low', 'high']);
+  assert.equal(effort().value, 'high');
+  await assert.rejects(configure('thought_level', 'medium'), /不支持/);
+  await assert.rejects(configure('thought_level', 'custom'), /不支持/);
+  assert.ok(!sent.some((m) => m.method === 'session/set_config_option'));
+  replies['session/set_config_option'] = { configOptions: [selector('vendor:x:low')] };
+  await configure('thought_level', 'low');
+  assert.deepEqual(sent.at(-1).params, { sessionId: id, configId: 'provider-model', value: 'vendor:x:low' });
+  assert.equal(a.line.model, 'vendor:x:low');
+  assert.equal(effort().value, 'low');
+  replies['session/set_config_option'] = { configOptions: [selector('plain')] };
+  await configure('model', 'plain');
+  assert.equal(sent.at(-1).params.value, 'plain');
+  assert.equal(effort(), undefined);
+  const set = (...configOptions) => update('config_option_update', { configOptions });
+  const dash = ['gem-flash-xhigh', 'gem-flash-minimal'];
+  set(selector('gem-flash-minimal', dash));
+  assert.deepEqual(effort().options.map((o) => o.value), ['minimal', 'xhigh']);
+  set(selector('gem-flash-minimal', [...dash, 'gem-flash']));
+  assert.equal(effort(), undefined);
+  set(selector('vendor:x:medium')); // not listed
+  assert.equal(effort(), undefined);
+  set(selector('other:medium')); // only one level
+  assert.equal(effort(), undefined);
+  const native = { id: 'depth', category: 'thought_level', type: 'select', currentValue: 'off', options: [{ value: 'off' }, { value: 'on' }] };
+  set(selector('vendor:x:low'), native);
+  assert.equal(a.snapshot().settings.controls.length, 2);
+  replies['session/set_config_option'] = { configOptions: [selector('vendor:x:low'), { ...native, currentValue: 'on' }] };
+  await configure('thought_level', 'on');
+  assert.deepEqual(sent.at(-1).params, { sessionId: id, configId: 'depth', value: 'on' });
+});
+
+test('agy permission restart restores the selected raw variant even when the effort menu shrinks', async (t) => {
+  const { a, id, sent, replies } = fixture(t, true);
+  const select = (id, currentValue, ...values) => ({ type: 'select', id, currentValue, options: values.map((value) => ({ value })) });
+  const mode = select('mode', 'default', 'default');
+  replies['session/new'] = { sessionId: id, configOptions: [mode, select('model', 'g:high', 'g:low', 'g:high')] };
+  replies['session/resume'] = { configOptions: [mode, select('model', 'plain', 'plain', 'g:high')] };
+  replies['session/set_config_option'] = { configOptions: [mode, select('model', 'g:high', 'plain', 'g:high')] };
+  await a.ready;
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  await a.send('continue');
+  assert.deepEqual(sent.filter((m) => m.method === 'session/set_config_option').map((m) => m.params),
+    [{ sessionId: id, configId: 'model', value: 'g:high' }]);
+  assert.equal(a.line.model, 'g:high');
+  assert.equal(sent.at(-1).method, 'session/prompt');
+});
+
 test('agy config selects only advertised options, replaces the effort list and follows server updates', async (t) => {
   const { a, id, replies, sent, update, put } = fixture(t, true);
   const select = (id, currentValue, ...values) => ({ type: 'select', id, category: id, currentValue, options: values.map((value) => ({ value, name: value })) });
@@ -743,8 +925,77 @@ test('agy config selects only advertised options, replaces the effort list and f
   assert.deepEqual(a.snapshot().items, []);
 });
 
+test('Gemini forks reserve a new session, restore approvals and only ever resume the child', async (t) => {
+  const claims = [], fork = { id: 'source', claim: (id) => claims.push(id) };
+  const { a, id, replies, update, sent, launches } = fixture(t, true, null, false, null, null, { fork });
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] };
+  replies['session/fork'] = { sessionId: id, configOptions: [{ ...mode, currentValue: 'accept-edits' }] };
+  replies['session/set_config_option'] = replies['session/resume'] = { configOptions: [mode] };
+  update('available_commands_update', { availableCommands: [{ name: 'early' }] });
+  assert.equal(await a.ready, id);
+  assert.deepEqual(claims, [id]);
+  assert.equal(a.before, 37);
+  assert.equal(a.snapshot().commands[0].name, 'early');
+  assert.deepEqual(sent.find((x) => x.method === 'session/fork').params, { sessionId: fork.id, mcpServers: [], cwd: process.cwd() });
+  assert.equal(sent.at(-1).params.sessionId, id);
+  assert.equal(a.snapshot().settings.controls[0].value, 'default');
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  await a.send('旁问');
+  assert.deepEqual(launches, [false, true]);
+  assert.deepEqual(sent.filter((x) => x.method.startsWith('session/')).map((x) => [x.method, x.params.sessionId]),
+    [['session/fork', 'source'], ['session/set_config_option', id], ['session/resume', id], ['session/prompt', id]]);
+});
+
+test('Gemini never writes to the parent or an unverified copy', async (t) => {
+  for (const [load, sid, error] of [[true, 'new', /未提供/], [false, 'source', /独立/], [false, 'new', /请求批准/]]) {
+    const { a, sent, replies } = fixture(t, true, null, load, null, null, { fork: { id: 'source' } });
+    replies['session/fork'] = { sessionId: sid };
+    await assert.rejects(a.ready, error);
+    assert.ok(sent.every((x) => x.method === 'initialize' || x.method === 'session/fork'));
+  }
+});
+
+test('Gemini side questions send completed text once and replay the copy without triggering notifications', async (t) => {
+  const fork = { id: 'source', messages: [{ role: 'user', text: '前文' }, { role: 'claude', text: '回复' },
+    { role: 'done', text: '100', status: 'completed' }], context: (child) => '\n上下文 ' + child };
+  const { a, sent, replies, put, events, id, update } = fixture(t, true, null, true, null, null, { fork, historyEnd: () => 0 });
+  replies['session/new'] = { sessionId: id, configOptions: [{ id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] }] };
+  update('available_commands_update', { availableCommands: [{ name: 'stale' }] });
+  await a.ready;
+  assert.equal(a.snapshot().commands[0].name, 'compact');
+  assert.deepEqual(a.snapshot().items, fork.messages);
+  assert.ok(events.every((e) => !e.items.length));
+  assert.ok(!sent.some((x) => x.method === 'session/fork' || x.method === 'session/prompt'));
+  await a.send('旁问');
+  assert.deepEqual(sent.at(-1).params, { sessionId: id, prompt: [{ type: 'text', text: '旁问\n上下文 ' + id }] });
+  const rpc = sent.at(-1).id;
+  assert.equal(a.snapshot().items.at(-1).text, '旁问');
+  await a.send('追问', a.state().token);
+  put({ id: rpc, result: { stopReason: 'end_turn' } });
+  await new Promise(setImmediate);
+  assert.equal(sent.at(-1).params.prompt[0].text, '追问');
+});
+
+test('Gemini retains context only for unrecorded failures and does not run quoted commands', async (t) => {
+  for (const saved of [true, false]) {
+    const fork = { id: 'source', messages: [], context: () => ' 前文' };
+    const { a, sent, replies, put, id } = fixture(t, true, null, true, null, () => saved ? { first: '原话' } : null, { fork, historyEnd: () => 0 });
+    replies['session/new'] = { sessionId: id, configOptions: [{ id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] }] };
+    await a.ready;
+    await a.send('原话');
+    put({ id: sent.at(-1).id, error: { code: -32603, message: '遇到错误' } });
+    const retry = '> /goal 之前的内容 /tmp/src\n\n/goal 再试';
+    await a.send(retry);
+    assert.equal(sent.at(-1).params.prompt[0].text, '> /\u200bgoal 之前的内容 /tmp/src\n\n/goal 再试' + (saved ? '' : ' 前文'));
+    assert.equal(a.snapshot().items.at(-1).text, retry);
+  }
+});
+
 test('Web forks load the saved prefix in a new, read-only thread and clear only its copied goal', async (t) => {
-  const claims = [], fork = { id: 'parent', model: 'chosen', claim: (id) => claims.push(id) };
+  const claims = [], fork = { id: 'parent', lastTurnId: 'finished', model: 'chosen', claim: (id) => claims.push(id) };
+  const early = fixture(t, false, null, false, null, null, { fork: { id: 'parent' } });
+  await assert.rejects(early.a.ready, /回复/);
+  assert.ok(!early.sent.some((m) => m.method === 'thread/fork'));
   const safe = { approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
   const newCopy = (overrides) => {
     const test = fixture(t, false, null, false, null, null, { fork, historyEnd(id) { assert.equal(id, test.id); return 23; } });
@@ -763,7 +1014,7 @@ test('Web forks load the saved prefix in a new, read-only thread and clear only 
   assert.equal(await a.ready, id);
   assert.equal(a.snapshot().before, 23);
   assert.deepEqual(sent.map((m) => m.method), ['initialize', 'initialized', 'thread/fork', 'thread/goal/clear']);
-  assert.deepEqual(sent[2].params, { cwd: process.cwd(), threadId: fork.id, model: fork.model, threadSource: 'user',
+  assert.deepEqual(sent[2].params, { cwd: process.cwd(), threadId: fork.id, lastTurnId: 'finished', model: fork.model, threadSource: 'user',
     permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user', excludeTurns: true, deferGoalContinuation: true });
   assert.deepEqual(sent[3].params, { threadId: id, origin: 'user' });
   await a.send('另问一句');
