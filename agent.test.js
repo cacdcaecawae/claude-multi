@@ -9,6 +9,7 @@ const { connectAgent, codexCommand, textEdit } = require('./agent');
 // Exercise both sides of the stdio boundary, including arbitrary UTF-8 splits, without a login.
 function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus) {
   const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const replies = {};
   const sent = [], events = [], id = 'session-1', cwd = process.cwd(), ctx = gem ? { sessionId: id } : { threadId: id, turnId: 'turn-1' };
   const put = (m) => {
     const bytes = Buffer.from(JSON.stringify(m) + '\n');
@@ -26,7 +27,9 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
       'session/new': { sessionId: id }, 'session/load': {}, 'session/resume': {},
       'thread/start': { thread: { id } }, 'thread/resume': { thread: { id } },
       'turn/start': { turn: { id: ctx.turnId } }, 'turn/interrupt': {}, 'turn/steer': { turnId: ctx.turnId },
+      ...replies,
     }[m.method];
+    if (result === undefined) return; // the test can reply later
     process.nextTick(() => {
       if (m.method === 'session/load') update('agent_message_chunk', { content: { type: 'text', text: 'old' } });
       put({ id: m.id, result });
@@ -36,8 +39,115 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
   proc.stdin.once('finish', () => proc.emit('close', 0));
   const a = connectAgent(proc, { gem, resume, cwd, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough, wakeStatus });
   t.after(() => a.close());
-  return { a, id, put, tell, update, sent, events, proc };
+  return { a, id, put, tell, update, sent, events, proc, replies };
 }
+
+test('Codex settings follow the active thread, its models and allowed profiles, without starting a turn', async (t) => {
+  const { a, id, put, tell, sent, replies, events } = fixture(t, false, 'session-1');
+  const base = { model: 'first', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'workspaceWrite' } };
+  replies['thread/resume'] = { ...base, thread: { id }, reasoningEffort: 'high' };
+  replies['model/list'] = { data: [
+    { model: 'first', displayName: 'One', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    { model: 'second', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium' },
+    { model: 'hidden', hidden: true },
+  ] };
+  replies['permissionProfile/list'] = { data: [{ id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: false }] };
+  replies['configRequirements/read'] = { requirements: null };
+  await a.ready;
+  await sleep(0);
+  const settings = () => a.snapshot().settings, control = (field) => settings().controls.find((c) => c.field === field);
+  const rev = settings().rev;
+  assert.deepEqual(control('model').options.map((o) => o.value), ['first', 'second']);
+  assert.equal(control('thought_level').value, 'high');
+  assert.equal(control('mode').value, 'ask');
+  assert.deepEqual(control('mode').options.map((o) => o.value), ['ask', 'auto']);
+  const count = sent.length;
+  for (const [field, value] of [['model', 'hidden'], ['thought_level', 'medium'], ['mode', 'full'], ['permissions', ':danger-full-access']])
+    await assert.rejects(a.configure({ field, value, rev, confirmed: true }), /不支持/);
+  await assert.rejects(a.configure({ field: 'mode', value: 'auto', rev }), /确认/);
+  assert.equal(sent.length, count);
+  const change = a.configure({ field: 'mode', value: 'auto', rev, confirmed: true, sandboxPolicy: { type: 'dangerFullAccess' } });
+  const rpc = sent.at(-1);
+  assert.equal(rpc.method, 'thread/settings/update');
+  assert.deepEqual(rpc.params, { threadId: id, permissions: ':workspace', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
+  await assert.rejects(a.send('not yet'), /修改/);
+  await assert.rejects(a.configure({ field: 'model', value: 'second', rev }), /空闲/);
+  put({ id: rpc.id, result: {} });
+  await sleep(0);
+  const auto = { ...base, approvalsReviewer: 'auto_review', effort: 'high' };
+  tell('thread/settings/updated', { threadId: 'other', threadSettings: auto });
+  assert.equal(control('mode').value, 'ask');
+  tell('thread/settings/updated', { threadSettings: auto });
+  await change;
+  assert.equal(control('mode').value, 'auto');
+  await assert.rejects(a.configure({ field: 'mode', value: 'ask', rev, confirmed: true }), /变化/);
+  for (const [field, value, params] of [['thought_level', 'low', { effort: 'low' }], ['model', 'second', { model: 'second', effort: 'medium' }]]) {
+    const pending = a.configure({ field, value, rev: settings().rev });
+    assert.deepEqual(sent.at(-1).params, { threadId: id, ...params });
+    tell('thread/settings/updated', { threadSettings: { ...auto, ...params } });
+    put({ id: sent.at(-1).id, result: {} });
+    await pending;
+  }
+  assert.equal(a.line.model, 'second');
+  assert.equal(control('thought_level').value, 'medium');
+  assert.deepEqual(a.snapshot().items, []);
+  await a.send('go');
+  assert.equal(events.at(-1).settings, undefined);
+  assert.deepEqual(Object.keys(sent.at(-1).params).sort(), ['input', 'threadId']);
+  await assert.rejects(a.configure({ field: 'model', value: 'first', rev: settings().rev }), /空闲/);
+});
+
+test('Codex catalog failures and managed approval restrictions never open additional permissions', async (t) => {
+  const { a, id, replies, sent, put } = fixture(t);
+  replies['thread/start'] = { thread: { id }, model: 'm', activePermissionProfile: { id: 'managed' }, approvalPolicy: 'on-request', approvalsReviewer: 'user' };
+  replies['permissionProfile/list'] = { data: [{ id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: true }] };
+  replies['configRequirements/read'] = { requirements: { allowedApprovalPolicies: ['on-request'], allowedApprovalsReviewers: ['user'] } };
+  await a.ready;
+  put({ id: sent.find((m) => m.method === 'model/list').id, error: { message: 'not supported' } });
+  await sleep(0);
+  const { controls, rev } = a.snapshot().settings, mode = controls.find((c) => c.field === 'mode');
+  assert.equal(mode.name, '自定义权限');
+  assert.deepEqual(mode.options.map((o) => o.value), ['ask']);
+  const failed = a.configure({ field: 'mode', value: 'ask', rev, confirmed: true });
+  put({ id: sent.at(-1).id, error: { message: 'policy rejected' } });
+  await assert.rejects(failed, /policy rejected/);
+  assert.equal(a.snapshot().settings.rev, rev);
+  await a.send('still usable');
+});
+
+test('agy config selects only advertised options, replaces the effort list and follows server updates', async (t) => {
+  const { a, id, replies, sent, update, put } = fixture(t, true);
+  const select = (id, currentValue, ...values) => ({ type: 'select', id, category: id, currentValue, options: values.map((value) => ({ value, name: value })) });
+  const first = select('model', 'one', 'one', 'two'), mode = select('mode', 'default', 'default', 'accept-edits', 'plan');
+  replies['session/new'] = { sessionId: id, configOptions: [first, select('thought_level', 'high', 'high', 'low'), mode, select('other', 'a', 'a')] };
+  await a.ready;
+  const settings = () => a.snapshot().settings;
+  assert.equal(settings().controls.length, 3);
+  const rev = settings().rev;
+  await assert.rejects(a.configure({ field: 'mode', value: 'accept-edits', rev }), /确认/);
+  await assert.rejects(a.configure({ field: 'mode', value: 'auto', rev, confirmed: true }), /不支持/);
+  const change = a.configure({ field: 'model', value: 'two', rev });
+  assert.equal(sent.at(-1).method, 'session/set_config_option');
+  assert.deepEqual(sent.at(-1).params, { sessionId: id, configId: 'model', value: 'two' });
+  const next = { ...first, currentValue: 'two' };
+  put({ id: sent.at(-1).id, result: { configOptions: [next, mode] } });
+  await change;
+  assert.equal(a.line.model, 'two');
+  assert.equal(settings().controls.length, 2);
+  const same = settings().rev;
+  update('config_option_update', { configOptions: [next, mode] });
+  assert.equal(settings().rev, same);
+  update('config_option_update', { configOptions: [next, { ...mode, currentValue: 'plan' }] });
+  assert.equal(settings().controls.at(-1).value, 'plan');
+  assert.equal(a.state().busy, false);
+  await assert.rejects(a.configure({ field: 'mode', value: 'default', rev: same, confirmed: true }), /变化/);
+  const pending = a.configure({ field: 'mode', value: 'default', rev: settings().rev, confirmed: true });
+  assert.deepEqual(sent.at(-1).params, { sessionId: id, configId: 'mode', value: 'default' });
+  put({ id: sent.at(-1).id, result: { configOptions: [next, mode] } });
+  await pending;
+  assert.equal(settings().controls.at(-1).value, 'default');
+  assert.deepEqual(a.snapshot().items, []);
+});
 
 test('Codex streams only the requested thread and turn, final text wins, history stays separate', async (t) => {
   const { a, sent, events, tell, id } = fixture(t, false, 'session-1');
@@ -319,6 +429,18 @@ test('Codex exposes only offered command decisions and submits the original poli
   tell('item/permissions/requestApproval', { permissions }, 6);
   a.answer(a.state().ask.key, 'acceptForSession');
   assert.deepEqual(sent.at(-1).result, { permissions, scope: 'session' });
+});
+
+test('a reply in progress keeps its place before a steer, including during a reconnect', async (t) => {
+  const { a, tell, events } = fixture(t);
+  await a.ready; await a.send('先检查');
+  tell('item/agentMessage/delta', { delta: '我在查' });
+  await a.send('再看下权限', a.state().token);
+  assert.deepEqual(events.flatMap((f) => f.items.map((i) => i.text)), ['先检查', '我在查', '再看下权限']);
+  assert.deepEqual(a.snapshot().items.map((m) => m.text), ['先检查', '我在查', '再看下权限']);
+  tell('item/agentMessage/delta', { delta: '进度' });
+  tell('item/completed', { item: { type: 'agentMessage', text: '我在查进度。' } });
+  assert.deepEqual(a.snapshot().items.map((m) => m.text), ['先检查', '我在查进度。', '再看下权限']);
 });
 
 test('steer acknowledgement and turn completion in the same read retain the message exactly once', async (t) => {
