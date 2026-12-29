@@ -13,6 +13,7 @@ const long = 'Full answer '.repeat(2500) + 'END_MARKER';
 let historyId = 'A', oai = { items: [], busy: false }, oaiSent = null; // a GPT 聊天 one as the service has it, and the message it got
 let termBusy = false, opens = 0; // a stream whose screen shows Claude at work (its end never sent); the terminals opened
 let restarts = 0; // 设置's 重启网页服务 asked
+let cliChecks = 0;
 let termGem = '', gemRes = null; // one whose screen shows agy's (these rows), and its stream, to show more on it later
 let claudeRes = null; // the last Claude terminal's stream, to show more on it later
 const inputs = []; // what was typed into the terminals (/api/input), in order
@@ -56,6 +57,12 @@ const server = http.createServer((req, res) => {
     });
   }
   if (url.pathname === '/api/restart') restarts++;
+  if (url.pathname === '/api/cli-updates/check') {
+    assert.equal(req.method, 'POST');
+    cliChecks++;
+    res.setHeader('content-type', 'application/json');
+    return setTimeout(() => res.end(JSON.stringify(state.cliUpdates)), 100);
+  }
   if (url.pathname === '/api/history') { histReads.push(Date.now()); histUrls.push(url.search); if (histUrls.length > 50) histUrls.shift(); }
   if (url.pathname === '/api/history' && histHang) { histHang = false; hung = res; return; } // left open, never answered
   if (url.pathname === '/api/history' && failHistory && url.searchParams.has('end')) { failHistory = false; return res.end('{"err":"读不到历史"}'); }
@@ -503,6 +510,51 @@ const press = async (key, shift = false) => {
   await evaluate('sheetOff()'); delete state.user; await evaluate('load()');
   assert.equal(await evaluate("!!document.querySelector('#gear svg') && !document.querySelector('#gear .av')"), true);
   console.log('browser avatar ok');
+
+  // Tool version checks are independent of the app's update/restart action.
+  state.cliUpdates = { at: Date.now(), checking: false, items: [
+    { id: 'codex', version: '0.177.4', latest: '0.180.0', status: 'available' },
+    { id: 'agy', version: '1.6.4', latest: '1.6.4', status: 'current' },
+    { id: 'claude', version: '2.1.354', latest: '2.1.358', status: 'available', channel: 'latest' },
+  ] };
+  await evaluate("load()");
+  assert.deepEqual(await evaluate("[$('#sUpd').hidden, $('#sCli').textContent, $('#gear').classList.contains('hasUpdates')]"), [true, '2 个工具可更新', true]);
+  await evaluate("$('#sCli').click()");
+  await until("$('#cliList')?.children.length === 3");
+  assert.equal(cliChecks, 0);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#cliList .m')].map(x=>x.textContent)"), ['0.177.4 → 0.180.0', '1.6.4 · 已是最新', '2.1.354 → 2.1.358']);
+  assert.equal(await evaluate("!!$('[data-cli=agy] button')"), false);
+  await evaluate("$('[data-cli-copy=codex]').click()");
+  await until("window.copied === 'codex update'");
+  await evaluate(`(async () => {
+    const write = navigator.clipboard.writeText, ask = window.prompt;
+    navigator.clipboard.writeText = () => Promise.reject();
+    window.prompt = (msg, command) => { window.copyFallback = command; };
+    try { $('[data-cli-copy=claude]').click(); await Promise.resolve(); }
+    finally { navigator.clipboard.writeText = write; window.prompt = ask; }
+  })()`);
+  assert.equal(await evaluate('window.copyFallback'), 'claude update');
+  assert.equal(restarts, 0);
+  await call('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await evaluate("$('#cliTools').scrollIntoView({block:'center'})");
+  assert.equal(await evaluate("$('#sheetIn').scrollWidth <= $('#sheetIn').clientWidth && [...$('#cliList').children].every(r=>r.scrollWidth<=r.clientWidth)"), true);
+  state.cliUpdates.items = [{ id: 'codex', status: 'missing' }, { id: 'agy', version: '1.6.4', status: 'offline' },
+    { id: 'claude', version: '2.1.354', latest: '2.1.352', status: 'ahead', channel: 'stable' }];
+  assert.equal(await evaluate("$('#meIn').value='保留';$('[data-cli-check]').click();$('[data-cli-check]').click();$('[data-cli-check]').disabled"), true);
+  await until("!$('[data-cli-check]').disabled && $('#cliList').textContent.includes('检查失败')");
+  assert.equal(cliChecks, 1);
+  assert.deepEqual(await evaluate("[$('#sCli').hidden, $('#gear').classList.contains('hasUpdates'), $('#cliList').textContent.includes('未检测到'), $('#cliList').textContent.includes('稳定版'), !!$('#cliList button'), $('#meIn').value]"),
+    [true, false, true, true, false, '保留']);
+  await evaluate("sheetOff()");
+  state.cliUpdates = { items: [], at: 0, checking: false };
+  await evaluate("load()"); await evaluate("$('#gear').click()");
+  state.cliUpdates = { items: [{ id: 'agy', version: '1.6.4', latest: '1.7.0', status: 'available' }], at: Date.now(), checking: false };
+  await until("!!$('[data-cli-copy=agy]')");
+  assert.equal(cliChecks, 2);
+  await evaluate("$('[data-cli-copy=agy]').click()");
+  await until("window.copied === 'agy update'");
+  await evaluate("sheetOff()"); delete state.cliUpdates; await evaluate('load()');
+  console.log('browser CLI versions, refresh, update indicator and 320px settings ok');
 
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await evaluate("sideOn=false;drawSide();localStorage.setItem('cm-look','light');look()");
