@@ -91,29 +91,28 @@ function codexCommand(raw, actions) {
   return { text: `${name}  ${label}`, ...(raw && label !== raw && { script: limit(raw) }) };
 }
 
-// Only named, CLI-enforced profiles. The browser never supplies a policy or handles automatic approvals.
+// Only named profiles. The browser never supplies a policy or handles automatic approvals.
 const CODEX_MODES = [
-  { value: 'ask', name: '请求批准', description: '允许在工作区内编辑。写入其他位置或联网时，按规则向你申请批准。',
-    params: { permissions: ':workspace', approvalPolicy: 'on-request', approvalsReviewer: 'user' } },
+  { value: 'ask', name: '请求批准', description: '默认只读。改文件、联网或执行需要额外权限的命令前先问你。',
+    params: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } },
   { value: 'auto', name: '帮我批准', description: '由 Codex 评估风险并处理审批，仍可能需要你确认。',
     params: { permissions: ':workspace', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } },
-  { value: 'full', name: '完全访问权限', description: '可访问网络和工作区外的文件，执行命令无需逐次批准。',
-    params: { permissions: ':danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' } },
-  { value: 'read', name: '只读', description: '默认只读，需要额外权限时向你申请批准。',
-    params: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } },
+  { value: 'full', name: '完全访问', description: '可以修改任意文件、联网和执行命令，不再逐次询问。',
+    params: { permissions: ':danger-full-access', approvalPolicy: 'never' } },
 ];
 const GEM_MODES = new Map([
-  ['default', ['按规则询问', '按照 agy 的权限设置，在编辑和执行命令前询问。']],
-  ['accept-edits', ['允许编辑', '自动批准工作区内的文件编辑。']],
-  ['auto', ['自动审批', '由 agy 批准编辑和安全命令，敏感操作仍需确认。']],
-  ['plan', ['规划模式', '先制定计划，再执行任务。']],
+  ['default', ['请求批准', '改文件或执行命令前先问你。已经允许的操作会直接执行。']],
+  ['accept-edits', ['允许编辑', '自动批准文件编辑，其他需要权限的操作仍会问你。']],
+  ['auto', ['帮我批准', '由 Gemini 审核权限请求，敏感操作仍需确认。']],
+  ['full', ['完全访问', '允许 Gemini 自动改文件和执行命令，不再逐次询问。']],
 ]);
-const catalogReads = ['model/list', 'permissionProfile/list', 'configRequirements/read'];
-function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus }) {
+const catalogReads = ['model/list', 'permissionProfile/list', 'configRequirements/read', 'collaborationMode/list'];
+function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
-  let settings, updating = false, onSettings, threadSettings, models = [], modes = [];
+  let settings, updating = false, onSettings, threadSettings, models = [], modes = [], canPlan = false;
+  let available = [], nextMode, gemFull = false, nativeMode, canResume = false;
   // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
   let followUp, sleeping, steering;
   let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
@@ -146,7 +145,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     });
   }
   // Send the catalog only on changes and reconnect. An open picker on another device may be stale.
-  function showSettings(controls) {
+  function showSettings(controls = available) {
+    available = controls;
+    if (nextMode) controls = controls.map((c) => c.field !== 'mode' || c.value === nextMode ? c :
+      { ...c, activeValue: c.value ?? '', activeName: c.options.find((o) => o.value === c.value)?.name ?? c.name, value: nextMode });
     if (closed || isDeepStrictEqual(settings?.controls, controls)) return;
     settings = { rev: (settings?.rev ?? 0) + 1, controls };
     emit({ ...state(), items: [], settings });
@@ -154,18 +156,24 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
   }
   function acpSettings(options) {
     if (!Array.isArray(options)) return;
+    nativeMode = undefined;
     const controls = [];
     for (const o of options) {
       const field = o?.category ?? o?.id;
       if (field === 'model') model = o.currentValue;
       if (!['model', 'thought_level', 'mode'].includes(field) || typeof o.id !== 'string' ||
           o.type !== 'select' || !Array.isArray(o.options)) continue;
-      const choices = o.options.flatMap((group) => Array.isArray(group?.options) ? group.options : [group])
-        .filter((x) => typeof x?.value === 'string').map(({ value, name, description }) => {
-          const translated = field === 'mode' && GEM_MODES.get(value);
-          return { value, name: translated?.[0] ?? name, description: translated?.[1] ?? description };
-        });
-      if (choices.length) controls.push({ field, id: o.id, value: o.currentValue, options: choices });
+      let choices = o.options.flatMap((group) => Array.isArray(group?.options) ? group.options : [group])
+        .filter((x) => typeof x?.value === 'string').map(({ value, name, description }) => ({ value, name, description }));
+      if (field === 'mode') {
+        nativeMode = o.currentValue;
+        const offered = new Set(choices.map((c) => c.value));
+        // agy's Full access is a process flag. It still reports the native selector as "default".
+        choices = [...GEM_MODES].filter(([v]) => v === 'full' ? restartGem && canResume && offered.has('default') : offered.has(v))
+          .map(([value, [name, description]]) => ({ value, name, description }));
+        if (choices.length) controls.push({ field, id: o.id, value: gemFull ? 'full' : nativeMode, options: choices,
+          ...(offered.has('plan') && { plan: true }), ...(nativeMode === 'plan' && { name: '规划模式' }) });
+      } else if (choices.length) controls.push({ field, id: o.id, value: o.currentValue, options: choices });
     }
     showSettings(controls);
   }
@@ -178,46 +186,66 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     const mode = CODEX_MODES.find(({ params: p }) => p.permissions === profile && p.approvalPolicy === s.approvalPolicy &&
       (p.approvalPolicy === 'never' || p.approvalsReviewer === s.approvalsReviewer));
     const controls = [{ field: 'model', value: model, options: models.map((m) => ({ value: m.model, name: m.displayName || m.model })) }];
-    if (active?.supportedReasoningEfforts?.length) controls.push({ field: 'thought_level', value: s.effort ?? s.reasoningEffort ?? active.defaultReasoningEffort,
+    if (active?.supportedReasoningEfforts?.length) controls.push({ field: 'thought_level', value: s.effort ?? s.reasoningEffort ?? active.defaultReasoningEffort, defaultValue: active.defaultReasoningEffort,
       options: active.supportedReasoningEfforts.map((e) => ({ value: e.reasoningEffort, description: e.description })) });
+    if (active?.serviceTiers?.some((tier) => tier.id === 'priority'))
+      controls.push({ field: 'speed', value: s.serviceTier === 'priority' ? 'priority' : 'default', options: [{ value: 'default' }, { value: 'priority' }] });
+    if (canPlan) controls.push({ field: 'plan', value: s.collaborationMode?.mode ?? 'default', options: [{ value: 'default' }, { value: 'plan' }] });
     controls.push({ field: 'mode', value: mode?.value, name: mode?.name ?? '自定义权限', options: modes });
     showSettings(controls);
   }
   async function loadCatalog() {
     // Optional discovery must never delay the first message or break an older CLI.
-    const [list, profiles, config] = await Promise.all(catalogReads.map((method) =>
+    const [list, profiles, config, collaboration] = await Promise.all(catalogReads.map((method) =>
       request(method, method === 'model/list' ? { limit: 100 } : {}, 10000).catch(() => null)));
     if (closed) return;
+    canPlan = ['default', 'plan'].every((v) => collaboration?.data?.some((c) => c.mode === v));
     models = list?.data?.filter((m) => !m.hidden && typeof m.model === 'string') ?? [];
     const req = config?.requirements;
     if (config && profiles?.data) modes = CODEX_MODES.filter(({ params: p }) =>
       profiles.data.some((x) => x.id === p.permissions && x.allowed) &&
       (!req?.allowedApprovalPolicies || req.allowedApprovalPolicies.includes(p.approvalPolicy)) &&
-      (!req?.allowedApprovalsReviewers || req.allowedApprovalsReviewers.includes(p.approvalsReviewer))
+      (!p.approvalsReviewer || !req?.allowedApprovalsReviewers || req.allowedApprovalsReviewers.includes(p.approvalsReviewer))
     ).map(({ value, name, description }) => ({ value, name, description }));
     codexSettings(threadSettings);
   }
+  const offered = (control, value) => control?.options.some((o) => o.value === value) || control?.plan && value === 'plan';
   async function configure({ field, value, rev, confirmed }) {
     if (closed || !id || !settings || settings.rev !== rev) throw new Error('对话设置已变化，请重新选择');
-    if (started || questions.size || children.size || updating) throw new Error('请等对话和子任务空闲后再修改设置');
-    const control = settings.controls.find((c) => c.field === field);
-    if (typeof value !== 'string' || !control?.options.some((o) => o.value === value)) throw new Error('当前对话不支持这个选项');
-    if (value === control.value) return;
+    const busy = started || questions.size || children.size;
+    if (updating || busy && field !== 'mode') throw new Error('请等对话和子任务空闲后再修改设置');
+    const control = available.find((c) => c.field === field);
+    if (typeof value !== 'string' || !offered(control, value))
+      throw new Error('当前对话不支持这个选项');
+    if (value === (field === 'mode' && nextMode || control.value)) return;
     if (field === 'mode' && confirmed !== true) throw new Error('请先确认权限变更');
+    if (field === 'mode' && (busy || gem && (gemFull || value === 'full') || value === control.value)) {
+      nextMode = value === control.value ? undefined : value;
+      return showSettings();
+    }
+    if (field === 'mode') nextMode = undefined;
+    return applySetting(control, value);
+  }
+  async function applySetting({ field, id: configId }, value) {
+    const rev = settings.rev;
     updating = true;
     try {
       if (gem) {
-        await request('session/set_config_option', { sessionId: id, configId: control.id, value }, 30000, (r) => acpSettings(r?.configOptions));
+        await setGemOption(configId, value);
       } else {
         let change;
         if (field === 'mode') change = CODEX_MODES.find((m) => m.value === value).params;
+        else if (field === 'plan') change = { collaborationMode: { mode: value, settings: {
+          model, reasoning_effort: threadSettings.effort ?? threadSettings.reasoningEffort ?? null, developer_instructions: null } } };
         else if (field === 'thought_level') change = { effort: value };
+        else if (field === 'speed') change = { serviceTier: value === 'default' ? null : value };
         else {
           change = { model: value };
           // Codex can retain an incompatible effort (e.g. persistent) even after accepting a model change.
           const next = models.find((m) => m.model === value), effort = threadSettings.effort ?? threadSettings.reasoningEffort;
           if (effort && next.supportedReasoningEfforts?.length && !next.supportedReasoningEfforts.some((e) => e.reasoningEffort === effort))
             change.effort = next.defaultReasoningEffort;
+          if (threadSettings.serviceTier === 'priority' && !next.serviceTiers?.some((tier) => tier.id === 'priority')) change.serviceTier = null;
         }
         await request('thread/settings/update', { threadId: id, ...change });
         // The acknowledgement is empty. The effective settings arrive in a separate notification.
@@ -226,8 +254,51 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
           onSettings = () => { clearTimeout(timer); resolve(); };
         });
       }
-      if (!settings.controls.some((c) => c.field === field && c.value === value)) throw new Error('CLI 未确认这项更改，请核对当前设置');
-    } finally { onSettings = null; updating = false; }
+      if (!available.some((c) => c.field === field && c.value === value)) throw new Error('CLI 未确认这项更改，请核对当前设置');
+    } finally { onSettings = null; updating = false; showSettings(); }
+  }
+  function setGemOption(configId, value) {
+    return request('session/set_config_option', { sessionId: id, configId, value }, 30000, (r) => acpSettings(r?.configOptions));
+  }
+  async function reopenGem(value) {
+    const full = value === 'full', old = available;
+    updating = replacing = true;
+    try {
+      await terminate(); // never let two processes write the same session
+      if (closed) throw new Error('对话已结束');
+      proc = restartGem(full);
+      replacing = false;
+      attaching = true; output = ''; commands = []; nativeMode = undefined;
+      gemFull = full;
+      terminate = watch(proc);
+      await init(id);
+      for (const field of ['model', 'thought_level', 'mode']) {
+        const control = available.find((c) => c.field === field);
+        const wanted = field === 'mode' ? (full ? 'default' : value) : old.find((c) => c.field === field)?.value;
+        const current = () => field === 'mode' ? nativeMode : available.find((c) => c.field === field)?.value;
+        if (field === 'mode' && (!offered(control, wanted) || full && !offered(control, 'full')))
+          throw new Error('Gemini 未返回所需的权限选项');
+        if (!wanted || current() === wanted) continue;
+        if (offered(control, wanted)) await setGemOption(control.id, wanted);
+        if (current() !== wanted) throw new Error('Gemini 未能恢复模型或权限设置');
+      }
+    } catch (e) {
+      close(); // never send under an unconfirmed launch or fall back to a terminal
+      throw new Error('Gemini 权限切换失败，消息未发送：' + e.message);
+    } finally { replacing = updating = false; }
+  }
+  async function applyNextMode() {
+    const value = nextMode, control = available.find((c) => c.field === 'mode');
+    if (children.size || gem && (gemFull || value === 'full') && [...calls.values()].some((m) => m?.status === 'background'))
+      throw new Error('请等后台任务结束后再切换权限，或选回原来的权限');
+    if (control?.value !== value) {
+      if (!offered(control, value)) throw new Error('当前对话不再支持选定的权限，请重新选择');
+      if (gem && (gemFull || value === 'full')) await reopenGem(value);
+      else await applySetting(control, value);
+    }
+    // A refused downgrade must not let a retry silently use the old permissions.
+    nextMode = undefined;
+    showSettings();
   }
   const size = (m) => m.text.length + (m.patch?.length ?? 0) + (m.output?.length ?? 0);
   function record(m) {
@@ -337,7 +408,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       const next = status === 'completed' && queue.shift();
       if (!next) for (const q of queue.splice(0)) record({ role: 'note', text: '排队消息未发送\n' + q.text });
       emit({ ...state(), items: [], queue });
-      if (next) send(next.text).catch((e) => record({ role: 'note', text: '未发送：' + e.message + '\n' + next.text }));
+      if (next) send(next.text).catch((e) => {
+        for (const q of [next, ...queue.splice(0)]) record({ role: 'note', text: '未发送：' + e.message + '\n' + q.text });
+        emit({ ...state(), items: [], queue });
+      });
     }
   }
   function ask(rpc, p, method, child, childPatch) {
@@ -355,7 +429,9 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       const command = raw?.CommandLine ?? raw?.command ?? raw?.Command;
       const hasCommand = typeof command === 'string' && command.trim();
       const unknown = !t.kind || t.kind === 'other';
-      const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
+      const ids = p.options.map((o) => o.optionId);
+      const options = ids.every((v) => typeof v === 'string' && v) && new Set(ids).size === ids.length
+        ? p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind)) : [];
       // agy 1.6.4 calls MCP tools "execute" too. Their scope is the server, tool and arguments.
       const mcp = t.name === 'call_mcp_tool' || !t.name && (t.title === 'call_mcp_tool' || raw?.ServerName != null && raw?.ToolName != null);
       const namedTool = unknown && /^[\w-]+\.[\w.-]+(?:\s|$)/.test(t.title) && !t.name
@@ -391,6 +467,12 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         if (patch && options.some((o) => o.optionId === v && o.kind === 'allow_once')) changes.set(t.toolCallId, diffs);
         return { outcome: v == null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: v } };
       };
+      // agy still sends some approvals with the flag. Never select answers, warnings or persistent grants.
+      const once = options.filter((o) => o.kind === 'allow_once');
+      if (gemFull && nativeMode === 'default' && !updating && !nextMode && !incomplete &&
+          (file || hasCommand || mcp || namedTool) && t.name !== 'ask_question' && !raw?.Question && !raw?.Questions &&
+          once.length === 1 && !p.options.some((o) => o._meta?.['agy.security.warning']))
+        return write({ id: rpc, result: decide(once[0].optionId) });
     } else if (method === 'item/tool/requestUserInput' && !gem) {
       card.title = 'GPT 需要你补充信息';
       card.questions = p.questions.map((q) => ({ id: q.id, text: q.question, options: q.options, secret: !!q.isSecret, other: q.isOther }));
@@ -406,7 +488,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       card.title = `MCP · ${p.serverName} 请求确认`;
       const visible = args && typeof args === 'object' && !Array.isArray(args);
       card.detail = [p.message, p._meta?.tool_name, visible ? JSON.stringify(args, null, 2) : p._meta && '未收到工具参数，无法确认。',
-        confirm ? '' : '此请求需要在终端里处理。请先拒绝，再切换到终端重试。'].filter(Boolean).join('\n');
+        confirm ? '' : '此请求需要在终端里处理。请先拒绝，再点「在终端打开副本」重试。'].filter(Boolean).join('\n');
       card.options = [];
       if (confirm && (visible || p._meta == null) && p.message?.trim()) {
         card.options.push({ value: 'accept', label: '确认一次', allow: true });
@@ -496,7 +578,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       return finish(p.turn.status, p.turn.error?.message);
     }
     if (method === 'serverRequest/resolved') return resolved(p.requestId);
-    if (method === 'item/agentMessage/delta') return chunk(p.delta);
+    if (method === 'item/agentMessage/delta' || method === 'item/plan/delta') return chunk(p.delta);
     if (method === 'item/commandExecution/outputDelta') {
       const t = calls.get(p.itemId);
       if (t?.status === 'running' && !(t.output?.length >= 8192)) {
@@ -519,7 +601,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       if (followUp) publish();
       return;
     }
-    if (i.type === 'agentMessage') {
+    if (i.type === 'agentMessage' || i.type === 'plan') {
       if (!done) return;
       if (i.questions?.length) {
         followUp = { key: randomUUID(), title: 'GPT 需要你补充信息', questions: i.questions.map((q) =>
@@ -654,8 +736,9 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (!gem && id && rpc == null && p?.threadId === id && method === 'thread/settings/updated' && p.threadSettings?.model)
       return codexSettings(p.threadSettings);
     // The command list can arrive in the same read as session/new, before init resumes.
-    if (gem && method === 'session/update' && !id && p?.update?.sessionUpdate === 'available_commands_update') {
-      initialCommands = message;
+    if (gem && attaching) {
+      if (method === 'session/update' && p?.update?.sessionUpdate === 'available_commands_update') initialCommands = message;
+      if (rpc != null) write({ id: rpc, error: { code: -32600, message: 'Inactive session' } });
       return;
     }
     if (gem && method === 'session/update' && id && p?.sessionId === id) {
@@ -742,17 +825,41 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       if (pushed) settleWake(!part ? 30000 : p.update.sessionUpdate === 'usage_update' ? 500 : 5000);
     }
   }
-  const exited = new Promise((resolve) => {
-    // A background program can inherit the pipes and delay 'close' long after the writer exited.
-    function gone() {
-      proc.off('exit', gone).off('close', gone);
-      proc.stdout.off('data', readOutput);
-      proc.stdout.unref?.(); proc.stderr.unref?.();
-      failed(new Error('对话进程已退出，请检查 CLI 版本和登录状态'));
-      resolve();
-    }
-    proc.once('exit', gone).once('close', gone); // a spawn failure can close without an exit
-  });
+  // A permission change may replace agy, but the conversation, stream and replay tail stay alive.
+  let resolveExit, replacing = false, attaching = true;
+  const exited = new Promise((resolve) => { resolveExit = resolve; });
+  function watch(p) {
+    let kill;
+    const ended = new Promise((resolve) => {
+      // A background program can inherit the pipes and delay 'close' long after the writer exited.
+      function gone() {
+        clearTimeout(kill);
+        p.off('exit', gone).off('close', gone).off('error', failed);
+        p.stdin.off('error', close);
+        p.stdout.off('data', readOutput);
+        p.stdout.unref?.(); p.stderr.unref?.();
+        if (!replacing || closed) {
+          failed(new Error('对话进程已退出，请检查 CLI 版本和登录状态'));
+          resolveExit();
+        }
+        resolve();
+      }
+      p.once('exit', gone).once('close', gone); // a spawn failure can close without an exit
+    });
+    p.once('error', failed);
+    p.stdin.on('error', close);
+    p.stderr.resume(); // stderr can contain local paths and auth diagnostics
+    p.stdout.setEncoding('utf8').on('data', readOutput);
+    return () => {
+      if (!kill) {
+        p.stdout.off('data', readOutput);
+        kill = setTimeout(() => p.kill(), 2500);
+        p.stdin.end();
+      }
+      return ended;
+    };
+  }
+  let terminate = watch(proc);
   function failed(e) {
     if (closed) return;
     closed = true;
@@ -764,16 +871,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (!closed) {
       if (byUser === true && started) { stopping = true; finish('interrupted'); }
       failed(new Error('对话进程已退出'));
-      proc.stdin.end();
-      const kill = setTimeout(() => proc.kill(), 2500);
-      exited.then(() => clearTimeout(kill));
+      terminate().then(resolveExit);
     }
     return exited;
   }
-  proc.once('error', failed);
-  proc.stdin.on('error', close);
-  proc.stderr.resume(); // stderr can contain local paths and auth diagnostics
-  proc.stdout.setEncoding('utf8').on('data', readOutput);
   function readOutput(data) {
     if (closed) return;
     output += data;
@@ -787,14 +888,15 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       if (output.length > 16 << 20) close();
     } catch { close(); }
   }
-  async function init() {
+  async function init(session = resume) {
     const clientInfo = { name: 'claude_multi', version: '1.0.0' };
     // Bind before consuming any live events in the same read as the handshake. Ignore earlier load replay.
     function attached(r) {
-      const actual = gem ? r?.sessionId ?? resume : r?.thread?.id;
-      if (typeof actual !== 'string' || !/^[\w-]{1,128}$/.test(actual) || resume && actual !== resume) throw new Error('对话编号不匹配');
+      const actual = gem ? r?.sessionId ?? session : r?.thread?.id;
+      if (typeof actual !== 'string' || !/^[\w-]{1,128}$/.test(actual) || session && actual !== session) throw new Error('对话编号不匹配');
+      if (!id && session) before = historyEnd(actual);
       id = actual;
-      if (resume) before = historyEnd(id);
+      attaching = false;
       if (gem) acpSettings(r?.configOptions);
       else if (r.model) codexSettings(r);
       if (initialCommands) { receive(initialCommands); initialCommands = null; }
@@ -803,20 +905,22 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       const info = await request('initialize', { clientInfo, protocolVersion: 1, clientCapabilities: {} });
       if (info.protocolVersion !== 1) throw new Error('当前 agy 版本不支持 ACP v1');
       const cap = info.agentCapabilities;
-      const method = !resume ? 'session/new' : cap?.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
+      canResume = !!(cap?.sessionCapabilities?.resume || cap?.loadSession);
+      const method = !session ? 'session/new' : cap?.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
       if (method === 'session/load' && !cap?.loadSession) throw new Error('当前 agy 版本不支持恢复对话');
-      await request(method, { cwd, mcpServers: [], ...(resume && { sessionId: resume }) }, 30000, attached);
+      await request(method, { cwd, mcpServers: [], ...(session && { sessionId: session }) }, 30000, attached);
     } else {
       await request('initialize', { clientInfo, capabilities: { experimentalApi: true } });
       write({ method: 'initialized', params: {} });
-      await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
+      await request(resume ? 'thread/resume' : 'thread/start', { cwd, ...CODEX_MODES[0].params,
+        ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
       if (model) loadCatalog().catch(() => {});
     }
     return id;
   }
   async function send(text, active) {
-    if (closed || !id || !proc.stdin.writable) throw new Error('对话还没连接好');
     if (updating) throw new Error('正在修改对话设置，请稍后再发');
+    if (closed || !id || !proc.stdin.writable) throw new Error('对话还没连接好');
     if (typeof text !== 'string' || !text.trim() || text.length > 1 << 20) throw new Error('消息为空或过长');
     if (active && token !== active) throw new Error('对话轮次已变化，请确认后再发');
     if (questions.size) throw new Error('请先回答当前问题');
@@ -843,6 +947,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         } finally { if (steering === active) steering = null; }
       }
       return;
+    }
+    if (nextMode) {
+      await applyNextMode();
+      if (closed || started || questions.size || updating || nextMode) throw new Error('对话状态已变化，请确认后再发');
     }
     begin(false);
     const key = token;

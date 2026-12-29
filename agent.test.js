@@ -8,7 +8,8 @@ const { connectAgent, codexCommand, textEdit } = require('./agent');
 
 // Exercise both sides of the stdio boundary, including arbitrary UTF-8 splits, without a login.
 function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus) {
-  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  let proc;
+  const launches = [];
   const replies = {};
   const sent = [], events = [], id = 'session-1', cwd = process.cwd(), ctx = gem ? { sessionId: id } : { threadId: id, turnId: 'turn-1' };
   const put = (m) => {
@@ -17,7 +18,7 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
   };
   const tell = (method, params, rpc) => put({ method, params: { ...ctx, ...params }, id: rpc });
   const update = (sessionUpdate, p) => tell('session/update', { update: { sessionUpdate, ...p } });
-  proc.stdin.on('data', (d) => {
+  function receive(d) {
     const m = JSON.parse(d);
     sent.push(m);
     assert.equal(m.jsonrpc, gem ? '2.0' : undefined);
@@ -26,6 +27,7 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
       initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: load ? {} : { resume: {} } } },
       'session/new': { sessionId: id }, 'session/load': {}, 'session/resume': {},
       'thread/start': { thread: { id } }, 'thread/resume': { thread: { id } },
+      'collaborationMode/list': { data: [] },
       'turn/start': { turn: { id: ctx.turnId } }, 'turn/interrupt': {}, 'turn/steer': { turnId: ctx.turnId },
       ...replies,
     }[m.method];
@@ -35,23 +37,29 @@ function fixture(t, gem = false, resume, load = false, savedThrough, wakeStatus)
       put({ id: m.id, result });
       if (m.method === 'session/new') update('available_commands_update', { availableCommands: [{ name: 'compact', description: '整理' }] });
     });
-  });
-  proc.stdin.once('finish', () => proc.emit('close', 0));
-  const a = connectAgent(proc, { gem, resume, cwd, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough, wakeStatus });
+  }
+  function launch(full) {
+    launches.push(full);
+    proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    proc.stdin.on('data', receive);
+    proc.stdin.once('finish', () => proc.emit('close', 0));
+    return proc;
+  }
+  const a = connectAgent(launch(false), { gem, resume, cwd, restartGem: launch, emit: (e) => events.push(structuredClone(e)), historyEnd: () => 37, savedThrough, wakeStatus });
   t.after(() => a.close());
-  return { a, id, put, tell, update, sent, events, proc, replies };
+  return { a, id, put, tell, update, sent, events, proc, replies, launches };
 }
 
 test('Codex settings follow the active thread, its models and allowed profiles, without starting a turn', async (t) => {
   const { a, id, put, tell, sent, replies, events } = fixture(t, false, 'session-1');
-  const base = { model: 'first', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'workspaceWrite' } };
+  const base = { model: 'first', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
   replies['thread/resume'] = { ...base, thread: { id }, reasoningEffort: 'high' };
   replies['model/list'] = { data: [
     { model: 'first', displayName: 'One', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
     { model: 'second', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium' },
     { model: 'hidden', hidden: true },
   ] };
-  replies['permissionProfile/list'] = { data: [{ id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: false }] };
+  replies['permissionProfile/list'] = { data: [{ id: ':read-only', allowed: true }, { id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: false }] };
   replies['configRequirements/read'] = { requirements: null };
   await a.ready;
   await sleep(0);
@@ -60,6 +68,7 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   assert.deepEqual(control('model').options.map((o) => o.value), ['first', 'second']);
   assert.equal(control('thought_level').value, 'high');
   assert.equal(control('mode').value, 'ask');
+  assert.equal(sent.find((m) => m.method === 'thread/resume').params.permissions, ':read-only');
   assert.deepEqual(control('mode').options.map((o) => o.value), ['ask', 'auto']);
   const count = sent.length;
   for (const [field, value] of [['model', 'hidden'], ['thought_level', 'medium'], ['mode', 'full'], ['permissions', ':danger-full-access']])
@@ -74,7 +83,7 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   await assert.rejects(a.configure({ field: 'model', value: 'second', rev }), /空闲/);
   put({ id: rpc.id, result: {} });
   await sleep(0);
-  const auto = { ...base, approvalsReviewer: 'auto_review', effort: 'high' };
+  const auto = { ...base, sandbox: { type: 'workspaceWrite' }, approvalsReviewer: 'auto_review', effort: 'high' };
   tell('thread/settings/updated', { threadId: 'other', threadSettings: auto });
   assert.equal(control('mode').value, 'ask');
   tell('thread/settings/updated', { threadSettings: auto });
@@ -97,10 +106,41 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   await assert.rejects(a.configure({ field: 'model', value: 'first', rev: settings().rev }), /空闲/);
 });
 
+test('Codex plan, effort and Fast are scoped to supported settings and do not change approvals', async (t) => {
+  const { a, id, replies, sent, put, tell } = fixture(t);
+  let current = { model: 'a', effort: 'high', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
+  replies['thread/start'] = { thread: { id }, ...current };
+  replies['model/list'] = { data: [{ model: 'a', serviceTiers: [{ id: 'priority' }] }, { model: 'b' }] };
+  replies['collaborationMode/list'] = { data: [{ mode: 'default' }, { mode: 'plan' }] };
+  replies['permissionProfile/list'] = { data: [{ id: ':read-only', allowed: true }] };
+  replies['configRequirements/read'] = {};
+  await a.ready; await sleep(0);
+  const pick = (field, value) => a.configure({ field, value, rev: a.snapshot().settings.rev });
+  const set = async (field, value, change) => {
+    const done = pick(field, value);
+    assert.deepEqual(sent.at(-1).params, { threadId: id, ...change });
+    current = { ...current, ...change };
+    put({ id: sent.at(-1).id, result: {} });
+    tell('thread/settings/updated', { threadSettings: current });
+    await done;
+    assert.equal(a.snapshot().settings.controls.at(-1).value, 'ask');
+  };
+  await set('plan', 'plan', { collaborationMode: { mode: 'plan', settings: { model: 'a', reasoning_effort: 'high', developer_instructions: null } } });
+  await set('speed', 'priority', { serviceTier: 'priority' });
+  await set('speed', 'default', { serviceTier: null });
+  await set('speed', 'priority', { serviceTier: 'priority' });
+  await set('model', 'b', { model: 'b', serviceTier: null });
+  await assert.rejects(pick('speed', 'priority'), /不支持/);
+  await a.send('plan');
+  tell('item/plan/delta', { delta: 'First' });
+  tell('item/completed', { item: { id: 'p', type: 'plan', text: 'First step' } });
+  assert.deepEqual(a.snapshot().items.map((m) => m.text), ['plan', 'First step']);
+});
+
 test('Codex catalog failures and managed approval restrictions never open additional permissions', async (t) => {
   const { a, id, replies, sent, put } = fixture(t);
   replies['thread/start'] = { thread: { id }, model: 'm', activePermissionProfile: { id: 'managed' }, approvalPolicy: 'on-request', approvalsReviewer: 'user' };
-  replies['permissionProfile/list'] = { data: [{ id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: true }] };
+  replies['permissionProfile/list'] = { data: [{ id: ':read-only', allowed: true }, { id: ':workspace', allowed: true }, { id: ':danger-full-access', allowed: true }] };
   replies['configRequirements/read'] = { requirements: { allowedApprovalPolicies: ['on-request'], allowedApprovalsReviewers: ['user'] } };
   await a.ready;
   put({ id: sent.find((m) => m.method === 'model/list').id, error: { message: 'not supported' } });
@@ -113,6 +153,141 @@ test('Codex catalog failures and managed approval restrictions never open additi
   await assert.rejects(failed, /policy rejected/);
   assert.equal(a.snapshot().settings.rev, rev);
   await a.send('still usable');
+});
+
+test('Codex Ask is read-only and a change while running waits for a fresh turn, including after a steer', async (t) => {
+  const { a, id, put, tell, sent, replies } = fixture(t);
+  const ask = { model: 'm', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
+  replies['thread/start'] = { thread: { id }, ...ask };
+  replies['model/list'] = { data: [] };
+  replies['permissionProfile/list'] = { data: [':read-only', ':workspace', ':danger-full-access'].map((id) => ({ id, allowed: true })) };
+  replies['configRequirements/read'] = { requirements: { allowedApprovalsReviewers: ['user', 'auto_review'] } };
+  await a.ready; await sleep(0);
+  const start = sent.find((m) => m.method === 'thread/start').params;
+  assert.deepEqual([start.permissions, start.approvalPolicy, start.approvalsReviewer], [':read-only', 'on-request', 'user']);
+  const mode = () => a.snapshot().settings.controls.at(-1);
+  assert.deepEqual(mode().options.map((o) => o.value), ['ask', 'auto', 'full']);
+  tell('thread/settings/updated', { threadSettings: { ...ask, sandbox: { type: 'workspaceWrite' } } });
+  assert.equal(mode().value, undefined);
+  tell('thread/settings/updated', { threadSettings: ask });
+  await a.send('first');
+  await a.configure({ field: 'mode', value: 'full', rev: a.snapshot().settings.rev, confirmed: true });
+  assert.equal(mode().activeValue, 'ask');
+  await a.send('more', a.state().token);
+  assert.equal(sent.some((m) => m.method === 'thread/settings/update'), false);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  const fresh = a.send('second');
+  assert.deepEqual(sent.at(-1).params, { threadId: id, permissions: ':danger-full-access', approvalPolicy: 'never' });
+  tell('thread/settings/updated', { threadSettings: { ...ask, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } });
+  put({ id: sent.at(-1).id, result: {} });
+  await fresh;
+  assert.equal(mode().value, 'full'); assert.equal(mode().activeValue, undefined);
+  assert.equal(sent.at(-1).method, 'turn/start');
+  await a.configure({ field: 'mode', value: 'ask', rev: a.snapshot().settings.rev, confirmed: true });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  for (const text of ['third', 'retry']) {
+    const blocked = a.send(text);
+    assert.equal(sent.at(-1).method, 'thread/settings/update');
+    put({ id: sent.at(-1).id, error: { message: 'refused' } });
+    await assert.rejects(blocked, /refused/);
+    assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
+  }
+  assert.equal(sent.filter((m) => m.method === 'turn/start').length, 2);
+});
+
+test('Gemini Full access restarts on the next prompt in both directions, retaining the session and asking real questions', async (t) => {
+  const { a, id, put, tell, update, sent, replies, launches, proc } = fixture(t, true);
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: ['default', 'accept-edits', 'plan'].map((value) => ({ value })) };
+  const model = { id: 'model', type: 'select', currentValue: 'one', options: [{ value: 'one' }, { value: 'two' }] };
+  replies['session/new'] = { sessionId: id, configOptions: [mode, model] };
+  replies['session/resume'] = { configOptions: [mode, { ...model, currentValue: 'two' }] };
+  replies['session/set_config_option'] = { configOptions: [mode, model] };
+  await a.ready;
+  const setting = () => a.snapshot().settings.controls.find((c) => c.field === 'mode');
+  const pick = (value, confirmed = true) => a.configure({ field: 'mode', value, confirmed, rev: a.snapshot().settings.rev });
+  assert.deepEqual(setting().options.map((o) => o.value), ['default', 'accept-edits', 'full']);
+  await assert.rejects(pick('full', false), /确认/);
+  await pick('full'); await pick('default');
+  await a.send('first');
+  const first = sent.at(-1).id;
+  await pick('full');
+  assert.equal(setting().activeValue, 'default');
+  assert.deepEqual(launches, [false]);
+  update('agent_message_chunk', { content: { type: 'text', text: 'old reply' } });
+  put({ id: first, result: { stopReason: 'end_turn' } });
+  const next = a.send('second');
+  await assert.rejects(a.send('race'), /修改/);
+  await next;
+  assert.deepEqual(launches, [false, true]);
+  assert.equal(proc.stdin.writableEnded, true);
+  assert.equal(sent.find((m) => m.method === 'session/resume').params.sessionId, id);
+  assert.equal(sent.at(-2).params.value, 'one');
+  assert.equal(a.snapshot().before, 0);
+  assert.equal(setting().value, 'full'); assert.equal(setting().activeValue, undefined);
+  const second = sent.at(-1).id;
+  update('config_option_update', { configOptions: [mode, model] });
+  assert.equal(setting().value, 'full'); // the native selector still says default
+  const options = [{ kind: 'allow_always', optionId: 'always' }, { kind: 'allow_once', optionId: 'once', name: 'OK' }];
+  const cmd = { kind: 'execute', toolCallId: 'run', title: 'run', rawInput: { CommandLine: 'echo ok' } };
+  tell('session/request_permission', { toolCall: cmd, options }, 61);
+  assert.equal(sent.at(-1).result.outcome.optionId, 'once');
+  assert.equal(a.state().ask, null);
+  for (const [toolCall, opts] of [
+    [{ name: 'ask_question', toolCallId: 'q', args: { Question: '确定？' } }, options],
+    [cmd, [{ ...options[1], _meta: { 'agy.security.warning': { message: 'danger' } } }]],
+    [cmd, [options[0], { ...options[1], optionId: 'always' }]],
+    [{ ...cmd, rawInput: {} }, options],
+  ]) {
+    tell('session/request_permission', { toolCall, options: opts }, 62);
+    a.answer(a.state().ask.key, null);
+    assert.equal(sent.at(-1).result.outcome.outcome, 'cancelled');
+  }
+  await pick('accept-edits');
+  assert.equal(setting().activeValue, 'full');
+  tell('session/request_permission', { toolCall: cmd, options }, 63);
+  a.answer(a.state().ask.key, null);
+  put({ id: second, result: { stopReason: 'end_turn' } });
+  replies['session/resume'] = { configOptions: [mode, model] };
+  replies['session/set_config_option'] = { configOptions: [{ ...mode, currentValue: 'accept-edits' }, model] };
+  await a.send('third');
+  assert.deepEqual(launches, [false, true, false]);
+  assert.equal(sent.at(-2).params.value, 'accept-edits');
+  assert.equal(setting().value, 'accept-edits');
+  assert.deepEqual(a.snapshot().items.filter((m) => m.role !== 'done').map((m) => m.text), ['first', 'old reply', 'second', 'third']);
+  assert.equal(a.state().id, id);
+});
+
+test('a pending Gemini relaunch waits for daemons and returns every blocked follow-up', async (t) => {
+  const { a, id, replies, sent, put, update, launches } = fixture(t, true);
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] };
+  replies['session/new'] = { sessionId: id, configOptions: [mode] };
+  await a.ready; await a.send('start');
+  update('tool_call', { toolCallId: 'dev', kind: 'execute', status: 'in_progress', rawInput: { IsDaemon: true, CommandLine: 'npm start' } });
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  await a.send('follow A', a.state().token);
+  await a.send('follow B', a.state().token);
+  put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+  await sleep(0);
+  assert.deepEqual(a.snapshot().queue, []);
+  assert.deepEqual(a.snapshot().items.filter((m) => m.role === 'note').map((m) => m.text.split('\n').at(-1)), ['follow A', 'follow B']);
+  await assert.rejects(a.send('retry'), /后台任务/);
+  assert.deepEqual(launches, [false]);
+  update('tool_call_update', { toolCallId: 'dev', status: 'completed' });
+  await a.stop(a.state().token); // stop the automatic continuation
+  replies['session/resume'] = { configOptions: [{ ...mode, options: [{ value: 'accept-edits' }] }] };
+  await assert.rejects(a.send('missing mode'), /权限选项/);
+  assert.equal(sent.filter((m) => m.method === 'session/prompt').length, 1);
+});
+
+test('a failed Gemini permission relaunch cannot send on a different session or leave close waiting', async (t) => {
+  const { a, id, replies, sent } = fixture(t, true);
+  replies['session/new'] = { sessionId: id, configOptions: [{ id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] }] };
+  replies['session/resume'] = { sessionId: 'different' };
+  await a.ready;
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  await assert.rejects(a.send('do not send'), /编号不匹配/);
+  assert.ok(!sent.some((m) => m.method === 'session/prompt'));
+  await a.exited;
 });
 
 test('agy config selects only advertised options, replaces the effort list and follows server updates', async (t) => {

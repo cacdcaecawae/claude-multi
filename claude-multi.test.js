@@ -883,6 +883,8 @@ if (SESSION0) {
   assert.deepEqual([roles(r), r.start], [['user:再加个测试', 'claude:写好了', 'done:3000'], 8]);
   r = gptHistory(home, 't1', { end: 8 });                                         // and what's before it, to its beginning
   assert.deepEqual([r.items.length, r.items.at(-1).role, r.start], [6, 'done', 0]);
+  item(11, 'plan', { text: '先补测试' }, 2300);
+  assert.deepEqual(roles(gptHistory(home, 't1', { from: 11 })), ['claude:先补测试']);
   // what the 管家 and the phones read of it: your last words (who set its turn going), its last reply, its turn's state
   const { gptLast, gptTurn, gistText } = require('./claude-multi');
   h.exec('alter table thread_turns add column started_at integer'); // when each began, in seconds (Codex's column)
@@ -972,6 +974,10 @@ if (SESSION0) {
   assert.deepEqual([listing(), ...[pa, pb].map((p) => JSON.parse(fs.readFileSync(path.join(marks, `${p}.json`), 'utf8')).id)], [[['t5', pb], ['t1', keep.pid]], null, 't5']);
   two.forEach((p) => p.kill()); fs.rmSync(locks, { recursive: true });
   keep.kill();
+  const forkDb = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  forkDb.exec("insert into threads select 'fork', rollout_path, cwd, '', null, preview, '', updated_at_ms+1, created_at_ms, model, reasoning_effort, 0, 0, 'cli' from threads where id='t1'");
+  forkDb.close();
+  assert.deepEqual(listing().map(([id]) => id), ['t5', 'fork', 't1']);
   fs.rmSync(root2, { recursive: true, force: true });
   // Codex on a question of its own (a new account's first start: its plugins' hooks to trust), not at its input box: the
   // 管家 is told its first line instead of typing into it; at the input box, or still starting, nothing to tell
@@ -1864,12 +1870,13 @@ if (SESSION0) {
   for (const gem of [true, false]) {
     const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
     let fail = false, closed = false, account = g.id;
-    const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: () => proc }),
+    const launches = [];
+    const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: (_, args) => { launches.push(args); return proc; } }),
       terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
       gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
       setTimeout, saveRun() {}, gptUnmark() {},
-      connectAgent: (_, { emit }) => ({ title: 'first prompt', emit, state: () => ({ id: fail ? null : 'id' }),
+      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, state: () => ({ id: fail ? null : 'id', busy: true }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
     };
@@ -1888,13 +1895,31 @@ if (SESSION0) {
     assert.equal(notes[1].agent, true);
     assert.match(notes[0].msg, /quota exceeded/);
     if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
-    let held = false;
-    t.agent.close = () => { proc.emit('exit', 0); return t.agent.exited; };
-    const terminal = () => { assert.ok(t.gone && held); return { key: 'new', kind: 'pty' }; };
-    const post = vm.runInNewContext(api('agent', 'input'), { terms: ctx.terms, doing: new Map(), startGem: terminal, startGpt: terminal,
-      hold: () => { held = true; return () => { held = false; }; }, movedTo() {} });
-    assert.equal((await post(null, { op: 'terminal', key: t.key, id: 'id' })).key, 'new');
-    assert.ok(!held && t.gone);
+    const post = vm.runInNewContext(api('agent', 'input'), ctx);
+    await assert.rejects(post(null, { op: 'terminal', key: t.key, id: 'id' }), /刷新/);
+    const open = vm.runInNewContext(api('open', 'switch'), Object.assign(ctx, {
+      accountById: (_, id) => { assert.equal(id, g.id); return g; }, gptAccounts: () => [g], gptTrust() {},
+      sqliteReady: () => true, gptNotifyArgs: () => [], pty: { spawn(_, args, o) {
+        assert.equal(o.cwd, t.cwd); launches.push(args); return { pid: 42, onData() {}, onExit() {} };
+      } },
+      startGpt: vm.runInNewContext(fn(js, 'startGpt', '  ') + ';startGpt;', ctx)
+    }));
+    const fork = (id) => open(null, { gpt: true, fork: { key: t.key, id }, accountId: 'wrong', dir: 'wrong' });
+    await assert.rejects(fork('wrong'), /复制/);
+    if (gem) {
+      await assert.rejects(fork('id'), /复制/);
+      t.agent.restartGem(true); t.agent.restartGem(false);
+      assert.deepEqual(launches.map((args) => args.join(' ')), ['acp', 'acp --dangerously-skip-permissions', 'acp']);
+      t.switching = true; assert.throws(() => t.agent.restartGem(true), /切换/); t.switching = false;
+    } else {
+      const opened = await fork('id'), copy = ctx.terms.get(opened.key);
+      assert.equal(opened.terminal, true);
+      assert.equal(copy.gpt.fork, 'id');
+      assert.equal(copy.gpt.id, null);
+      assert.equal(launches.at(-1).join(' '), 'fork id');
+      assert.equal(t.gpt.id, 'id');
+    }
+    assert.ok(!closed && !t.gone);
     fail = true;
     const fallback = () => { assert.ok(closed); return { kind: 'pty' }; };
     assert.equal((await start(g, 'work', 'id', agy, fallback)).kind, 'pty');
@@ -2263,6 +2288,10 @@ if (SESSION0) {
   assert.deepEqual([look(), look(), gnotes], [[false, true], [false, true], [['ask', 'T2', '问我', 'paper', true, 9]]]);
   turn = { ...turn, ask: null }; assert.deepEqual([look(), gnotes.length], [[true, false], 1]);
   turn = { ...turn, ask: 'q2' }; assert.deepEqual([look(), gnotes.length], [[false, true], 2]);
+  sctx.gptLive = () => [{ key: 'copy', pid: 9, gpt: { id: 'T2', since: turn.started, fork: 'T1' } }];
+  sctx.gptCache = null;
+  assert.equal(gptSessions()[0].key, 'copy');
+  assert.equal(gptSessions()[0].title, '问我 · 副本');
   const native = { key: 'chat', pid: 10, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
   sctx.gptLive = () => [native];
   assert.deepEqual(look(), [true, false]);
@@ -2271,9 +2300,9 @@ if (SESSION0) {
   const agentApi = vm.runInNewContext(api('agent', 'input'), { terms: new Map([['chat', native]]), doing: new Map() });
   const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };
   await assert.rejects(agentApi(null, op), /处理/);
-  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先停止/);
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /保持运行/);
   native.agent.state = () => ({ id: 'T2', busy: false, ask: { key: 'helper' } });
-  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先回答/);
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /保持运行/);
   await assert.rejects(agentApi(null, { ...op, id: 'wrong' }), /已变化/);
   await assert.rejects(agentApi(null, { ...op, op: 'answer', by: 'butler' }), /用户正在操作/);
   await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /用户正在操作/);

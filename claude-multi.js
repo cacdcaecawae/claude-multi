@@ -1280,8 +1280,8 @@ function codexDb(home, name) {
   if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
   return new sqlite.DatabaseSync(path.join(home, name), { readOnly: true });
 }
-// The GPT conversations: each account's threads (Codex's list), the ones something was said in (a first message: its
-// has_user_event column is left 0), not archived, not a helper agent's, their folder still there; newest first. An account's read again only once its list changed (the database or
+// Codex leaves has_user_event at 0. A new CLI fork has its inherited preview but no first_user_message yet.
+// Skip archived and helper threads and missing folders. An account's read again only once its list changed (the database or
 // its write-ahead log written); a read that fails (a write in flight) keeps the last one.
 const gptHeads = new Map();
 // The thread each running Codex took as it started (pid → its id). Codex takes one at its start (0.173: its
@@ -1311,7 +1311,8 @@ function listGpt(reg = load()) {
       const d = codexDb(g.home, 'state_5.sqlite');
       try {
         r = { at, rows: d.prepare(`select id, cwd, title, name, preview, first_user_message first, updated_at_ms up, created_at_ms made, model, reasoning_effort effort from threads
-          where archived = 0 and first_user_message != '' and source not like '%subagent%' order by updated_at_ms desc`).all() };
+          where archived = 0 and (first_user_message != '' or (source = 'cli' and preview != ''))
+          and source not like '%subagent%' order by updated_at_ms desc`).all() };
       } finally { d.close(); }
       gptHeads.set(f, r);
     } catch {}
@@ -1350,9 +1351,10 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
   const d = codexDb(home, 'thread_history_1.sqlite');
   let rows, turns, first, going;
   try {
-    const shown = `item_type in ('userMessage', 'agentMessage', 'contextCompaction', ${Object.keys(GPT_TOOL).map((k) => `'${k}'`).join(', ')})`;
+    const shown = `item_type in ('userMessage', 'agentMessage', 'plan', 'contextCompaction', ${Object.keys(GPT_TOOL).map((k) => `'${k}'`).join(', ')})`;
     const pick = `select rollout_ordinal o, turn_id tu, item_type k, created_at_ms at, completed_at_ms done, case item_type
       when 'userMessage' then json_extract(item_json, '$.content') when 'agentMessage' then json_extract(item_json, '$.text')
+      when 'plan' then json_extract(item_json, '$.text')
       when 'commandExecution' then json_extract(item_json, '$.command') when 'webSearch' then json_extract(item_json, '$.query')
       when 'fileChange' then item_json
       when 'imageView' then json_extract(item_json, '$.path') when 'mcpToolCall' then json_extract(item_json, '$.server') || '.' || json_extract(item_json, '$.tool')
@@ -1378,7 +1380,7 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
       try { parts = JSON.parse(r.v ?? '[]'); } catch {}
       const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n').trim(), pics = parts.filter((p) => /image/i.test(p.type)).length;
       if (text || pics) items.push({ role: 'user', text: [text, pics ? `🖼 ${pics} 张图片` : ''].filter(Boolean).join('\n'), at: r.at, o: r.o });
-    } else if (r.k === 'agentMessage') { if (String(r.v ?? '').trim()) items.push({ role: 'claude', text: String(r.v).trim(), at: r.at, o: r.o }); }
+    } else if (r.k === 'agentMessage' || r.k === 'plan') { if (String(r.v ?? '').trim()) items.push({ role: 'claude', text: String(r.v).trim(), at: r.at, o: r.o }); }
     else if (r.k === 'contextCompaction') items.push({ role: 'note', text: '更早的内容已压缩', at: r.at, o: r.o });
     else if (r.k === 'fileChange') { // its files on the tool's line; done, each one's lines added and taken out (as Claude's Edit)
       let j = {};
@@ -2420,7 +2422,7 @@ async function attach(id, start) {
   let key;
   try {
     const r = await post('/api/open', start ? { ...start, ...size() } : { id, gpt: listGpt().some((x) => x.id === id), gem: listGemini().some((x) => x.id === id), ...size() });
-    if (r.kind === 'agent') throw new Error('它在网页对话里运行，请先在网页上切到「终端」');
+    if (r.kind === 'agent') throw new Error('它在网页对话里运行。请在网页继续，或等对话结束后再用终端打开');
     if (r.kind !== 'pty') throw new Error('它在电脑的终端窗口里运行，直接切过去就行');
     key = r.key;
   } catch (e) { console.log(`接不上这个对话：${e.message}`); process.exit(1); }
@@ -2788,7 +2790,7 @@ async function chatNew(dir, text, n, give, gpt = false, gem = false) {
     const stuck = codexBlocked(await screenRows(key, { max: 20000, still: 1500 }));
     if (stuck != null) { // no conversation yet, so not in any list: ended, not left waiting where nobody finds it
       for (let k = 0; k < 2; k++) { await webPost('/api/input', { key, by: 'butler', data: '\x03' }); await sleep(600); }
-      throw new Error(`GPT 账号 G${n} 的 Codex 一启动就停在它自己的一个问题上（${stuck}），没有开成对话。请用户在网页上新开一个 GPT 对话（这个账号），切到「终端」回答一次，以后就不会再问`);
+      throw new Error(`GPT 账号 G${n} 的 Codex 启动时需要确认（${stuck}），没有开成对话。请在设置中把 GPT 编程的新对话设为「终端」，用这个账号新建对话并回答一次`);
     }
     const id = await pasteEnter(key, text, null, give);
     blog(`新开了对话（${path.basename(dir)}，GPT 账号 G${n}）：${text.length > 40 ? text.slice(0, 40) + '…' : text}`, id);
@@ -4290,7 +4292,7 @@ function keepOut(t, d) {
 const DOZE_AFTER = 3600e3, DOZE_KEEP = 24 * 3600e3;
 function dozable(t, j, shells, now = Date.now()) {
   if (t.kind !== 'pty' && !t.agent || t.gone || t.mac || t.switching || t.clients.size || !(t.pid > 0) || !shells || shells.has(t.pid)) return false;
-  if (t.agent && (t.agent.state().busy || t.agent.hasChildren)) return false;
+  if (t.agent && (t.agent.state().busy || t.agent.hasChildren || t.agent.updating)) return false;
   if (now - (t.typed ?? 0) < DOZE_AFTER) return false;
   if (t.dir) return j?.status === 'idle' && now - (j.statusUpdatedAt ?? now) >= DOZE_AFTER;
   return now - (t.outAt ?? now) >= DOZE_AFTER;
@@ -4504,7 +4506,8 @@ async function web() {
     for (const s of list) {
       if (s.agent) continue;
       const t = live.find((x) => x.gpt.id === s.id);
-      if (t) { s.pid = t.pid; s.web = true; s.since = t.gpt.since; }
+      if (t) { s.pid = t.pid; s.key = t.key; s.web = true; s.since = t.gpt.since; }
+      if (t?.gpt.fork) s.title += ' · 副本';
       if (!s.pid) continue; // running here, or in a terminal window (its marker)
       // its last turn going, and begun since this Codex started: one that died mid-turn left its turn marked going for good
       // ponytail: its records opened afresh each look (3 s) for each one running; cache on the database's change, as listGpt does, if many run
@@ -4593,6 +4596,7 @@ async function web() {
         if (reg.geminiOn === g.id) return [];
       }
       if (gemLive().length && await gemForeign()) throw new Error('电脑的终端窗口里还有 agy 在运行：先在那里结束它，再换 Gemini 账号（同一时间只能一个 Gemini 账号在线）');
+      if (gemLive().some((t) => t.agent?.updating)) throw new Error('正在修改 Gemini 对话设置，请稍后再换账号');
       if (!g) return releaseGemBlanks(); // the CLI handles sign-in after checking again for agy
       const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive().filter((t) => !gemBlank(t));
       if (ours.length && !move) throw gemBusy(g, ours.length);
@@ -4843,8 +4847,10 @@ async function web() {
   function startAgent(g, cwd, resume, agy, fallback) {
     const gem = !!agy, key = `a${++ptys}-${Date.now().toString(36)}`;
     cwd = path.resolve(cwd);
-    const proc = require('child_process').spawn(agy || codex.file, gem ? ['acp'] : [...codex.pre, '-c', 'notify=[]', 'app-server', '--stdio'],
+    const launch = (full) => require('child_process').spawn(agy || codex.file,
+      gem ? full ? ['acp', '--dangerously-skip-permissions'] : ['acp'] : [...codex.pre, '-c', 'notify=[]', 'app-server', '--stdio'],
       { cwd, env: gem ? process.env : codexEnv(codex, g.home), windowsHide: true });
+    const proc = launch(false);
     const info = { id: resume, since: Date.now(), ...(gem ? { enters: [] } : { home: g.home }) };
     const t = { kind: 'agent', key, proc, pid: proc.pid, cwd, clients: new Set(), accountId: g.id, outAt: Date.now(), resumed: !!resume, [gem ? 'gem' : 'gpt']: info };
     const invalidate = () => { if (gem) gemCache = null; else gptCache = null; };
@@ -4870,6 +4876,13 @@ async function web() {
       t.ask = ask;
     };
     t.agent = connectAgent(proc, { gem, cwd, resume, emit,
+      restartGem: (full) => {
+        if (!gem || t.switching || t.gone || t.discarded || load().geminiOn !== g.id) throw new Error('对话已切换或结束');
+        t.proc = launch(full);
+        t.pid = t.proc.pid;
+        invalidate(); saveTerms();
+        return t.proc;
+      },
       wakeStatus: (id) => gemSum(id),
       historyEnd: (id) => (gem ? gemHistory(id) : gptHistory(g.home, id)).end,
       savedThrough: (id, before, turn, count) => agentSavedThrough(t.gpt?.home, id, before, turn, count) });
@@ -4900,15 +4913,16 @@ async function web() {
   }
   // a GPT conversation started or continued here: codex in a pseudo-terminal, in its account's CODEX_HOME,
   // the folder trusted there first (Codex asks of a new one, and the page has no card for its question yet)
-  function startGpt(accountId, cwd, resume, cols = 100, rows = 30, chat = false) {
+  function startGpt(accountId, cwd, resume, cols = 100, rows = 30, chat = false, fork) {
     const g = accountById(gptAccounts(), accountId);
     if (!codex) throw new Error('没找到 codex，先装好 Codex：npm i -g @openai/codex');
     if (!sqliteReady()) throw new Error(SQLITE_REQUIRED);
     gptTrust(g.home, cwd);
     if (chat) return startAgent(g, cwd, resume, null, () => startGpt(g.id, cwd, resume, cols, rows));
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
-    const proc = pty.spawn(codex.file, [...codex.pre, ...gptNotifyArgs(g.home), ...(resume ? ['resume', resume] : [])], { name: 'xterm-256color', cols, rows, cwd, env: { ...codexEnv(codex, g.home), TERM: 'xterm-256color' } });
-    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { home: g.home, id: resume ?? null, since: Date.now() } };
+    const args = fork ? ['fork', fork] : resume ? ['resume', resume] : [];
+    const proc = pty.spawn(codex.file, [...codex.pre, ...gptNotifyArgs(g.home), ...args], { name: 'xterm-256color', cols, rows, cwd, env: { ...codexEnv(codex, g.home), TERM: 'xterm-256color' } });
+    const t = { kind: 'pty', key, get pid() { return proc.pid; }, proc, clients: new Set(), buf: '', w: cols, h: rows, cwd, gpt: { home: g.home, id: resume ?? null, since: Date.now(), fork } };
     // its pid once the pseudo-terminal is ready (0 before): its marker, and the web-terms list the island reads
     proc.onData((d) => {
       if (!t.marked && proc.pid) { t.marked = proc.pid; markWeb(t); saveTerms(); }
@@ -4917,7 +4931,7 @@ async function web() {
     });
     proc.onExit(() => { t.gone = true; gptCache = null; if (t.marked) gptUnmark(t.marked); saveTerms(); send(t, 'gone', {}); setTimeout(() => terms.delete(key), 60000); });
     terms.set(key, t); gptCache = null; unDoze(resume);
-    logSession(g.id, cwd, resume ? `resume ${resume}` : '');
+    logSession(g.id, cwd, args.join(' '));
     return t;
   }
   // A conversation on the Mac (resume: its id), started, continued or joined here: ssh in a pseudo-terminal, its Claude
@@ -5649,13 +5663,20 @@ async function web() {
         for (let k = 0; k < (t.mac ? 450 : 50) && !t.pid && !t.gone; k++) await sleep(100); // a Mac's: ssh first, tried again on a drop
         if (t.gone || !t.pid) throw new Error('终端尚未就绪或已结束，未取得 PID；请先确认启动状态再重试');
         return { key: t.key, kind: t.kind, pid: t.pid, ...(t.agent && { id: t.agent.state().id }),
-          ...(t.fallback && { terminal: true, id: t.gem?.id ?? t.gpt?.id }) };
+          ...((t.fallback || t.gpt?.fork) && { terminal: true, id: t.gem?.id ?? t.gpt?.id }) };
       };
       const reg = load(), cols = Math.max(40, Math.min(300, b.cols | 0 || 100)), rows = Math.max(10, Math.min(200, b.rows | 0 || 30));
       if ((b.gpt || b.gem) && b.id && (doing.get(b.id) === 'swap'
         || [...terms.values()].some((t) => t.switching && !t.moved && (b.gem ? t.gem : t.gpt)?.id === b.id))) throw switching();
       if (b.dir != null) b.dir = String(b.dir).trim().replace(/^"(.*)"$/, '$1'); // a typed path, maybe as Explorer's 复制为路径 quotes it
       if (b.gpt) { // a GPT conversation always stays on its own account
+        if (b.fork) {
+          const src = terms.get(b.fork.key);
+          if (!src?.agent || !src.gpt?.id || src.gpt.id !== b.fork.id || src.gone || src.switching || !src.resumed && !src.agent.sent)
+            throw new Error('找不到可以复制的 GPT 对话，请刷新后重试');
+          // The CLI gives the copy its own id. Never bind a second writer to the source.
+          return opened(startGpt(src.accountId, src.cwd, null, cols, rows, false, src.gpt.id));
+        }
         if (!b.id) {
           if (!isDir(b.dir)) throw new Error('文件夹不存在');
           return opened(await startGpt(b.accountId, b.dir, null, cols, rows, b.chat));
@@ -5689,6 +5710,7 @@ async function web() {
             throw new Error('电脑的终端窗口里还有 agy 在运行（或刚读过 / 命令的那个）：同一时间只能一个 Gemini 账号在线，等它们结束再换');
           const others = gemLive().filter((x) => x !== t && !gemBlank(x)).length;
           if (g.id !== load().geminiOn && others && !b.move) throw gemBusy(g, others);
+          if (t.agent?.updating) throw new Error('正在修改 Gemini 对话设置，请稍后再换账号');
           const free = hold(b.id, 'swap'); // (not deleted meanwhile)
           t.switching = true;
           const reopen = async (account, move) => {
@@ -5841,22 +5863,8 @@ async function web() {
       else if (b.op === 'answer') await a.answer(b.question, b.value);
       else if (b.op === 'stop') await a.stop(b.token);
       else if (b.op === 'end') await a.close(true);
-      else if (b.op === 'terminal') {
-        if (a.updating) throw new Error('正在修改对话设置，请稍后再试');
-        if (a.state().busy) throw new Error('请等这轮结束或先停止，再切换到终端');
-        if (a.state().ask) throw new Error('请先回答当前问题，再切换到终端');
-        if (doing.has(b.id)) throw new Error('对话正在切换，请稍后再试');
-        const free = hold(b.id, 'swap'), resume = t.resumed || a.sent ? b.id : null;
-        t.switching = true;
-        try {
-          await a.close(); // release the thread writer before the TUI resumes it
-          const next = t.gem ? await startGem(t.accountId, t.cwd, resume) : startGpt(t.accountId, t.cwd, resume);
-          const r = { key: next.key, kind: next.kind, id: resume, terminal: true };
-          movedTo(t, r);
-          return r;
-        } catch (e) { t.switching = false; send(t, 'gone', {}); throw e; }
-        finally { free(); }
-      } else throw new Error('没有这个操作');
+      else if (b.op === 'terminal') throw new Error('请刷新网页，原对话会保持运行');
+      else throw new Error('没有这个操作');
       return {};
     },
     'POST /api/input': async (q, b) => {

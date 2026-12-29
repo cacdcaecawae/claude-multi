@@ -59,7 +59,7 @@ const server = http.createServer((req, res) => {
         chat.settings = { rev: s.rev + 1, controls: s.controls.map((c) => c.field === r.field ? { ...c, value: r.value } : c) };
         frame({ settings: chat.settings, busy: false });
       }
-      res.end(JSON.stringify(r.op === 'terminal' ? { key: 'fixture', kind: 'pty', terminal: true, id: r.id } : {}));
+      res.end('{}');
     });
   }
   if (url.pathname === '/api/restart') restarts++;
@@ -829,6 +829,14 @@ const press = async (key, shift = false) => {
   assert.equal(await evaluate("he.el.querySelector('.tool[data-call=cmd]').dataset.status"), 'failed');
   await evaluate('closeConv(he)'); histFeed = null;
   console.log('browser 改动 card ok');
+  await evaluate("openSettings(); $('[data-provider=gem][data-launch=term]').click(); sheetOff(); openSettings()");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('[data-launch].on')].map(b=>[b.dataset.provider,b.dataset.launch])"), [['gpt','hist'],['gem','term']]);
+  await evaluate("sheetOff(); window.fresh = makeConv({ acct: 1, dir: 'C:/test', gem: true }, '新终端'); addConv(focusG, fresh)");
+  await until("fresh.where()==='pty' && !fresh.el.classList.contains('hist')");
+  assert.ok(openBodies.at(-1).gem && !openBodies.at(-1).chat);
+  await evaluate("openSettings(); $('[data-provider=gem][data-launch=hist]').click(); sheetOff()");
+  assert.equal(await evaluate("fresh.where()==='pty' && !fresh.el.classList.contains('hist')"), true);
+  await evaluate('closeConv(fresh)');
   // Structured chats use the same rendering on desktop and phone. The server owns tool ids and questions.
   for (const gem of [false, true]) {
     await call('Emulation.setDeviceMetricsOverride', { width: gem ? 390 : 1280, height: gem ? 844 : 900, deviceScaleFactor: 1, mobile: gem });
@@ -884,10 +892,10 @@ const press = async (key, shift = false) => {
     await evaluate('closeConv(pre)');
     const user = { role: 'user', text: '按时间排序文章，并跑一下测试' };
     const run = { role: 'tool', call: 'c', text: 'Bash  npm test', status: 'running' };
-    const mode = gem ? 'accept-edits' : 'full', name = gem ? '允许编辑' : '完全访问权限';
+    const mode = 'full', name = '完全访问';
     const settings = { rev: 1, controls: [
-      { field: 'model', value: 'one', options: [{ value: 'one', name: gem ? 'Gemini Flash' : 'GPT-6.3 Astra' }, { value: 'two', name: '第二个模型' }, { value: 'blocked', name: '<img src=x>' }] },
-      { field: 'thought_level', value: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+      { field: 'model', value: 'one', options: [{ value: 'one', name: gem ? 'Gemini Flash' : 'GPT-6.3 Astra' }, { value: 'two', name: '第二个模型' }, { value: 'blocked', name: '<img src=x>' }, ...['a','b','c','d'].map((value) => ({ value }))] },
+      { field: 'thought_level', value: 'high', defaultValue: 'high', options: [{ value: 'low' }, { value: 'high' }] },
       { field: 'mode', value: 'ask', options: [{ value: 'ask', name: '请求批准' }, { value: mode, name, description: '这项操作将改变工作区的权限。' }] },
     ] };
     chat = { items: [user, { role: 'tool', call: 'r', text: 'Read  src/PostList.tsx', status: 'completed' }, run], before: 2, settings, commands: gem ? [{ name: 'compact', desc: '整理' }] : [] };
@@ -905,15 +913,16 @@ const press = async (key, shift = false) => {
     assert.equal(openBodies.at(-1).chat, true);
     assert.equal(openBodies.at(-1).gem, gem);
     assert.equal(await evaluate("!!findAgent('.xterm')"), false);
-    assert.equal(await evaluate("findAgent('[data-v=term]').textContent"), '转到终端');
-    assert.equal(await evaluate("findAgent('[data-setting=thought_level]').textContent.trim()"), '思考 高');
+    assert.equal(await evaluate("findAgent('[data-v=term]').hidden"), gem);
+    if (!gem) assert.equal(await evaluate("findAgent('[data-v=term]').textContent"), '在终端打开副本');
+    assert.equal(await evaluate("findAgent('[data-setting=thought_level]').textContent.trim()"), '高');
     const command = async (cmd) => {
       await evaluate(`(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '${cmd}'; t.dispatchEvent(new Event('input')); })()`);
       await press('Enter');
       await until("!!findAgent('.agentPick') && !findAgent('.send textarea').value");
     };
     await command('/permissions');
-    assert.equal(await evaluate("!!findAgent('.agentPick [data-option]:enabled')"), false);
+    assert.equal(await evaluate("!!findAgent('.agentPick [data-option]:enabled') && findAgent('.agentPick').textContent.includes('下一轮生效')"), true);
     await press('Escape');
     assert.equal(await evaluate("document.activeElement === findAgent('[data-setting=mode]') && findAgent('.go').dataset.m === 'stop'"), true);
     assert.equal(chatPosts.length, 0);
@@ -1017,14 +1026,19 @@ const press = async (key, shift = false) => {
     assert.deepEqual(await evaluate("[ha.el.querySelectorAll('.hm.user').length, ha.el.querySelectorAll('.hm.claude').length, ha.el.querySelectorAll('.chg').length]"), [2, 2, 1]);
     await command('/model');
     assert.equal(await evaluate("!!findAgent('.agentPick img')"), false);
+    assert.equal(await evaluate(`(() => { const s=findAgent('.agentPick input'); s.value='Blocked'; s.dispatchEvent(new Event('input')); return findAgent('.agentPick [data-option]:not([hidden])').textContent.trim(); })()`), '<img src=x>');
     assert.equal(await evaluate("findAgent('.agentPick').getBoundingClientRect().right <= innerWidth && findAgent('.agentPick').getBoundingClientRect().left >= 0"), true);
     await evaluate(`findAgent('[data-option="2"]').click()`);
     await until("$('#toast').textContent.includes('暂不可用') && !findAgent('[data-setting=model]').disabled");
-    assert.equal(await evaluate("findAgent('[data-setting=model]').textContent.trim()"), settings.controls[0].options[0].name);
-    await evaluate(`findAgent('[data-setting=model]').click(); findAgent('[data-option="1"]').click()`);
+    assert.equal(await evaluate("findAgent('[data-setting=model]').title"), settings.controls[0].options[0].name + ' · 高');
+    await evaluate(`findAgent('[data-setting=model]').click(); findAgent('.agentPick .pick').click(); findAgent('[data-option="1"]').click()`);
     await until("findAgent('[data-setting=model]').textContent.includes('第二个模型') && !findAgent('[data-setting=model]').disabled");
     assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 1, field: 'model', value: 'two' });
-    await evaluate(`findAgent('[data-setting=thought_level]').click(); findAgent('[data-option="0"]').click()`);
+    await evaluate(`findAgent('[data-setting=model]').click(); window.depth = findAgent('.agentPick input[type=range]'); depth.value = 0; depth.dispatchEvent(new Event('input'))`);
+    assert.equal(await evaluate("depth.getAttribute('aria-valuetext')"), '低');
+    assert.equal(await evaluate("getComputedStyle(findAgent('.agentPick .fill')).backgroundImage.includes('linear-gradient')"), true);
+    assert.equal(chatPosts.at(-1).field, 'model');
+    await evaluate("depth.dispatchEvent(new Event('change'))");
     await until("findAgent('[data-setting=thought_level]').textContent.includes('低') && !findAgent('[data-setting=mode]').disabled");
     assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 2, field: 'thought_level', value: 'low' });
     const count = chatPosts.length;
@@ -1045,7 +1059,7 @@ const press = async (key, shift = false) => {
     await until(`findAgent('[data-setting=mode]').getAttribute('aria-label').includes('${name}') && !findAgent('[data-setting=mode]').disabled`);
     assert.deepEqual(chatPosts.at(-1), { key: 'native', id: 'thread', op: 'configure', rev: 4, field: 'mode', value: mode, confirmed: true });
     if (gem) await call('Emulation.setDeviceMetricsOverride', { width: 320, height: 700, deviceScaleFactor: 1, mobile: true });
-    assert.equal(await evaluate("['.agentOpts', '[data-setting=mode] span', '[data-setting=thought_level] span'].every(s => findAgent(s).scrollWidth <= findAgent(s).clientWidth)"), true);
+    assert.equal(await evaluate("['.agentOpts', '[data-setting=mode] span', '[data-setting=thought_level]'].every(s => findAgent(s).scrollWidth <= findAgent(s).clientWidth)"), true);
     if (gem) await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await evaluate("ha.sleep(); ha.wake()");
     await until(`!findAgent('.hNew').textContent.includes('另一台设备') && findAgent('[data-setting=mode]')?.getAttribute('aria-label').includes('${name}')`);
@@ -1058,18 +1072,47 @@ const press = async (key, shift = false) => {
     await until("!findAgent('.send textarea').value && !localStorage.getItem('cm-draft:thread')");
     assert.deepEqual(chatPosts.at(-1), { op: 'send', id: 'thread', key: 'native', text: '请修复测试' });
     assert.equal(inputs.length, typed);
-    await evaluate("findAgent('[data-v=term]').click()");
-    await until("$('#sheet').classList.contains('on') && document.activeElement.id === 'stayChat'");
-    await evaluate("$('#stayChat').click()");
-    assert.ok(!chatPosts.some((m) => m.op === 'terminal'));
-    await evaluate("findAgent('[data-v=term]').click(); $('#toTerminal').click()");
-    await until("!ha.el.classList.contains('hist')");
-    assert.equal(await evaluate("!!findAgent('.xterm')"), true);
-    assert.equal(chatPosts.at(-1).op, 'terminal');
-    assert.equal(await evaluate("findAgent('[data-v=term]').textContent"), '同步终端');
-    assert.equal(await evaluate("!!findAgent('[data-setting]')"), false);
-    await evaluate("findAgent('[data-v=hist]').click(); findAgent('[data-v=term]').click()");
-    assert.equal(chatPosts.filter((p) => p.op === 'terminal').length, 1);
+    if (!gem) {
+      chat.settings.controls.push({field:'plan', value:'default', options:[{value:'default'},{value:'plan'}]},
+        {field:'speed', value:'default', options:[{value:'default'},{value:'priority'}]});
+      frame({ busy: false, settings: chat.settings });
+      await until("ha.live !== 'busy'");
+      await evaluate("findAgent('[data-setting=model]').click(); findAgent('[data-fast]').click()");
+      await until("findAgent('[data-setting=model]:enabled')?.title.includes('Fast')");
+      assert.equal(chatPosts.at(-1).value, 'priority');
+      await evaluate("findAgent('.send textarea').value='/plan 先列方案'; findAgent('.send textarea').dispatchEvent(new Event('input')); findAgent('.go').click()");
+      await until("!findAgent('.planBadge').hidden && !findAgent('.send textarea').value");
+      assert.deepEqual(chatPosts.slice(-2).map((p)=>[p.op,p.value||p.text]), [['configure','plan'],['send','先列方案']]);
+      assert.equal(await evaluate("findAgent('[data-setting=mode]').textContent.trim()"), '完全访问');
+      await evaluate("findAgent('.planBadge').click()");
+      await until("findAgent('.planBadge').hidden");
+      assert.equal(chatPosts.at(-1).value,'default');
+    }
+    const pending = chat.settings.controls.map((o) => o.field === 'mode' ? { ...o, activeValue: 'ask', activeName: '请求批准' } : o);
+    frame({ busy: true, settings: { rev: chat.settings.rev + 1, controls: pending } });
+    await until("findAgent('[data-setting=mode]').title.includes('下一轮生效，当前为请求批准')");
+    assert.match(await evaluate("findAgent('[data-setting=mode]').textContent"), /下轮/);
+    if (!gem) {
+      const before = opens;
+      await evaluate("findAgent('[data-v=term]').click()");
+      await until("$('#sheet').classList.contains('on') && document.activeElement.id === 'stayChat'");
+      await evaluate("$('#stayChat').click()");
+      assert.equal(opens, before);
+      const live = chat; chat = null;
+      await evaluate("findAgent('[data-v=term]').click(); $('#toTerminal').click(); window.copyTab = focusG.active; void 0");
+      await until("copyTab !== ha && copyTab.where() === 'pty' && !!copyTab.el.querySelector('.xterm')");
+      assert.deepEqual(openBodies.at(-1).fork, { key: 'native', id: 'thread' });
+      assert.equal(openBodies.at(-1).id, undefined);
+      assert.equal(await evaluate("copyTab.el.querySelector('[data-v=term]').textContent"), '同步终端');
+      await evaluate("state.sessions.push({ id:'fork-id', key:'fixture', gpt:true, title:'副本', acct:0, cwd:'C:/test' }); copyTab.sync(); state.sessions.pop(); void 0");
+      assert.deepEqual(await evaluate("[ha.id, copyTab.id, JSON.parse(localStorage.getItem('cm-layout')).groups.some(g => g.tabs.includes('fork-id'))]"), ['thread', 'fork-id', true]);
+      await evaluate("copyTab.el.querySelector('[data-v=hist]').click(); copyTab.el.querySelector('[data-v=term]').click()");
+      assert.equal(opens, before + 1);
+      chat = live;
+      await evaluate('closeConv(copyTab)');
+      await until("focusG.active === ha && !!findAgent('[data-setting]') && ha.where() === 'agent'");
+    }
+    assert.ok(!chatPosts.some((m) => m.op === 'terminal' || m.op === 'end'));
     await evaluate('closeConv(ha)');
     {
       const plan = { role: 'tool', call: 'plan', text: 'Plan  执行计划', status: 'completed', output: '✓ 甲' };
@@ -1097,7 +1140,7 @@ const press = async (key, shift = false) => {
     }
     chat = histFeed = null; historyId = 'A';
   }
-  console.log('browser structured chat, streaming, permissions, reconnect and terminal handoff ok');
+  console.log('browser structured chat, streaming, permissions, reconnect and terminal copy ok');
   // 排队中: what the record says waits in Claude's queue: one sent from here marked so, one from its window shown too, in
   // the order sent; taken in, they go (the record's messages in their place)
   termBusy = true; histFeed = []; histQueue = [{ text: '电脑上排的', at: Date.now() - 5000 }];
