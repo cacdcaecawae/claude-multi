@@ -249,8 +249,10 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .card { padding: 12px; margin: 8px 0; border: 1px solid var(--cardB); border-radius: 12px; background: var(--bg); }
   .cardHead { display: flex; align-items: center; gap: 8px; }
   .grow { flex: 1; min-width: 0; }
-  .meter { height: 6px; background: var(--tint); border-radius: 3px; overflow: hidden; flex: 1; }
-  .meter > i { display: block; height: 100%; }
+  :root { --progress: linear-gradient(90deg,#1d4ed8,#4f46e5 38%,#8b5cf6 72%,#a855f7); }
+  .meter { height: 6px; background: var(--tint); border-radius: 6px; box-shadow: inset 0 1px 2px #0f172a0f; overflow: hidden; flex: 1; }
+  .meter > i { display: block; height: 100%; background: var(--progress); border-radius: inherit; }
+  .meter.two > i { border-radius: 0; }
   .win { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg2); margin-top: 6px; }
   .win b { width: 36px; text-align: right; color: var(--fg); font-weight: 600; }
   .win span:first-child { width: 40px; }
@@ -375,34 +377,83 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .bPop { position: absolute; bottom: calc(100% - 4px); width: 300px; padding: 6px 14px 14px; border-radius: 16px; background: var(--input); border: 1px solid var(--cardB); box-shadow: 0 12px 32px var(--shadow); z-index: 20; }
   .bPop .h { display: flex; justify-content: space-between; align-items: baseline; margin: 12px 2px 6px; font-size: 12px; font-weight: 600; color: var(--fg2); }
   .bPop .h b { font-size: 13px; color: var(--fgHi); } .bPop .h b small { font-weight: 400; color: var(--fg2); margin-left: 4px; }
-  .agentOpts { display: flex; align-items: center; gap: 6px; padding: 0 10px 8px; }
+  .native .send { max-width: 820px; }
+  .native .send .box { border-radius: 26px; background: var(--bg); border-color: var(--cardB); box-shadow: 0 4px 20px #1b243509,0 2px 6px #00000005; }
+  .native .box:focus-within { border-color: var(--fg3); }
+  .native .bar { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; padding: 10px 11px; gap: 6px; }
+  .native .bar textarea { position: relative; grid-area: 1/1/2/-1; padding-inline: 8px; font-size: 16px; }
+  .skillInk { display: none; pointer-events: none; }
+  .native .skillInk { display: block; grid-area: 1/1/2/-1; min-width: 0; max-height: 200px; align-self: start; overflow: hidden;
+    color: transparent; white-space: pre-wrap; overflow-wrap: break-word; font: inherit; font-size: 16px; line-height: 20px; padding: 6px 8px; }
+  .skillInk mark { border-radius: 6px; color: transparent; background: var(--tint); box-shadow: 0 0 0 2px var(--tint); box-decoration-break: clone; }
+  .native .bar .pic { grid-area: 2/1; border-radius: 50%; }
+  .native .bar .go { grid-area: 2/3; width: 35px; height: 35px; }
+  .native .bar:has(textarea:placeholder-shown) .go:not(.stop) { background: var(--inputB); color: var(--bg); }
+  .native .box:has(.att) .bar .go:not(.stop) { background: var(--ink); color: var(--onInk); }
+  .agentOpts { display: flex; align-items: center; gap: 6px; grid-area: 2/2; min-width: 0; container-type: inline-size; }
   .agentOpts:empty { display: none; }
-  .agentOpts .bset { min-width: 0; padding: 5px 7px; }
+  .planBadge { align-self: flex-start; color: var(--link); background: var(--tint); font-size: 13px; border-radius: 14px; padding: 5px 10px; margin: 10px 14px 0; }
+  .cxTasks > div { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; padding: 2px 6px 2px 12px; font-size: 13px; border-radius: 16px; background: var(--tint); }
+  .cxTasks :is(button, b) { flex: none; color: var(--link); }
+  .cxTasks button { min-height: 34px; padding: 4px 8px; border-radius: 12px; }
+  .cxTasks button:enabled:hover { background: var(--hover); }
+  .cxTasks button:disabled { opacity: .6; cursor: default; }
+  .cxTasks [data-goal=open] { display: flex; align-items: center; gap: 10px; padding-inline: 0; }
+  .cxTasks [data-goal=open], .cxTasks span { flex: 1; min-width: 0; color: var(--fg); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #goalText { font-size: 16px; max-height: 40dvh; resize: vertical; }
+  #goalClear { color: var(--red); }
+  .agentOpts .bset { min-width: 0; height: 34px; padding: 0 9px; background: none; font-size: 14px; border-radius: 18px; }
+  .agentOpts .bset:is(:hover, .open) { background: var(--tint); }
   .agentOpts .bset span { overflow: hidden; text-overflow: ellipsis; }
+  .agentOpts .bset small { color: var(--fg2); font-size: inherit; flex: none; }
+  .agentOpts svg, .agentPick svg { width: 16px; height: 16px; flex: none; }
   .agentOpts .bset::after { flex: none; }
-  .agentOpts .bset[data-setting=thought_level] { flex: none; max-width: 30%; }
-  .agentOpts .bset[data-setting=mode] { order: 1; flex: none; max-width: 40%; margin-left: auto; }
-  .agentOpts .bset.full { color: var(--orange); }
-  .bPop.agentPick { width: min(320px, 100% - 16px); max-height: min(410px, 48dvh); overflow: auto; padding: 6px; }
-  .agentPick .h { margin: 6px 9px; }
-  .agentPick button { display: block; width: 100%; padding: 9px 30px 9px 10px; border-radius: 10px; position: relative; text-align: left; font-size: 14px; overflow-wrap: anywhere; }
-  .agentPick button:hover, .agentPick button[aria-pressed=true] { background: var(--tint); }
-  .agentPick button[aria-pressed=true]::after { content: '✓'; position: absolute; top: 9px; right: 12px; color: var(--accent); }
+  .agentOpts .bset[data-setting=mode] { flex: none; max-width: 55%; }
+  .agentOpts .bset[data-setting=model] { margin-left: auto; }
+  .agentOpts .bset.full, .agentPick button.full { color: var(--red); }
+  @container (max-width: 320px) {
+    .agentOpts .bset { gap: 4px; padding-inline: 4px; font-size: 13px; }
+    .agentOpts .bset[data-setting=mode]::after { display: none; }
+  }
+  @container (max-width: 230px) { .agentOpts svg, .agentOpts .bset::after { display: none; } }
+  @container (max-width: 210px) { .agentOpts .bset small { display: none; } }
+  .bPop.agentPick { bottom: calc(100% + 7px); width: min(330px, 100% - 16px); max-height: min(430px, 55dvh); overflow: auto; padding: 8px; border-radius: 20px; background: var(--bg); box-shadow: 0 4px 24px #1a2a5014,0 1px 4px var(--lift); }
+  .bPop.agentPick.model { width: min(276px, 100% - 16px); padding: 12px; }
+  .agentPick .h { margin: 6px 10px; font-size: 15px; color: var(--fgHi); }
+  .agentPick button { display: flex; gap: 10px; align-items: baseline; width: 100%; padding: 9px 30px 9px 10px; border-radius: 10px; position: relative; text-align: left; font-size: 14px; overflow-wrap: anywhere; }
+  .agentPick button > svg { align-self: flex-start; margin-top: 2px; }
+  .agentPick button:enabled:hover, .agentPick.model button[aria-pressed=true] { background: var(--tint); }
+  .agentPick [data-option][aria-pressed=true]::after { content: '✓'; position: absolute; top: 9px; right: 12px; color: var(--accent); font-weight: bold; }
+  .agentPick [data-fast][aria-pressed=true], .agentPick [data-fast][aria-pressed=true] svg { color: var(--accent); fill: currentColor; }
+  .agentPick input[type=text] { position: sticky; top: 0; z-index: 1; margin: 4px 0; }
   .agentPick small { display: block; margin-top: 3px; color: var(--fg2); font-size: 12px; line-height: 1.5; }
+  .agentPick .h small { font-weight: 400; }
+  .agentPick header { display: flex; gap: 4px; align-items: center; justify-content: space-between; min-height: 32px; }
+  .agentPick header b { color: color-mix(in srgb, #b0c9ff, #c5a8ff calc(var(--f, 0) * 100%)); font-size: 15px; }
+  :root[data-theme=light] .agentPick header b { color: color-mix(in srgb, #284fc1, #7536d5 calc(var(--f, 0) * 100%)); }
+  .agentPick header button { width: 32px; padding: 7px; border-radius: 50%; }
+  .agentPick button.pick { align-items: center; justify-content: center; padding: 4px; gap: 4px; }
+  .agentPick button.pick svg { transform: rotate(-90deg); }
   .bPop .seg { display: flex; gap: 3px; padding: 3px; border-radius: 10px; background: var(--tint); }
   .bPop .seg button { flex: 1; min-width: 0; padding: 6px 2px; border-radius: 8px; font-size: 13px; line-height: 1.25; color: var(--fg2); }
   .bPop .seg button small { display: block; font-size: 10.5px; color: var(--fg3); }
   .bPop .seg button.on { background: var(--bg); color: var(--fgHi); font-weight: 600; box-shadow: 0 1px 3px var(--shadow); }
   @media (hover: hover) { .bPop .seg button:not(.on):hover { color: var(--fgHi); } }
-  .bPop .track { position: relative; height: 28px; border-radius: 14px; display: flex; align-items: center; justify-content: space-between; padding: 0 11px;
-    background: linear-gradient(90deg, var(--accent) calc(13px + (100% - 26px) * var(--f, 0)), var(--tint) 0); }
-  .bPop .track i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .35; pointer-events: none; }
+  .bPop .track { position: relative; height: 30px; border-radius: 15px; display: flex; align-items: center; justify-content: space-between; padding: 0 13px; margin: 10px 4px 4px; background: var(--tint); box-shadow: inset 0 1px 2px #0f172a13; }
+  .bPop .track i { width: 4px; height: 4px; border-radius: 50%; background: var(--fg2); opacity: .35; }
+  .track .fill { position: absolute; inset: 0 auto 0 0; width: calc(30px + (100% - 30px) * var(--f, 0)); border-radius: inherit; overflow: hidden; background: var(--progress) 0 50% / 200% 100%; box-shadow: 0 2px 10px #4f46e547; }
+  .track .fill::before { content: ''; position: absolute; inset: 0; background: radial-gradient(circle at 14% 44%,#fff 0 .7px,transparent 1px) 0 0/59px 19px, radial-gradient(circle at 65% 32%,#fff9 0 .6px,transparent 1px) 0 0/37px 23px, radial-gradient(circle at 20% 60%,#ebf4ff6e,transparent 4px) 0 0/87px 32px; }
+  .track .fill::after { content: ''; position: absolute; inset: 3px 3px 3px auto; width: 24px; background: #fff; border-radius: 50%; box-shadow: 0 2px 6px #0f172a29; }
+  .track:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .track .fill { transition: width .26s cubic-bezier(.22,1,.36,1); animation: effortFlow 6s ease-in-out infinite alternate; }
+    .track .fill::before { animation: effortStars 4s ease-in-out infinite alternate; }
+    @keyframes effortFlow { to { background-position: 100% 50%; } }
+    @keyframes effortStars { to { opacity: .5; transform: translateX(7px); } }
+  }
   .bPop .ticks { display: flex; justify-content: space-between; padding: 5px 4px 0; font-size: 11px; color: var(--fg3); }
-  .bPop input { position: absolute; inset: 0; width: 100%; height: 28px; margin: 0; padding: 0; border: 0; appearance: none; -webkit-appearance: none; background: none; cursor: pointer; }
-  .bPop input::-webkit-slider-runnable-track { height: 28px; background: none; }
-  .bPop input::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: 1px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
-  .bPop input::-moz-range-thumb { width: 26px; height: 26px; border: 0; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
-  .bPop input::-moz-range-track { background: none; }
+  .bPop .track input { position: absolute; inset: -6px 0; width: 100%; height: 42px; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+  @media (forced-colors: active) { .track :not(input) { display: none; } .bPop .track input { opacity: 1; } }
   .hint .pickRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center; }
   .hint .pickRow > span { color: var(--fg2); margin-right: 2px; }
   .hint .pickRow .opt { color: var(--fg); }
@@ -441,7 +492,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .desk .none { padding: 0 6px; font-size: 12px; color: var(--fg3); }
   .desk .gauge { padding: 2px 6px 8px; font-size: 12px; }
   .desk .gauge .k { display: flex; justify-content: space-between; color: var(--fg2); margin-bottom: 5px; }
-  .desk .meter > i { background: var(--green); transition: width .4s; }
+  .desk .meter > i { transition: width .4s; }
   .desk .meter > i.warn { background: var(--orange); } .desk .meter > i.bad { background: var(--red); }
   @media (hover: hover) { .desk .item[data-open]:hover { background: var(--hover); } }
   .desk .todo { margin: 0 0 8px; padding: 9px 10px; border: 1px solid var(--cardB); border-radius: 10px; background: var(--bg); }
@@ -683,6 +734,25 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .ask .choices { display: grid; gap: 6px; min-width: 0; }
   .ask .choices input { border: 1px solid var(--border); background: var(--bg); color: var(--fg); padding: 9px; border-radius: 7px; width: 100%; }
   .ask .choices .pick[aria-pressed=true] { background: var(--tint); border-color: var(--accent); }
+  div.followUp { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px; align-items: center; margin-bottom: 8px; padding: 10px 14px;
+    max-height: min(48dvh, 460px); overflow: auto; overscroll-behavior: contain; border-radius: 18px; background: var(--bg); border-color: var(--inputB); box-shadow: 0 2px 10px var(--lift); }
+  .followUp .questionNav, .followUp .questionActions { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--fg2); white-space: nowrap; }
+  .followUp .questionNav, .followUp .pick, .followUp .q { grid-column: 1/-1; min-width: 0; overflow-wrap: anywhere; }
+  .questionNav > span:first-child { margin-right: auto; display: inline-flex; gap: 6px; align-items: center; }
+  .questionNav svg { width: 16px; height: 16px; }
+  .questionNav [data-prev] svg { transform: rotate(90deg); }
+  .questionNav [data-next] svg { transform: rotate(-90deg); }
+  .followUp .choices { display: contents; }
+  .followUp .pick { padding: 7px 5px; border-color: transparent; font-size: 14px; }
+  .followUp .pick .n { border-radius: 5px; }
+  .followUp .choices input { min-width: 0; padding: 8px 4px; border-color: transparent; font-size: 14px; }
+  .followUp .choices input:focus { border-color: var(--inputB); }
+  .followUp .questionActions .btn { border-radius: 18px; padding: 6px 11px; }
+  @media (max-width: 480px) {
+    div.followUp { padding: 8px; }
+    .followUp .choices input { font-size: 16px; }
+    .followUp .ico { width: 30px; height: 32px; }
+  }
   .ask .btns { flex-wrap: wrap; }
   .ask [data-decision] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .busy button { color: var(--fg2); text-decoration: underline; }
@@ -825,7 +895,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
     .cpy, .seg button, .send .bset { position: relative; } /* (a code block's copy stays absolute: its rule is stronger) */
     .cpy::before, .att button::before, .seg button::before, .send .bset::before { content: ''; position: absolute; inset: -9px; }
     .att button::before { inset: -12px; } .seg button::before { inset: -8px 0; } .send .bset::before { inset: -9px -6px; }
-    .send .agentOpts .bset::before { inset: -4px -3px; }
+    .send .agentOpts .bset::before { inset: -4px 0; }
     .seg button { padding: 3px 10px; font-size: 13px; }
     .sheet .ico, .sheet .btn, .sheet .opt { min-width: 44px; min-height: 44px; } .pkRow { min-height: 44px; }
     .msgs { padding: 12px 14px 16px; }
@@ -834,6 +904,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
     .send { padding: 6px 8px max(8px, env(safe-area-inset-bottom)); }
     .send:focus-within { padding-bottom: 8px; }
     .box textarea { height: 36px; padding: 7px 4px; line-height: 22px; }
+    .native .skillInk { line-height: 22px; padding-block: 7px; }
     .go, .bar .pic { width: 36px; height: 36px; } .bar .pic svg { width: 20px; height: 20px; }
     .hm.img img { height: 160px; }
   }
@@ -905,6 +976,31 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .slash button.on { background: var(--sel); }
   .slash b { flex: none; font-weight: 600; color: var(--fgHi); } .slash i { flex: none; font-style: normal; font-size: 12px; color: var(--fg3); }
   .slash span { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; color: var(--fg2); }
+  .native .slash { max-height: min(400px, 48dvh); overscroll-behavior: contain; }
+  .native .slash button { align-items: center; padding: 8px 10px; min-height: 36px; }
+  .native .slash b { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
+  .native .slash b.skill { color: var(--link); }
+  .native .slash i { margin-left: auto; flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; }
+  .slash .slashGroup { display: flex; align-items: center; padding: 6px 10px; font-size: 12px; color: var(--fg3); font-weight: 600; }
+  .slash button + .slashGroup { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 10px; }
+  .native .slash .slashGroup button { width: auto; margin-left: auto; padding: 0 4px; min-height: 24px; color: var(--link); }
+  .native .slash .slashGroup button:hover { background: var(--hover); }
+  .native .slash [data-refresh] svg { width: 14px; height: 14px; }
+  @media (max-width: 540px) {
+    .native .slash { left: 8px; right: 8px; max-height: min(360px, 43dvh); }
+    .native .slash button[data-slash] { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 1px 6px; padding: 7px 8px; }
+    .native .slash b { max-width: 100%; } .native .slash i { grid-area: 1/2; max-width: 95px; }
+    .native .slash span { grid-column: 1/-1; }
+  }
+  .mcpPanel { overflow-wrap: anywhere; }
+  .mcpPanel .m { white-space: normal; margin: 5px 0 10px; }
+  .mcpPanel article { padding: 12px 0; border-top: 1px solid var(--border); }
+  .mcpPanel .shead { gap: 8px; flex-wrap: wrap; }
+  .mcpPanel .shead b { flex: 1; min-width: 70px; }
+  .mcpPanel .btn { padding: 6px 10px; font-size: 13px; }
+  .mcpPanel details { font-size: 13px; color: var(--fg2); margin-top: 6px; }
+  .mcpPanel summary { cursor: pointer; }
+  .mcpPanel code { display: inline-block; max-width: 100%; background: var(--btn); margin: 6px 5px 0 0; border-radius: 6px; padding: 2px 6px; }
   .slashNote { padding: 6px 10px; font-size: 12.5px; color: var(--fg3); } .slash button + .slashNote { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
   /* 预览: a path of this PC in a reply, as Codex shows one (its kind's mark and its name; the whole path on hover), opened
      in a pane right of the conversation, a tab each (a phone: the whole screen) */
@@ -1084,7 +1180,7 @@ function renderProxyQuota() {
         const numeric = typeof w.used === 'number' && Number.isFinite(w.used), pct = numeric ? Math.max(0, Math.min(100, w.used)) : 0;
         const head = `<div class="win"><span class="tag ${tag(w.name)}">${esc(windowName(w.name))}</span>`;
         if (!numeric) return `${head}<span class="val">${esc(w.unlimited ? '不限额' : w.display || '暂无读数')}</span></div>`;
-        return `${head}<div class="meter" role="meter" aria-label="${esc(w.name + ' 已用')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%;background:${pct >= 80 ? 'var(--red)' : pct >= 50 ? 'var(--orange)' : 'var(--ink)'}"></i></div>
+        return `${head}<div class="meter" role="meter" aria-label="${esc(w.name + ' 已用')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%;background:${pct >= 80 ? 'var(--red)' : pct >= 50 ? 'var(--orange)' : 'var(--progress)'}"></i></div>
           <b>${+w.used.toFixed(1)}%</b><span class="when" title="${esc(w.resetsAt ? date(w.resetsAt) + ' 重置' : '重置时间未知')}">${reset(w.resetsAt)}</span>${w.display ? `<span class="val">${esc(w.display)}</span>` : ''}</div>`;
       }).join('')}</div>` : '<div class="state">尚未读到额度窗口</div>'}
       ${a.stale || err || a.deferred ? `<div class="qTime">${a.deferred ? '查询待处理 · ' : ''}${a.stale || err ? '缓存参考 · ' : ''}${esc(date(a.observedAt))}</div>` : ''}
@@ -1515,6 +1611,7 @@ function newNotes() {
   const n = fresh.find((x) => b.has(x.id)) ?? fresh[0], more = fresh.length > 1 ? `${fresh.length} 个对话有新回复，` : '';
   if (b.has(n.id)) return toast(`${more}管家${n.kind === 'ask' ? '在等你回答' : '答完了'}，${butler ? '点上面的「← 回到管家」看' : '进入管家看'}`, 6000);
   const title = n.title || state.sessions.find((x) => x.id === n.id)?.title || n.project || '一个对话';
+  if (n.async || n.failed) return toast(`${more}「${title}」${n.msg}`, 6000);
   toast(`${more}「${title}」${n.kind === 'ask' ? '在等你' : '答完了'}，${FINE ? '在右边「对话」里点开看' : '点上面的「操作台」看'}`, 6000);
 }
 function drawSide() {
@@ -1615,7 +1712,7 @@ function renderChats() {
     <button class="ico" data-new title="新对话">${svg(I.plus)}</button><button class="ico" data-refresh title="刷新">${svg(I.refresh)}</button>`;
   if (bell) {
     $('#view').html = kindBar + (notes.length ? sec('notes', `<span>提示<b class="count">${notes.length}</b></span><button class="link" data-readall>全部已读</button>`,
-        notes.map((n) => `<div class="row"${n.id ? ` data-open="${esc(n.id)}" tabindex="0" role="button"` : ''}><i class="dot ${n.kind === 'ask' ? 'ask' : 'done'}">${n.kind === 'ask' ? '!' : '✓'}</i>
+        notes.map((n) => `<div class="row"${n.id ? ` data-open="${esc(n.id)}" tabindex="0" role="button"` : ''}><i class="dot ${n.kind === 'ask' || n.failed ? 'ask' : 'done'}">${n.async ? '?' : n.kind === 'ask' || n.failed ? '!' : '✓'}</i>
           <div class="main"><div class="t">${esc(n.title || n.project || 'Claude')}</div><div class="m">${esc(n.project)} · ${esc(n.msg)}</div></div>
           <span class="when">${ago(n.at)}</span></div>`).join('')) : '')
       + sec('run', `<span>运行中<b class="count">${run.length}</b></span>`, run.length ? run.map(chatRow).join('') : '<div class="empty">没有在运行的对话</div>');
@@ -1913,7 +2010,7 @@ function popOver(btn) {
   if (was) { was.close(); return null; }
   send.insertAdjacentHTML('beforeend', '<div class="bPop"></div>');
   const pop = send.querySelector('.bPop');
-  const off = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) close(); };
+  const off = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) { pop.commit?.(); close(); } };
   const close = () => { pop.remove(); btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', off, true); };
   btn.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', off, true); pop.close = close; btn.classList.add('open');
@@ -1922,11 +2019,17 @@ function popOver(btn) {
 }
 // its 思考强度 slider: the markup (list: [value, name, note]), then wired once in the card, the name over it as it moves
 // and done(value, name) where it's let go
-const effortRow = (list, v) => `<div class="h">思考强度<b></b></div><div class="track">${'<i></i>'.repeat(list.length)}<input type="range" min="0" max="${list.length - 1}" step="1" value="${Math.max(0, list.findIndex(([k]) => k === v))}" aria-label="思考强度"></div>
+const effortTrack = (list, v) => `<div class="track">${'<i></i>'.repeat(list.length)}<div class="fill"></div><input type="range" min="0" max="${list.length - 1}" step="1" value="${Math.max(0, list.findIndex(([k]) => k === v))}" aria-label="思考深度"></div>`;
+const effortRow = (list, v) => `<div class="h">思考强度<b></b></div>${effortTrack(list, v)}
   <div class="ticks"><span>快、省</span><span>想得深</span></div>`;
 function effortSlide(pop, list, done) {
   const r = pop.querySelector('input[type=range]');
-  const show = () => { const [, l, sub] = list[r.value]; pop.querySelector('.h b').innerHTML = `${l}${sub ? `<small>${sub}</small>` : ''}`; pop.style.setProperty('--f', r.value / (list.length - 1)); };
+  const show = () => {
+    const [, l, sub] = list[r.value];
+    pop.querySelector('.h b, header b').innerHTML = `${esc(l)}${sub ? `<small>${esc(sub)}</small>` : ''}`;
+    r.setAttribute('aria-valuetext', l);
+    pop.style.setProperty('--f', r.value / Math.max(1, list.length - 1));
+  };
   show(); r.oninput = show; r.onchange = () => done(...list[r.value]);
 }
 async function setButlerEffort(v) { await post('/api/butler-model', { effort: v }); state.butlerEffort = v; }
@@ -2144,6 +2247,10 @@ function drawMe() {
   drawCli();
 }
 const JOIN_STATE = { pending: '等待批准', rejected: '未通过', removed: '已撤销', gone: '申请已失效' };
+function launchView(provider) {
+  try { if (localStorage.getItem('cm-launch-' + provider) === 'term') return 'term'; } catch {}
+  return 'hist';
+}
 function openSettings() {
   let island = null; // the computer's island: on, off, or not read yet
   let joins = null, joinForm = false; // 申请接入: the applications still out; its form open
@@ -2170,6 +2277,12 @@ function openSettings() {
         <div class="setting"><div><h3>工具更新</h3><div class="m" id="cliTime"></div></div><button class="btn" data-cli-check>检查更新</button></div>
         <div id="cliList" aria-live="polite"></div>
       </section>` : ''}
+      ${!win() ? '' : `<h3>新对话的打开方式</h3>
+      ${[['gpt', 'GPT 编程'], ['gem', 'Gemini']].map(([k, name]) =>
+        `<div class="setting"><span>${name}</span><div class="seg" role="group" aria-label="${name} 新对话">
+          ${['hist', 'term'].map((v) => `<button data-provider="${k}" data-launch="${v}" aria-pressed="${launchView(k) === v}" class="${launchView(k) === v ? 'on' : ''}">${v === 'term' ? '终端' : '网页对话'}</button>`).join('')}
+        </div></div>`).join('')}
+      <div class="m">只影响这个浏览器里新建的对话。</div>`}
       <h3>网页服务</h3>
       <div class="setting"><span>重启网页服务</span><button class="btn" data-restart>重启</button></div>
       <h3>开发功能</h3>
@@ -2193,6 +2306,14 @@ function openSettings() {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.matches('[data-x]')) return sheetOff();
+    if (b.dataset.launch) {
+      try { localStorage.setItem('cm-launch-' + b.dataset.provider, b.dataset.launch); }
+      catch { return toast('浏览器无法保存打开方式'); }
+      for (const btn of b.parentElement.children) {
+        btn.classList.toggle('on', btn === b); btn.setAttribute('aria-pressed', String(btn === b));
+      }
+      return;
+    }
     if (b.matches('[data-look]')) {
       try { if (b.dataset.look === 'auto') localStorage.removeItem('cm-look'); else localStorage.setItem('cm-look', b.dataset.look); } catch {}
       return draw();
@@ -2248,8 +2369,11 @@ const renew = (s) => {
     + `${d ? `<svg viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="${d}"/></svg>` : ''}${+s.renew.slice(5, 7)}月${+s.renew.slice(8)}日${s.canceled ? '到期' : '续费'}</span>`;
 };
 const winRow = (w) => `<div class="win"><span class="tag ${w.k === 'five_hour' ? 't5' : w.k.startsWith('seven_day') ? 't7' : 'tm'}">${esc(winName(w.k))}</span>
-  <div class="meter"><i style="width:${Math.min(100, w.pct)}%;background:${w.pct >= 80 ? 'var(--red)' : w.pct >= 50 ? 'var(--orange)' : 'var(--ink)'}"></i></div>
+  <div class="meter"><i style="width:${Math.min(100, w.pct)}%;background:${w.pct >= 80 ? 'var(--red)' : w.pct >= 50 ? 'var(--orange)' : 'var(--progress)'}"></i></div>
   <b>${w.pct}%</b><span>${esc(w.reset)}后</span></div>`;
+const agentUsageCard = (g, i, gem) => `<div class="card"><div class="cardHead">${ac(i + 1, '', gem ? 'gem' : true)}<b>${gem ? 'A' : 'G'}${i + 1}</b>
+  <span class="m grow">${esc(g.label)}</span>${gem && g.on && state.gemini.length > 1 ? '<span class="rec">在线</span>' : ''}${g.plan ? `<span class="m">${esc(g.plan)}</span>` : ''}</div>
+  ${g.windows?.length ? g.windows.map(winRow).join('') : '<div class="m" style="margin-top:4px;white-space:normal">还没读到额度，使用这个账号对话后再查看。</div>'}</div>`;
 function renderUsage() {
   const u = state.usage, gp = state.gpt ?? [], gm = state.gemini ?? [];
   $('#sideActs').html = `<button class="ico" data-refresh title="刷新">${svg(I.refresh)}</button>`;
@@ -2268,11 +2392,9 @@ function renderUsage() {
     <div class="btns"><button class="btn" data-refresh${usageBusy ? ' disabled' : ''}>${usageBusy === 'refresh' ? '刷新中…' : '刷新'}</button>
       ${win() ? `<button class="btn" data-warm${usageBusy ? ' disabled' : ''}>${usageBusy === 'warm' ? '预热中…' : '预热'}</button>` : ''}</div>
     ${!win() ? '' : `<div class="m" style="margin-top:8px;white-space:normal">预热：给还没开始计时的账号发一条很小的消息，让 5 小时窗口开始计时。</div>
-    <h3>GPT 账号</h3>${gp.length ? gp.map((g, i) => `<div class="card"><div class="cardHead">${ac(i + 1, '', true)}<b>G${i + 1}</b><span class="m grow">${esc(g.label)}</span>${g.plan ? `<span class="m">${esc(g.plan)}</span>` : ''}</div>
-      ${g.windows?.length ? g.windows.map(winRow).join('') : '<div class="m" style="margin-top:4px;white-space:normal">额度还没读到：在它上面回复过一次后才有</div>'}</div>`).join('')
+    <h3>GPT 账号</h3>${gp.length ? gp.map((g, i) => agentUsageCard(g, i, false)).join('')
       : '<div class="m" style="white-space:normal">还没有。在电脑上运行 claude-multi new gpt，用 ChatGPT 登录后，就能在这里新开 GPT 对话。</div>'}
-    ${gm.length ? `<h3>Gemini 账号</h3>${gm.map((g, i) => `<div class="card"><div class="cardHead">${ac(i + 1, '', 'gem')}<b>A${i + 1}</b><span class="m grow">${esc(g.label)}</span>${g.on && gm.length > 1 ? '<span class="rec">在线</span>' : ''}${g.plan ? `<span class="m">${esc(g.plan)}</span>` : ''}</div>
-      ${g.windows?.length ? g.windows.map(winRow).join('') : '<div class="m" style="margin-top:4px;white-space:normal">额度还没读到：在它上面用过一次 Gemini 后才有</div>'}</div>`).join('')}` : ''}`}</div>`;
+    ${gm.length ? `<h3>Gemini 账号</h3>${gm.map((g, i) => agentUsageCard(g, i, true)).join('')}` : ''}`}</div>`;
 }
 // a Windows computer's service (an older one doesn't say: Windows too). A Mac's: no CPU and memory rows, 预热 or GPT
 const win = () => state?.win !== false;
@@ -2482,15 +2604,17 @@ function newSheet(kind) {
 // message or its folder; ↑ ↓ and Enter (Ctrl+Enter: to the side), or a click. Only the list under the box is drawn again,
 // the newest 100 found (ponytail: a cap, not paging: more than that, a word more narrows it)
 // into: a 项目 (its ＋): the one picked goes into it instead, those in it already not offered; the sheet stays for the next
-function findSheet(into) {
+function findSheet(into, provider, query = '') {
   if (!state) return toast('还在加载，稍等');
-  $('#sheetIn').innerHTML = `${into ? `<div class="stitle">添加到「${esc(into.name)}」</div>` : ''}<input type="text" id="findIn" placeholder="搜索对话：标题、最后一句话、文件夹" enterkeyhint="go" autocomplete="off"><div id="findList"></div>`;
+  const title = into ? `添加到「${into.name}」` : provider ? `${provider === 'gem' ? 'Gemini' : 'GPT'} 历史对话` : '';
+  $('#sheetIn').innerHTML = `${title ? `<div class="stitle">${esc(title)}</div>` : ''}<input type="text" id="findIn" placeholder="搜索对话：标题、最后一句话、文件夹" enterkeyhint="go" autocomplete="off"><div id="findList"></div>`;
   const box = $('#findIn'), list = $('#findList');
+  box.value = query;
   let hits = [], at = 0;
   const pick = () => { list.querySelector('.sel')?.classList.remove('sel'); list.children[at]?.classList.add('sel'); list.children[at]?.scrollIntoView({ block: 'nearest' }); };
   const draw = () => {
     const words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
-    hits = state.sessions.filter((x) => !isButler(x) && !into?.ids.includes(x.id) && words.every((w) => `${x.title}\n${x.prompt ?? ''}\n${x.cwd}`.toLowerCase().includes(w))).slice(0, 100);
+    hits = state.sessions.filter((x) => (!provider || x[provider]) && !isButler(x) && !into?.ids.includes(x.id) && words.every((w) => `${x.title}\n${x.prompt ?? ''}\n${x.cwd}`.toLowerCase().includes(w))).slice(0, 100);
     at = 0;
     list.innerHTML = hits.map(chatRow).join('') || '<div class="empty">没有找到</div>';
     pick();
@@ -2728,10 +2852,10 @@ $('#deskRSash').ondblclick = () => { deskRW = null; deskSize(); save(); };
 deskSize();
 
 // 在右侧打开: the group right of the one in focus, a new one if there's room
-function sideGroup() {
-  if (NARROW.matches) return focusG;
-  const i = groups.indexOf(focusG);
-  return groups[i + 1] ?? (groups.length < 3 ? makeGroup(focusG) : groups[i - 1]);
+function sideGroup(g = focusG) {
+  if (NARROW.matches) return g;
+  const i = groups.indexOf(g);
+  return groups[i + 1] ?? (groups.length < 3 ? makeGroup(g) : groups[i - 1]);
 }
 async function openSession(id, where) {
   const s = state?.sessions.find((x) => x.id === id), have = convOf(id);
@@ -2825,18 +2949,21 @@ const SEND_BOX = () => `<div class="send"><button class="toEnd" hidden></button>
 // (a Mac's has no account here: open, when you opened it, as an account given means for one of this PC's; a tab back
 // after a reload has none, and only attaches to it if it runs)
 const moveId = (s, acct, accounts) => !s.gpt && !s.gem && !s.mac && acct && acct !== s.acct + 1 ? accounts?.[acct - 1]?.id : undefined;
+let pickerNo = 0;
 const convFor = (s, acct, accounts) => (s.oai ? makeOai(s.id, s.title) : s.sdk ? makeSdk({ id: s.id }, s.title)
   : makeConv({ id: s.id, acct: s.mac ? null : acct, accountId: moveId(s, acct, accounts), gpt: s.gpt, gem: s.gem, mac: s.mac, open: s.mac && acct !== undefined }, s.title));
 // body: {id, acct?} continues one, {dir, acct} starts one, {id} alone (a tab back after a reload) only attaches to it
 // if it runs. started: /api/open asked; ended: its Claude is gone (or couldn't start).
-function makeConv(body, title) {
+function makeConv(body, title, opened) {
   if (!body.id && !body.mac) body.accountId ??= chosenId(body.gpt ? 'gpt' : body.gem ? 'gem' : 'claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, gpt: !!body.gpt, gem: !!body.gem, mac: body.mac === true ? 'mac' : body.mac || null, g: null, started: false, ended: false, closed: false, live: '' }; // gpt: a GPT one (Codex); mac: on the Mac mini
   let term = null, fit = null, es = null, key = null, kind = null, mine = null, ptySize = null, q = Promise.resolve(), shown = false;
-  let agent = null, handingOff = false, configuring = false;
+  let agent = null, configuring = false, followUpPanel;
+  const agentBusy = () => !!(agent?.busy || agent?.ask && !agent.ask.async);
   const activity = new Map(); // an async hook may arrive before its JSONL entry
   const action = (op, data) => post('/api/agent', { key, id: agent?.id ?? c.id, op, ...data });
-  let view = 'hist', histTimer = null, histEnd = null, histOldest = null, histBusy = false, histNow = false, histGen = 0;
+  let view = body.fork ? 'term' : !opened && !body.id && (c.gpt || c.gem) ? launchView(c.gpt ? 'gpt' : 'gem') : 'hist';
+  let histTimer = null, histEnd = null, histOldest = null, histBusy = false, histNow = false, histGen = 0;
   let gotAt = 0, waitAns = 0, waitT = 0; // when the record last brought messages; since when an answer the screen finished is waited for
   let sent = [], liveHtml = '', liveT = 0, fitT = 0, busyNow = false, busyFrom = 0, workAt = 0, stopAt = 0, menuNow = false, typeNow = false, typeTick = false, writeNow = false, typing = null, typeOpt = new Map(), txt = null, txtT = 0, lastSeen = 0, gen = 0, fails = 0;
   let queued = []; // what waits in Claude's queue, as the record says (sent from here, its window, the 管家): { text, at }
@@ -2857,7 +2984,11 @@ function makeConv(body, title) {
   const notice = (cls, text) => { el.classList.remove('gone', 'idle'); if (cls) { el.classList.add(cls); $p('.notice span').textContent = text; } };
   const redraw = () => { c.sync(); if (c.g) drawTabs(c.g); drawHere(); };
   const stale = (ms) => shown && key && !c.ended && Date.now() - lastSeen > ms;
-  if (c.gpt || c.gem) $p('.send .box').insertAdjacentHTML('beforeend', '<div class="agentOpts"></div>');
+  if (c.gpt || c.gem) {
+    go.insertAdjacentHTML('beforebegin', '<div class="agentOpts"></div>');
+    if (c.gpt) $p('.bar').insertAdjacentHTML('beforebegin', '<button class="planBadge" data-act="exitPlan" hidden>规划模式 · 退出 ×</button>');
+    $p('.bar').insertAdjacentHTML('beforebegin', '<span class="planBadge sideBadge" role="status" hidden>旁问 · 发往独立副本</span>');
+  }
 
   // in order; when another screen had the size, this one takes it first (you type here, so it decides). Resolves to
   // whether Claude got it: a message's steps stop at one that didn't (its Enter would send whatever is in Claude's box)
@@ -2898,22 +3029,199 @@ function makeConv(body, title) {
   // its height to the words (not while hidden: it would be 0); every change of the words goes through grow, so the
   // draft is kept there, in this browser by conversation: a phone's page dropped in the background comes back with it.
   // A message on its way stays in it, before what's typed since (as a failed send puts it back), till its Enter is through
+  // A selection binds one occurrence to the CLI's skill, including when two folders have the same skill name.
+  const ink = document.createElement('div');
+  ink.className = 'skillInk'; ink.setAttribute('aria-hidden', 'true');
+  if (c.gpt || c.gem) {
+    line.before(ink);
+    new ResizeObserver(() => {
+      if (line.clientWidth) ink.style.width = line.clientWidth + 'px'; // exclude the textarea scrollbar
+      ink.scrollTop = line.scrollTop;
+    }).observe(line);
+  }
+  let marks = [], marked = '', goingMarks = [], edit;
+  function paintSkills(range) {
+    if (!marks.length) { if (ink.hasChildNodes()) ink.replaceChildren(); return; }
+    const v = line.value;
+    if (v !== marked) {
+      let a = 0, b = 0;
+      // Identical names can refer to different skills. Bound the diff by the actual edit.
+      const n = Math.min(marked.length, v.length), prefix = range ? Math.min(range[0], line.selectionStart) : n;
+      while (a < Math.min(n, prefix) && marked[a] === v[a]) a++;
+      const suffix = Math.min(n - a, marked.length - (range?.[1] ?? 0));
+      while (b < suffix && marked.at(-1-b) === v.at(-1-b)) b++;
+      marks = marks.filter((m) => {
+        if (m.start >= marked.length - b) m.start += v.length - marked.length;
+        else if (m.start + m.token.length > a) return false;
+        return (!m.start || /\s/.test(v[m.start-1])) && v.startsWith(m.token, m.start) && !/^(?:[\w:-]|\.[\w.-])/.test(v.slice(m.start + m.token.length));
+      });
+    }
+    marked = v;
+    let offset = 0;
+    ink.innerHTML = marks.length ? marks.map((m) => {
+      const before = esc(v.slice(offset, m.start));
+      offset = m.start + m.token.length;
+      return before + `<mark>${esc(m.token)}</mark>`;
+    }).join('') + esc(v.slice(offset)) + '\u200b' : '';
+    ink.scrollTop = line.scrollTop;
+  }
+  line.addEventListener('scroll', () => { ink.scrollTop = line.scrollTop; });
+  const skillDraft = () => 'cm-picked:' + c.id;
+  function storeMarks() {
+    if (!c.id || !(c.gpt || c.gem)) return;
+    const shift = (going && line.value.trim() ? going.trim().length + 1 : 0) - (line.value.length - line.value.trimStart().length);
+    const saved = [...goingMarks, ...marks.map((m) => ({ ...m, start: m.start + shift }))];
+    if (saved.length) localStorage.setItem(skillDraft(), JSON.stringify(saved));
+    else localStorage.removeItem(skillDraft());
+  }
+  function restoreMarks() {
+    marked = line.value; marks = [];
+    if (!c.id || !(c.gpt || c.gem)) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem(skillDraft()) ?? '[]');
+      if (Array.isArray(saved)) for (const m of saved.slice(0, 16)) {
+        if (Number.isInteger(m?.start) && m.start >= 0 && (!c.gpt || /^[0-9a-f]{32}$/.test(m.id)) &&
+            typeof m.token === 'string' && m.token.startsWith(c.gpt ? '$' : '/') &&
+            marked.startsWith(m.token, m.start)) marks.push(m);
+      }
+    } catch {}
+    paintSkills();
+  }
   // / at the start of the box: the commands and skills Claude Code lists for this conversation (its account and folder;
   // asked once, the first time), those whose name has what's typed (beginning with it first); ↑↓ choose, Tab or a click
   // takes one (its name and a space, for what goes after), Enter takes it and sends one typed out in full, Esc leaves it.
   // A Mac's: Claude Code's own commands only, a line saying why; a GPT one's: that line alone
   const slash = document.createElement('div'); slash.className = 'slash'; slash.hidden = true; slash.setAttribute('role', 'listbox'); $p('.send').append(slash);
+  slash.id = 'commands-' + ++pickerNo;
+  slash.setAttribute('aria-label', '指令和技能');
+  line.setAttribute('aria-controls', slash.id);
+  line.setAttribute('aria-autocomplete', 'list');
+  const hidePicker = () => { slash.hidden = true; line.removeAttribute('aria-activedescendant'); };
   let cmds = null, asking = null, slashQ = '', picked = 0, offered = [], slashNote = '';
+  let skillList, skillFetch, skillNote = '', skillAt = 0, skillsOnly = false, dismissed, pendingCmd = false, navigated = false;
+  function resetSkills() {
+    skillFetch = skillList = null;
+    skillNote = ''; skillAt = 0;
+  }
+  function readSkills() {
+    if (skillFetch || skillList && Date.now() - skillAt < 60000 || !agent?.id || c.ended) return;
+    const current = key, task = skillFetch = action('skills');
+    task.then((r) => {
+      if (skillFetch !== task) return;
+      skillList = r.skills ?? []; skillNote = r.note ?? '';
+    }, () => {
+      if (skillFetch !== task) return;
+      skillList = []; skillNote = '技能列表读取失败，可点刷新重试';
+    }).finally(() => {
+      if (task !== skillFetch || c.closed || current !== key) return;
+      skillFetch = null; skillAt = Date.now(); slashDraw();
+    });
+  }
+  function agentCommands() {
+    const controls = agent?.settings?.controls ?? [], has = (field) => controls.some((c) => c.field === field && c.options?.length);
+    const commands = [], add = (name, desc, hint) => commands.push({ name, desc, hint, local: true });
+    if (has('model')) add('model', '选择模型', '模型名');
+    if (has('thought_level')) add('effort', '调整思考深度', '档位');
+    if (has('speed')) add('fast', '切换 Fast 加速');
+    if (has('mode')) add('permissions', '查看或修改对话权限');
+    if (planControl()) { add('plan', '进入规划模式', '任务'); add('default', '退出规划模式'); }
+    add('skills', '浏览可用技能');
+    add('mcp', '查看 MCP 服务器和工具');
+    add('clear', '在这里开始新对话，保留历史');
+    add('new', '开始新对话');
+    add('resume', '搜索并打开历史对话', '关键词');
+    add('usage', '查看当前账号额度');
+    if (c.gpt) {
+      add('compact', '压缩上下文，保留对话');
+      add('review', '审查未提交的更改或指定内容', '要求');
+      if (!agent?.goalsDisabled) add('goal', '设置目标或管理进度', '目标');
+    }
+    if (c.id) {
+      add('fork', '复制到最近一次完整回复');
+      add('side', '在独立副本里提问', '问题');
+      add('btw', '在独立副本里提问', '问题');
+    }
+    const names = new Set(commands.map((x) => x.name));
+    const skills = new Set(skillList?.map((s) => s.name));
+    const remote = agent?.commands ?? (c.gem ? AGY_PENDING : []);
+    return [...commands, ...remote.filter((x) => !names.has(x.name.toLowerCase()) && !skills.has(x.name))];
+  }
+  function trigger() {
+    const caret = line.selectionStart;
+    if (caret !== line.selectionEnd || kind !== 'agent' || !agent || c.ended) return;
+    // These RPCs accept text only. Never advertise a skill binding they cannot carry.
+    if (c.gpt && /^\s*\/(?:review|goal)\s/i.test(line.value)) return;
+    const match = /(?:^|\s)([/$])([^\s/]*)$/u.exec(line.value.slice(0, caret));
+    if (!match) return;
+    const [, prefix, q] = match;
+    if (prefix === '$' && (!c.gpt || q && (!/^[\p{L}_:]/u.test(q) || /^(PATH|HOME|USER|SHELL|PWD|TMPDIR|TEMP|TMP|LANG|TERM|CODEX_HOME|XDG_CONFIG_HOME)\b/.test(q)))) return;
+    return { prefix, q, start: caret - q.length - 1, caret };
+  }
+  const normalize = (v) => String(v ?? '').normalize().toLowerCase();
+  function agentPicker(m) {
+    readSkills();
+    const query = normalize(m.q);
+    const rank = (x) => {
+      if (!query) return 0;
+      for (const term of [x.name, x.label]) if (term) {
+        const name = normalize(term);
+        if (name === query) return 0;
+        if (name.startsWith(query)) return 1;
+        if (name.includes(query)) return 2;
+        let i = 0;
+        for (const ch of name) if (ch === query[i]) i++;
+        if (i === query.length) return 3;
+      }
+      return m.prefix === '/' && normalize(x.desc).includes(query) ? 4 : -1;
+    };
+    const rows = (items) => items.map((x) => ({ ...x, rank: rank(x) })).filter((x) => x.rank >= 0).sort((a,b) => a.rank - b.rank);
+    const commands = m.prefix === '$' || skillsOnly ? [] : rows(agentCommands());
+    const skills = rows(skillList ?? []).map((x) => ({ ...x, skill: true }));
+    const signature = m.prefix + m.start + ':' + query;
+    if (slashQ !== signature) { picked = 0; navigated = false; slashQ = signature; }
+    const groups = [['指令', commands], ['技能', skills]];
+    if (skills[0]?.rank < (commands[0]?.rank ?? Infinity)) groups.reverse();
+    offered = groups.flatMap(([, list]) => list.slice(0, 80));
+    picked = Math.max(0, Math.min(picked, offered.length - 1));
+    // An inline path may match a description. Leave Enter for sending until a name matches or the user picks a row.
+    if (!navigated && m.prefix === '/' && line.value.slice(0, m.start).trim()) {
+      const name = normalize(offered[0]?.name);
+      const tail = line.value.slice(m.caret, m.start + 1 + name.length);
+      picked = query && normalize(m.q + tail) === name ? 0 : -1;
+    }
+    let i = 0;
+    slash.innerHTML = groups.map(([title, list]) => {
+      const skill = title === '技能';
+      if (!skill && !list.length) return '';
+      const label = skill ? `<button type="button" data-refresh title="刷新技能" aria-label="刷新技能">${svg(I.refresh)}</button>` :
+        '<button type="button" data-only>只看技能</button>';
+      let note = skill ? skillFetch ? '正在读取技能…' : skillNote || (!list.length ? query ? '没有匹配的技能' : '当前对话没有可用技能' : '') : '';
+      if (list.length > 80) note = `还有 ${list.length - 80} 项，继续输入可缩小范围`;
+      return `<div class="slashGroup">${title}${label}</div>` + list.slice(0, 80).map((x) => {
+        const token = (skill && c.gpt ? '$' : '/') + x.name;
+        const desc = [x.label && x.label !== x.name ? x.label : '', x.desc].filter(Boolean).join(' · ');
+        const n = i++;
+        return `<button id="${slash.id}-${n}" data-slash="${n}" role="option" aria-selected="${picked === n}" class="${picked === n ? 'on' : ''}" title="${esc([token,desc,x.source].filter(Boolean).join('\n'))}"><b class="${skill ? 'skill' : ''}">${esc(token)}</b><span>${esc(desc)}</span>${x.source || x.hint ? `<i>${esc(x.source || x.hint)}</i>` : ''}</button>`;
+      }).join('') + (note ? `<div class="slashNote">${esc(note)}</div>` : '');
+    }).join('');
+    slash.hidden = false;
+    if (offered[picked]) line.setAttribute('aria-activedescendant', slash.id + '-' + picked);
+    else line.removeAttribute('aria-activedescendant');
+    slash.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   const askCmds = () => asking ??= fetch('/api/commands?' + new URLSearchParams(c.gem ? { gem: 1 } : c.id ? { id: c.id } : c.mac ? { mac: c.mac } : { dir: c.dir(), acct: c.acct ?? '' }), { signal: AbortSignal.timeout(15000) })
     .then(async (r) => { const j = await r.json(); if (!r.ok) throw Object.assign(new Error(j.err), { old: r.status === 404 }); cmds = j.commands ?? []; slashNote = j.note ?? ''; slashDraw(); })
     .catch((e) => { cmds = []; if (e.old) toast('/ 的命令列表要等网页服务重启后才有', 3000); setTimeout(() => { cmds = asking = null; }, 60000); });
   function slashDraw() {
+    if (kind === 'agent') {
+      const m = trigger();
+      if (!m) skillsOnly = false;
+      if (!m || dismissed || document.activeElement !== line) return hidePicker();
+      return agentPicker(m);
+    }
     const m = /^\/(\S*)$/.exec(line.value);
     if (!m || document.activeElement !== line) return void (slash.hidden = true); // (a draft put back: not while it's not typed in)
-    if (kind === 'agent') {
-      cmds = agent?.commands ?? [];
-      slashNote = '交互式终端命令请点「转到终端」使用';
-    } else if (c.gpt) { cmds = []; slashNote = 'GPT（Codex）对话的命令这里列不出，可以直接打完整的命令'; }
+    if (c.gpt) { cmds = []; slashNote = 'GPT（Codex）对话的命令这里列不出，可以直接打完整的命令'; }
     if (!cmds) { // asked for (a Mac's: from that Mac, the first time a few seconds; a Gemini one's: off agy's own menu, ten or so: said meanwhile)
       askCmds();
       if (c.mac || c.gem) { slash.innerHTML = `<div class="slashNote">${c.gem ? '正在读 agy 的命令…（第一次要十几秒）' : '正在从 Mac 读命令和技能…（第一次要几秒）'}</div>`; slash.hidden = false; } else slash.hidden = true;
@@ -2932,23 +3240,70 @@ function makeConv(body, title) {
   const slashTake = (i, send) => {
     const x = offered[i];
     if (!x) return;
+    if (kind === 'agent') {
+      const m = trigger();
+      if (!m) return;
+      if (x.skill && marks.length >= 16) return toast('一条消息最多选择 16 个技能');
+      const token = (x.skill && c.gpt ? '$' : '/') + x.name, tail = line.value.slice(m.caret);
+      const suffix = m.q && [/^[\p{L}\p{M}\p{N}_.:-]+/u, /^[\w.:-]+/, /^[\w:-]+/].map((re) => tail.match(re)?.[0])
+        .find((end) => end && [x.name, x.label].some((name) => normalize(name).includes(normalize(m.q + end))));
+      const end = m.caret + (suffix?.length ?? 0);
+      line.focus();
+      line.setRangeText(token + ' ', m.start, end + (line.value[end] === ' ' ? 1 : 0), 'end');
+      paintSkills([m.start, end]);
+      if (x.skill) {
+        marks = marks.filter((s) => s.start !== m.start);
+        marks.push({ start: m.start, token, ...(x.id && { id: x.id }) });
+        marks.sort((a,b) => a.start - b.start);
+        marked = line.value;
+      }
+      skillsOnly = false; slash.hidden = true; grow(); goMode();
+      if (send && !x.skill && x.name !== 'side' && x.name !== 'btw' && !m.start && line.selectionStart === line.value.length) go.click();
+      return;
+    }
     line.value = `/${x.name} `; slash.hidden = true; line.focus(); grow(); goMode();
     if (send) go.click();
   };
   slash.onmousedown = (e) => e.preventDefault(); // the box keeps the focus
-  slash.onclick = (e) => { const b = e.target.closest('[data-slash]'); if (b) slashTake(+b.dataset.slash); };
-  line.addEventListener('blur', () => { slash.hidden = true; });
-  line.addEventListener('focus', () => slashDraw());
+  slash.onclick = (e) => {
+    if (e.target.closest('[data-refresh]')) { resetSkills(); line.focus(); slashDraw(); return; }
+    if (e.target.closest('[data-only]')) { skillsOnly = true; picked = 0; line.focus(); slashDraw(); return; }
+    const b = e.target.closest('[data-slash]');
+    if (b) {
+      const item = offered[+b.dataset.slash];
+      slashTake(+b.dataset.slash, kind === 'agent' && item?.local && item.name !== 'review');
+    }
+  };
+  line.addEventListener('blur', hidePicker);
+  line.addEventListener('focus', () => { dismissed = false; slashDraw(); });
+  line.addEventListener('selectionchange', () => { if (kind === 'agent') slashDraw(); });
   const fitLine = () => { line.style.height = ''; if (line.scrollHeight) line.style.height = Math.min(line.scrollHeight, 200) + 'px'; };
   const draftKey = () => 'cm-draft:' + c.id;
   let going = '';
-  const grow = () => {
-    fitLine(); slashDraw();
+  function sideStart() {
+    if (kind !== 'agent' || !c.id) return -1;
+    if (/^\s*\/(?:btw|side)(?=\s|$)/i.test(line.value)) return 0;
+    // A side question can follow a Markdown quote and a blank line, never ordinary prose or code.
+    const split = /^\s*>/.test(line.value) && /\n[ \t]*\n {0,3}\/(?:btw|side)(?=\s|$)/i.exec(line.value);
+    return split && line.value.slice(0, split.index).split('\n').every((l) => /^ {0,3}>|^\s*$/.test(l)) ? split.index : -1;
+  }
+  const sideBadge = $p('.sideBadge');
+  const grow = (range) => {
+    fitLine(); paintSkills(range); slashDraw();
+    if (sideBadge) sideBadge.hidden = sideStart() < 0;
     const d = [going, line.value.trim()].filter(Boolean).join('\n');
-    if (c.id) try { if (d) localStorage.setItem(draftKey(), d); else localStorage.removeItem(draftKey()); } catch {}
+    if (c.id) try { if (d) localStorage.setItem(draftKey(), d); else localStorage.removeItem(draftKey()); storeMarks(); } catch {}
+  };
+  c.restoreInput = (text, picked) => {
+    const shift = text.length + 1 - (line.value.length - line.value.trimStart().length);
+    marks = [...picked, ...marks.map((m) => ({ ...m, start: m.start + shift }))];
+    marked = line.value = [text, line.value.trim()].filter(Boolean).join('\n');
+    grow(); goMode();
   };
   if (c.id) try { line.value = localStorage.getItem(draftKey()) ?? ''; } catch {}
-  line.addEventListener('input', () => { goMode(); grow(); });
+  restoreMarks();
+  line.addEventListener('beforeinput', () => { if (marks.length) edit = [line.selectionStart, line.selectionEnd]; });
+  line.addEventListener('input', () => { dismissed = navigated = false; goMode(); grow(edit); edit = null; });
   let atts = [], sending = false; // the pictures waiting to go, each { url: shown here, up: its upload, to the path }
   const { drawAtts } = attachInput(c, el, $p, line, () => atts, goMode);
   const imagesShown = () => { // the [Image #N] on Claude's screen: one more each time it has attached a pasted picture
@@ -3017,15 +3372,50 @@ function makeConv(body, title) {
   // connected, or a menu waiting (the message would be typed into it, and its Enter pick what's highlighted: "No, exit")
   const cantSend = () => (sending ? '上一条还在发，稍等一下'
     : !key || c.ended ? (c.started && !c.ended ? '还在连接，稍等一下再发' : '这个对话没有在运行，先点上面的「接着聊」')
-    : kind === 'agent' && (!agent || handingOff) ? '还在连接，稍等一下再发'
+    : kind === 'agent' && !agent ? '还在连接，稍等一下再发'
     : configuring ? '正在修改对话设置，请稍后再发'
     : kind === 'agent' && agent?.stopping ? '正在停止，消息已保留在输入框'
     : menuNow && !typeNow ? `${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（你写的还在输入框里）` : '');
   // One message, whole and in order: its pictures (uploaded, each path pasted, Claude attaching it), its text as a paste
   // (its new lines stay in it), then Enter on its own; the next waits till this one is through. Typed in one piece with
   // its Enter, a long text was taken for a paste, the Enter with it for a new line, and the message sat there unsent.
+  async function runAgentCommand(name, text, selected, quoteEnd) {
+    if (selected && (name === 'goal' || name === 'review')) {
+      toast(`/${name} 只接受文字。请在普通消息里使用选中的技能`, 4000);
+      return false;
+    }
+    if (name === 'skills') {
+      skillsOnly = true;
+      line.value = (c.gpt ? '$' : '/') + text; line.focus(); grow(); goMode();
+      return false;
+    }
+    if (['model','effort','fast','permissions'].includes(name)) {
+      const field = { permissions: 'mode', effort: 'thought_level', model: 'model', fast: 'speed' }[name];
+      const { controls, rev } = agent.settings;
+      const control = controls.find((x) => x.field === field);
+      if (text) {
+        if (name === 'permissions') return toast('请单独输入 /permissions，在菜单里确认权限');
+        const value = normalize(text);
+        const option = control.options.find((o) => [o.value, o.name, field === 'thought_level' && AGENT_EFFORTS.get(o.value),
+          field === 'speed' && (o.value === 'priority' ? 'on' : 'off')].some((v) => v && normalize(v) === value));
+        if (!option) return toast(`当前对话没有「${text}」选项，请输入 /${name} 查看`);
+        if (agentBusy()) return toast('请等对话空闲后再修改设置');
+        return changeSetting(field, option.value, rev);
+      }
+      const btn = $p(`button[data-setting="${field === 'mode' ? 'mode' : 'model'}"]`);
+      if (!btn || btn.disabled) return toast('该设置暂时不可用');
+      pickSetting(btn, name === 'model'); return true;
+    }
+    if (['clear','new','fork','side','btw'].includes(name)) return branchCommand(name, text, selected, quoteEnd);
+    if (name === 'resume' || name === 'usage') return localAgentPanel(name, text);
+    if (name === 'mcp') {
+      if (text) return toast('请单独输入 /mcp 管理服务器');
+      openMcp(); return true;
+    }
+    return codexCommand(name, text);
+  }
   go.onclick = () => (go.classList.contains('stop') ? stop() : send());
-  async function send(quick = null) {
+  async function send(quick = null, literal = false) {
     // a / command alone keeps a space after it: "/usage" pasted then Enter could take the first of Claude's own list
     // (/usage-credits), "/usage " runs /usage
     const v = (quick ?? line.value).trim().replace(/^\/\S+$/, '$& '), imgs = quick === null ? atts : [];
@@ -3033,14 +3423,29 @@ function makeConv(body, title) {
     if (view === 'hist') drawLive(); // the terminal may already have a question the debounced redraw hasn't shown
     const why = cantSend();
     if (why) { toast(why, 4000); return false; }
-    const [, cmd, args] = /^\/([\w-]+)(\s+\S)?/.exec(v) ?? [];
-    if (kind === 'agent' && quick === null && !imgs.length && /^\/(model|permissions)\s*$/.test(v)) {
-      const btn = $p(`[data-setting="${cmd === 'model' ? 'model' : 'mode'}"]`);
-      if (btn && !btn.disabled) { line.value = ''; grow(); goMode(); btn.click(); return true; }
+    const split = quick === null && !literal ? sideStart() : -1;
+    const quote = split > 0 ? line.value.slice(0, split).trim() : '';
+    const [, raw, rest = ''] = literal ? [] : /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(v.slice(quote.length).trim()) ?? [];
+    const cmd = raw?.toLowerCase(), args = quote ? [quote, rest].filter(Boolean).join('\n\n') : rest;
+    const selected = kind === 'agent' && c.gpt && quick === null && marks.length ? [...new Set(marks.map((m) => m.id))] : undefined;
+    if (kind === 'agent' && quick === null && cmd && agentCommands().some((x) => x.local && x.name === cmd)) {
+      if (imgs.length) { toast('请先移除附件，或把附件作为普通消息发送'); return false; }
+      if (pendingCmd) return false;
+      if (cmd === 'plan' || cmd === 'default') return setPlan(cmd, line.value);
+      const draft = line.value;
+      pendingCmd = true;
+      try {
+        if (await runAgentCommand(cmd, args, selected, quote ? split : 0) !== true) return false;
+        if (draft === line.value) { line.value = ''; grow(); goMode(); }
+        return true;
+      } catch (e) { toast(e.message, 5000); return false; }
+      finally { pendingCmd = false; }
     }
     // with words after it, only a name that's surely a command: "/tmp 目录满了" is a message
-    if (kind === 'agent' && cmd && (!args ? /^\/[\w-]+\s*$/.test(v) : TERMINAL_CMDS.has(cmd)) && !agent.commands?.some((x) => x.name === cmd)) {
-      toast(`/${cmd} 需要点「转到终端」使用，输入内容已保留`, 4000);
+    const pending = c.gem && cmd && AGY_PENDING.some((x) => x.name === cmd);
+    if (kind === 'agent' && cmd && (!args || pending || TERMINAL_CMDS.has(cmd)) && !agent.commands?.some((x) => x.name === raw)
+        && !(c.gem && (skillList?.some((s) => s.name === raw) || quick === null && marks.some((m) => m.token === '/' + raw)))) {
+      toast(pending && !agent.commands ? '正在等 Gemini 返回可用指令，输入内容已保留' : `当前网页对话不支持 /${raw}，输入内容已保留`, 4000);
       return false;
     }
     const g = conversationGen, origin = session, k0 = key, token = agent?.token;
@@ -3051,7 +3456,12 @@ function makeConv(body, title) {
     const answer = typeNow || writeNow, tick = typeTick;
     // out of the box at once: what you type while its pictures upload is the next message, not wiped when this one goes
     sending = true; stops++; // a 停止 still watching Claude's input box: this message isn't the one to take back
-    going = v; if (quick === null) { line.value = ''; atts = []; } grow(); drawAtts();
+    going = v;
+    if (quick === null) {
+      goingMarks = marks.map((m) => ({ ...m, start: m.start - (line.value.length - line.value.trimStart().length) }));
+      marks = []; line.value = ''; atts = [];
+    }
+    grow(); drawAtts();
     const wait = kind !== 'agent' && view === 'hist' && !answer && { text: v, imgs: imgs.filter((a) => !a.file).map((a) => a.url), at: Date.now() };
     if (wait) { sent.push(wait); drawLive(true); }
     const back = (why) => { // not sent after all: back in the box, before what you typed since, with its pictures
@@ -3068,7 +3478,8 @@ function makeConv(body, title) {
         return true;
       }
       if (wait) { sent = sent.filter((s) => s !== wait); drawLive(); }
-      going = ''; line.value = [v, line.value.trim()].filter(Boolean).join('\n'); grow();
+      going = '';
+      c.restoreInput(v, goingMarks.splice(0));
       atts = [...imgs.filter((a) => !a.failed), ...atts]; drawAtts();
       if (why) toast(why, 4000);
       return true; // accepted, then restored: a quick form can clear its copy
@@ -3083,7 +3494,7 @@ function makeConv(body, title) {
       if (!current() || c.ended) return back('这个对话换了会话、终端或已结束，消息已放回草稿');
       if (kind === 'agent') {
         const text = [v.trim(), ...paths.map((f) => `附件：${f}`)].filter(Boolean).join('\n');
-        await action('send', { text, ...(token && { token }) });
+        await action('send', { text, ...(token && { token }), ...(selected && { skills: selected }) });
         delivered = true;
         return true;
       }
@@ -3119,7 +3530,7 @@ function makeConv(body, title) {
     }
     finally {
       sending = false;
-      if (g === conversationGen) going = '';
+      if (g === conversationGen) { going = ''; goingMarks = []; }
       else if (delivered && c.id !== origin.id && origin.id) {
         const d = drafts.get(origin.id);
         if (d) try { if (d.text) localStorage.setItem('cm-draft:' + origin.id, d.text); else localStorage.removeItem('cm-draft:' + origin.id); } catch {}
@@ -3128,13 +3539,32 @@ function makeConv(body, title) {
     }
   }
   line.onkeydown = (e) => {
-    if (!slash.hidden && !e.isComposing) { // the / list up: its keys
+    if (e.isComposing) return;
+    if (kind === 'agent' && e.key === 'Backspace' && line.selectionStart === line.selectionEnd) {
+      const i = line.selectionStart, skill = marks.find((m) => {
+        const end = m.start + m.token.length;
+        return i === end || i === end + 1 && line.value[end] === ' ';
+      });
+      if (skill) {
+        e.preventDefault(); line.setRangeText('', skill.start, i, 'end'); grow([skill.start, i]); goMode(); return;
+      }
+    }
+    if (!slash.hidden) { // the / list up: its keys
+      if (kind === 'agent' && e.key === 'Escape') { e.preventDefault(); dismissed = true; hidePicker(); return; }
+      if (kind === 'agent' && !offered.length && e.key === 'Enter' && !e.shiftKey && /^[/$]$/.test(line.value)) { e.preventDefault(); return; }
       if (!offered.length) { if (e.key === 'Escape') { e.preventDefault(); slash.hidden = true; return; } } // a line saying why, nothing to take
-      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); picked = (picked + (e.key === 'ArrowDown' ? 1 : offered.length - 1)) % offered.length; return slashDraw(); }
-      else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); return slashTake(picked, e.key === 'Enter' && offered[picked]?.name.toLowerCase() === slashQ); }
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault(); navigated = true;
+        picked = (e.key === 'ArrowDown' ? picked + 1 : Math.max(0, picked) + offered.length - 1) % offered.length;
+        return slashDraw();
+      }
+      else if (e.key === 'Tab' || (picked >= 0 && e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        return slashTake(Math.max(0, picked), e.key === 'Enter' && normalize(offered[picked]?.name) === (kind === 'agent' ? normalize(trigger()?.q) : slashQ));
+      }
       else if (e.key === 'Escape') { e.preventDefault(); slash.hidden = true; return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (line.value.trim() || atts.length) go.click(); } // only sends (pictures alone too); Shift+Enter: a new line
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (line.value.trim() || atts.length) go.click(); } // only sends (pictures alone too); Shift+Enter: a new line
     if (e.key === 'Escape' && busyNow) stop(); // as in Claude: Esc stops it
     // a question up and nothing typed: an option's number picks it, as in Claude's terminal (not while writing in 「Type something」)
     if (menuNow && !typeNow && !line.value && /^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
@@ -3147,12 +3577,13 @@ function makeConv(body, title) {
     if (!b) return;
     const d = b.dataset;
     if (d.v === 'term' && c.ended && !term) toast('对话已结束。点「接着聊」重新打开。');
-    else if (d.v === 'term' && kind === 'agent') handoff();
+    else if (d.v === 'term' && kind === 'agent') forkTerminal();
     else if (d.v) setView(d.v);
     else if (d.kb) input(KEYS[+d.kb][1]);
     else if (d.act === 'more') paneMenu(c, b);
     else if (d.act === 'bset') bset(b);
     else if (d.act === 'agentSetting') pickSetting(b);
+    else if (d.act === 'exitPlan') setPlan('default');
     else if (d.act === 'resume') { if (c.id) resume(); else start(); } // a new one that never got a record: started again in its folder
     else if (d.key === 'next' || d.key === 'prev') { // several questions: the next or the one before (out of 「Type something」 first: there ← → move in the words)
       if (typeNow) input('\x1b[A');
@@ -3181,8 +3612,11 @@ function makeConv(body, title) {
     if (c.gpt || c.gem) {
       const chat = kind === 'agent', terminal = $p('[data-v=term]');
       $p('[data-v=hist]').textContent = chat ? '网页对话' : '对话';
-      terminal.textContent = chat ? '转到终端' : kind ? '同步终端' : '终端';
-      terminal.title = chat ? '结束网页进程，在终端接着聊' : '查看同一个运行中的终端，模型和权限在终端里设置';
+      terminal.hidden = chat && (!c.gpt || !c.id);
+      terminal.textContent = chat ? '在终端打开副本' : kind ? '同步终端' : '终端';
+      terminal.title = chat ? '另开一个 Codex 终端，原对话继续运行' : '查看同一个运行中的终端，模型和权限在终端里设置';
+      el.classList.toggle('native', chat);
+      $p('.bar .pic').innerHTML = svg(chat ? I.plus : I.clip);
       if (!chat) drawSettings();
     }
     el.classList.toggle('hist', v === 'hist');
@@ -3315,67 +3749,246 @@ function makeConv(body, title) {
     for (let i = 0; i < term.rows; i++) rows.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
     return c.gem ? parseAgyScreen(rows) : c.gpt ? parseCodexScreen(rows) : parseScreen(rows);
   }
-  const settingLabels = { model: '模型', thought_level: '思考强度', mode: c.gem ? '权限与模式' : '审批模式' };
-  function settingName(field, option) {
-    const v = option?.value;
-    if (field === 'thought_level' && AGENT_EFFORTS.has(v)) return AGENT_EFFORTS.get(v);
-    return option?.name || v || '默认';
+  function settingName(control) {
+    if (!control) return '';
+    const v = control.value;
+    if (control.field === 'mode' && v === 'plan') return '规划模式';
+    return control.field === 'thought_level' && AGENT_EFFORTS.has(v) ? AGENT_EFFORTS.get(v)
+      : control.options.find((o) => o.value === v)?.name || control.name || v || '默认';
+  }
+  function permissionIcon(v) {
+    if (v === 'full') return svg('<path d="M10.2 4a2 2 0 0 1 3.6 0l8 14a2 2 0 0 1-1.8 3H4a2 2 0 0 1-1.8-3zM12 9v4m0 4h.01"/>');
+    if (v === 'accept-edits') return svg('<path d="M16 4l4 4M4 16l13-13a3 3 0 0 1 4 4L8 20l-5 1z"/>');
+    return svg('<path d="M12 2q4 3 9 4v6q0 6-9 10-9-4-9-10V6q5-1 9-4z"/>' + (v === 'auto' ? '<path d="m8 12 3 3 5-6"/>' : ''));
   }
   function drawSettings() {
     const bar = $p('.agentOpts');
     if (!bar) return;
+    if (!agent || c.ended) $p('.cxTasks')?.remove();
     $p('.agentPick')?.close();
     const controls = kind === 'agent' && !c.ended && agent?.settings?.controls || [];
-    bar.innerHTML = controls.map((o) => {
-      const name = settingName(o.field, o.options.find((v) => v.value === o.value) ?? o);
-      const full = c.gpt && o.field === 'mode' && o.value === 'full';
-      const label = esc(`${settingLabels[o.field]} · ${name}${o.options.length ? '' : '（CLI 未提供可切换选项）'}`);
-      return `<button class="bset${full ? ' full' : ''}" data-act="agentSetting" data-setting="${esc(o.field)}" aria-expanded="false"
-        title="${label}" aria-label="${label}"${!o.options.length || configuring ? ' disabled' : ''}><span>${o.field === 'thought_level' ? '思考 ' : ''}${full ? '完全访问' : esc(name)}</span></button>`;
-    }).join('');
+    const get = (field) => controls.find((o) => o.field === field);
+    const mode = get('mode'), model = get('model'), effort = get('thought_level'), fast = get('speed')?.value === 'priority';
+    if (c.gpt) $p('.planBadge').hidden = get('plan')?.value !== 'plan';
+    const button = (field, name, content, disabled, full) => `<button class="bset${full ? ' full' : ''}" data-act="agentSetting" data-setting="${field}" aria-expanded="false"
+        title="${esc(name)}" aria-label="${esc(name)}"${disabled || configuring ? ' disabled' : ''}>${content}</button>`;
+    let html = '';
+    if (mode) {
+      const next = mode.activeValue != null, name = settingName(mode), full = mode.value === 'full' || mode.activeValue === 'full';
+      html += button('mode', `对话权限 · ${name}${next ? '（下一轮生效，当前为' + mode.activeName + '）' : ''}`,
+        `${permissionIcon(mode.value)}<span>${esc(name)}${next ? ' · 下轮' : ''}</span>`, !mode.options.length, full);
+    }
+    if (model || effort) {
+      const name = settingName(model), depth = settingName(effort);
+      const compact = name.replace(/^GPT-(\d[\d.]*)-/i, '$1 ');
+      html += button('model', [name, depth, fast && 'Fast'].filter(Boolean).join(' · '),
+        `${fast ? svg(I.bolt) : ''}<span>${esc(compact)}</span>${depth ? `<small data-setting="thought_level">${esc(depth)}</small>` : ''}`,
+        !model?.options.length && !effort?.options.length);
+    }
+    bar.innerHTML = html;
   }
-  function pickSetting(btn) {
-    const current = key, { rev, controls } = agent.settings, field = btn.dataset.setting;
-    const control = controls.find((o) => o.field === field), pop = popOver(btn);
-    if (!pop) return;
-    const busy = () => agent?.busy || agent?.ask || sending || handingOff || configuring;
-    pop.classList.add('agentPick');
-    pop.innerHTML = `<div class="h">${settingLabels[field]} · ${busy() ? '对话空闲后可修改' : '仅当前对话'}</div>` +
-      control.options.map((o, i) => `<button data-option="${i}" aria-pressed="${o.value === control.value}"${busy() ? ' disabled' : ''}>${esc(settingName(field, o))}${o.description ? `<small>${esc(o.description)}</small>` : ''}</button>`).join('');
-    pop.place();
-    const selected = pop.querySelector('[aria-pressed=true]') ?? pop.querySelector('button');
-    pop.tabIndex = -1;
-    (selected.disabled ? pop : selected).focus({ preventScroll: true });
-    if (selected.offsetTop + selected.offsetHeight > pop.clientHeight) pop.scrollTop = selected.offsetTop - pop.clientHeight / 2;
-    pop.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); pop.close(); btn.focus(); } };
-    pop.onclick = (e) => {
-      const b = e.target.closest('[data-option]');
-      if (!b) return;
-      const option = control.options[+b.dataset.option], value = option.value;
-      pop.close(); btn.focus();
-      if (value === control.value) return;
-      const apply = async () => {
-        if (key !== current || c.ended || c.closed || agent?.settings?.rev !== rev) return toast('对话设置已变化，请重新选择');
-        if (busy()) return toast('请等对话空闲后再修改设置');
-        configuring = true; drawSettings();
-        try { await action('configure', { field, value, rev, ...(field === 'mode' && { confirmed: true }) }); }
-        catch (err) { toast(err.message, 5000); }
-        finally { configuring = false; drawSettings(); }
-      };
-      if (field !== 'mode') return apply();
-      $('#sheetIn').innerHTML = `<div class="stitle">切换到「${esc(settingName(field, option))}」？</div>
-        <p>${esc(option.description)} 仅更改当前对话的设置。</p>
-        <div class="btns"><button class="btn" id="keepMode">取消</button><button class="btn primary" id="changeMode">确认切换</button></div>`;
-      $('#keepMode').onclick = sheetOff;
-      $('#changeMode').onclick = () => { sheetOff(); apply(); };
-      $('#sheet').classList.add('on');
+  const planControl = () => agent?.settings?.controls.find((o) => o.field === 'plan' || o.plan);
+  async function changeSetting(field, value, rev) {
+    configuring = true; drawSettings();
+    try { await action('configure', { field, value, rev, ...(field === 'mode' && { confirmed: true }) }); return true; }
+    catch (err) { toast(err.message, 5000); return false; }
+    finally { configuring = false; drawSettings(); }
+  }
+  function confirmMode(target, option, apply) {
+    const next = c.gem && (option.value === 'full' || (target.activeValue ?? target.value) === 'full');
+    const goal = c.gpt && agent?.goal?.status === 'active' ? agent.goal.rev : null;
+    const when = goal != null ? '会先暂停目标。当前回复沿用原权限，新权限在下次发送或手动继续目标前生效。目标需要你手动继续。'
+      : next ? '下一轮会在后台重新连接 Gemini，留在本页即可。' : agentBusy() ? '下一轮生效。' : '';
+    $('#sheetIn').innerHTML = `<div class="stitle">切换到「${esc(option.name)}」？</div>
+      <p>${esc(option.description)} 仅更改当前对话的设置。${when}</p>
+      <div class="btns"><button class="btn" id="keepMode">取消</button><button class="btn primary" id="changeMode">确认切换</button></div>`;
+    $('#keepMode').onclick = sheetOff;
+    $('#changeMode').onclick = () => {
+      sheetOff();
+      if (c.gpt && agent?.goal?.status === 'active' && agent.goal.rev !== goal) return toast('目标已变化，请重新确认权限');
+      apply();
     };
+    $('#sheet').classList.add('on');
+  }
+  let taskPending = false;
+  async function runTask(data) {
+    if (taskPending || !agent || kind !== 'agent' || !c.gpt || c.closed || c.ended) return false;
+    taskPending = true;
+    try { await action('command', data); return true; }
+    catch (e) { toast(e.message, 5000); return false; }
+    finally { taskPending = false; }
+  }
+  async function codexCommand(name, text = '') {
+    if (name === 'compact') {
+      if (!c.id) { toast('对话有了消息后才能压缩上下文'); return false; }
+      if (text) { toast('当前 Codex 的 /compact 不接受附加说明'); return false; }
+      return runTask({ name, token: agent.token });
+    }
+    if (name === 'review') return runTask({ name, text });
+    if (name !== 'goal') return false;
+    const goal = agent.goal, rev = goal?.rev ?? 0, current = key;
+    if (/^(pause|resume|clear)$/i.test(text)) {
+      if (!goal) { toast('当前对话还没有目标'); return false; }
+      if (text.toLowerCase() !== 'clear') return runTask({ name, action: text.toLowerCase(), rev });
+    } else if (text) return runTask({ name, action: 'set', rev, text });
+    if (!goal && (agent.busy || agent.ask)) { toast('请等本轮结束并处理完提问后再设置目标'); return false; }
+    $('#sheetIn').innerHTML = `<div class="stitle">${goal ? '当前目标' : '设置目标'}</div>
+      <textarea id="goalText" rows="5" maxlength="4000" aria-label="目标内容" placeholder="描述想让 GPT 完成的目标" ${goal ? 'readonly' : ''}></textarea>
+      <p id="goalHint">${goal ? '要更换目标，请先清除当前目标。暂停目标不会中断当前回复。' : 'GPT 会继续执行，直到目标完成、受阻或达到用量限制。'}</p>
+      <div class="btns"><button class="btn" id="goalBack">关闭</button>${goal ? '<button class="btn" id="goalClear">清除目标</button>' : '<button class="btn primary" id="goalSet" disabled>启动目标</button>'}</div>`;
+    const input = $('#goalText'), ok = $(goal ? '#goalClear' : '#goalSet');
+    input.value = goal?.objective ?? '';
+    if (!goal) input.oninput = () => { ok.disabled = !input.value.trim(); };
+    $('#goalBack').onclick = sheetOff;
+    async function change() {
+      if (key !== current || c.closed || c.ended || !agent || (agent.goal?.rev ?? 0) !== rev) return toast('目标已变化，请重新打开');
+      input.readOnly = ok.disabled = true;
+      if (await runTask({ name, rev, ...(goal ? { action: 'clear' } : { action: 'set', text: input.value.trim() }) })) {
+        if (input.isConnected) sheetOff();
+      } else {
+        input.readOnly = !!goal; ok.disabled = false;
+      }
+    }
+    ok.onclick = !goal ? change : () => {
+      $('#goalHint').textContent = '清除后 GPT 将不再按这个目标自动继续。已开始的回复会保留。';
+      ok.textContent = '确认清除'; ok.onclick = change;
+    };
+    if (text.toLowerCase() === 'clear') ok.click();
+    $('#sheet').classList.add('on');
+    return true;
+  }
+  function drawTasks() {
+    const { goal, compactQueued, token } = agent;
+    let panel = $p('.cxTasks');
+    if (!goal && !compactQueued) return panel?.remove();
+    if (!panel) {
+      panel = document.createElement('div'); panel.className = 'cxTasks'; panel.setAttribute('aria-live', 'polite');
+      $p('.send').prepend(panel);
+    }
+    const state = { active: '进行中', paused: '已暂停', blocked: '受阻', usageLimited: '用量受限', budgetLimited: '预算用尽', complete: '已完成' };
+    const resume = ['paused', 'blocked', 'usageLimited'].includes(goal?.status);
+    panel.innerHTML = (goal ? `<div><button data-goal="open" title="查看和管理目标"><b>目标 · ${state[goal.status] ?? '查看'}</b><span>${esc(goal.objective)}</span></button>
+      ${goal.status === 'active' ? '<button data-goal="pause">暂停</button>' : resume ? `<button data-goal="resume" ${agent.busy || agent.ask ? 'disabled title="空闲时可继续"' : ''}>继续</button>` : ''}</div>` : '')
+      + (compactQueued ? '<div><span>本轮结束后压缩上下文</span><button data-cancel-compact>取消排队</button></div>' : '');
+    panel.onclick = (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const act = btn.dataset.goal;
+      if (act === 'open') return codexCommand('goal');
+      if (act) return runTask({ name: 'goal', action: act, rev: goal.rev });
+      return runTask({ name: 'compact', cancel: true, token });
+    };
+  }
+  function setPlan(value, draft) {
+    const control = planControl(), current = key, rev = agent?.settings?.rev;
+    if (!control || c.ended || sending || configuring) return false;
+    const apply = async () => {
+      if (key !== current || c.closed || c.ended || agent?.settings?.rev !== rev) {
+        toast('对话设置已变化，请重新选择'); return false;
+      }
+      if (agentBusy() || configuring || sending) return toast('请等对话空闲后再切换规划模式');
+      if (control.value !== value && !await changeSetting(control.field, value, rev)) return false;
+      if (draft == null) return true;
+      if (current !== key || c.closed || c.ended || draft !== line.value) return false;
+      line.value = draft.replace(/^\s*\/(plan|default)\s*/i, ''); grow([0, draft.length - line.value.length]); goMode();
+      if (line.value) return send(null, true);
+      line.focus(); return true;
+    };
+    if (c.gem && value !== control.value) {
+      const option = value === 'plan' ? { name: '规划模式', description: '让 Gemini 先制定计划。', value } : control.options.find((o) => o.value === value);
+      if (option) confirmMode(control, option, apply);
+      return false;
+    }
+    return apply();
+  }
+  function pickSetting(btn, listModels = false) {
+    const current = key, { rev, controls } = agent.settings;
+    const field = btn.dataset.setting, control = controls.find((o) => o.field === field), pop = popOver(btn);
+    if (!pop) return;
+    const busy = () => sending || configuring || field !== 'mode' && agentBusy();
+    pop.classList.add('agentPick');
+    pop.tabIndex = -1;
+    pop.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); pop.close(); btn.focus(); } };
+    async function apply(target, value, focus = true) {
+      if (key !== current || c.ended || c.closed || agent?.settings?.rev !== rev) return toast('对话设置已变化，请重新选择');
+      if (busy()) return toast('请等对话空闲后再修改设置');
+      await changeSetting(target, value, rev);
+      if (focus) $p(`[data-setting="${field}"]`)?.focus({ preventScroll: true });
+    }
+    function choose(target, option) {
+      pop.close(); btn.focus();
+      if (!option || option.value === target.value) return;
+      if (target.field !== 'mode') return apply(target.field, option.value);
+      confirmMode(target, option, () => apply(target.field, option.value));
+    }
+    const effort = controls.find((o) => o.field === 'thought_level'), speed = controls.find((o) => o.field === 'speed');
+    function depth() {
+      const levels = effort?.options.map((o) => [o.value, AGENT_EFFORTS.get(o.value) ?? o.name ?? o.value]);
+      const reset = effort?.options.find((o) => o.value === effort.defaultValue);
+      const fast = speed?.value === 'priority', hint = fast ? '关闭 Fast' : '开启 Fast，用量会增加';
+      pop.innerHTML = `<header>${speed ? `<button data-fast title="${hint}" aria-label="${hint}" aria-pressed="${fast}">${svg(I.bolt)}</button>` : '<span></span>'}
+        <b></b>${reset ? `<button data-reset title="恢复默认档位" aria-label="恢复默认档位">${svg(I.refresh)}</button>` : '<span></span>'}</header>
+        ${control ? `<button class="pick" aria-label="选择模型">${esc(settingName(control))}${svg(I.down)}</button>` : ''}
+        ${levels?.length ? effortTrack(levels, effort.value) : `<small>${hint}</small>`}${busy() ? '<small>对话空闲后可修改</small>' : ''}`;
+      const range = pop.querySelector('input'), pick = pop.querySelector('.pick');
+      if (range) {
+        range.disabled = busy() || levels.length < 2;
+        // Browsers fire change for each arrow step. Commit once on Enter or leaving the slider.
+        const tip = document.createElement('small');
+        tip.textContent = 'Enter 确认 · Esc 取消'; tip.hidden = true; pop.append(tip);
+        const selected = () => effort.options[range.value];
+        effortSlide(pop, levels, () => { if (tip.hidden) choose(effort, selected()); });
+        range.onkeydown = (e) => {
+          if (/^(Arrow(Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/.test(e.key)) tip.hidden = false;
+          else if (e.key === 'Escape') tip.hidden = true;
+          else if (e.key === 'Enter') { e.preventDefault(); tip.hidden = true; choose(effort, selected()); }
+        };
+        pop.onpointerdown = () => { tip.hidden = true; };
+        pop.commit = () => {
+          if (tip.hidden || !range.isConnected) return;
+          tip.hidden = true;
+          if (selected().value !== effort.value) apply(effort.field, selected().value, false);
+        };
+        range.onblur = pop.commit;
+      }
+      if (pick) { pick.disabled = !control.options.length; pick.onclick = list; }
+      if (reset) { const b = pop.querySelector('[data-reset]'); b.disabled = busy(); b.onclick = () => choose(effort, reset); }
+      if (speed) { const b = pop.querySelector('[data-fast]'); b.disabled = busy(); b.onclick = () => choose(speed, speed.options.find((o) => o.value !== speed.value)); }
+      pop.place();
+      (range && !range.disabled ? range : pop).focus({ preventScroll: true });
+    }
+    function list() {
+      const permissions = field === 'mode', search = !permissions && control.options.length > 6;
+      const hint = control.activeValue != null ? `下一轮生效，当前为${esc(control.activeName)}` : agentBusy() ? '下一轮生效' : '';
+      pop.innerHTML = (permissions ? `<div class="h">对话权限${hint ? `<small>${hint}</small>` : ''}</div>`
+        : `<header>${effort || speed ? `<button data-depth aria-label="返回模型设置">${svg(I.back)}</button>` : '<span></span>'}<strong>选择模型</strong><span></span></header>
+          ${busy() ? '<small>对话空闲后可修改</small>' : ''}${search ? '<input type="text" aria-label="搜索模型" placeholder="搜索模型"><small hidden>没有匹配的模型</small>' : ''}`) +
+        control.options.map((o, i) => `<button data-option="${i}" class="${permissions && o.value === 'full' ? 'full' : ''}" aria-pressed="${o.value === control.value}"${busy() ? ' disabled' : ''}>
+          ${permissions ? permissionIcon(o.value) : ''}<span>${esc(o.name || o.value)}${o.description ? `<small>${esc(o.description)}</small>` : ''}</span></button>`).join('');
+      if (permissions) pop.style.left = Math.max(8, Math.min(pop.parentElement.clientWidth - pop.offsetWidth - 8, btn.getBoundingClientRect().left - pop.parentElement.getBoundingClientRect().left)) + 'px';
+      else pop.place();
+      const rows = [...pop.querySelectorAll('[data-option]')], filter = pop.querySelector('input');
+      for (const row of rows) row.onclick = () => choose(control, control.options[+row.dataset.option]);
+      if (pop.querySelector('[data-depth]')) pop.querySelector('[data-depth]').onclick = depth;
+      if (filter) filter.oninput = () => {
+        const q = filter.value.toLowerCase().trim();
+        rows.forEach((row, i) => { row.hidden = !(row.textContent + ' ' + control.options[i].value).toLowerCase().includes(q); });
+        filter.nextElementSibling.hidden = rows.some((row) => !row.hidden);
+      };
+      const selected = pop.querySelector('[aria-pressed=true]') ?? rows[0];
+      (filter ?? (selected?.disabled ? pop : selected ?? pop)).focus({ preventScroll: true });
+      if (selected && !filter && selected.offsetTop + selected.offsetHeight > pop.clientHeight) pop.scrollTop = selected.offsetTop - pop.clientHeight / 2;
+    }
+    if (field === 'model') pop.classList.add('model');
+    if (field === 'model' && (effort?.options.length || speed) && (!listModels || !control?.options.length)) depth();
+    else list();
   }
   function agentFrame(frame) {
     if (kind !== 'agent' || c.ended || c.id && frame.id !== c.id) return;
     const first = !agent, atEnd = pinned || first && histEnd !== frame.before;
     if (!c.id && frame.items.some((m) => m.role === 'user')) {
       c.id = session.id = frame.id; grow(); markRows(); save();
+      if (c.gpt) $p('[data-v=term]').hidden = false;
       if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [c.id] }).catch(() => {}); c.joins = null; }
     }
     if (frame.reset) {
@@ -3393,11 +4006,16 @@ function makeConv(body, title) {
     if (!$p('.hNew')) return;
     const { items, ...st } = frame;
     if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
-    const wasBusy = !!(agent?.busy || agent?.ask);
-    agent = { before: agent?.before, commands: agent?.commands, settings: frame.reset ? null : agent?.settings, ...st };
+    const wasBusy = agentBusy(), prior = agent;
+    agent = { before: agent?.before, commands: agent?.commands, settings: frame.reset ? null : agent?.settings,
+      ...(!frame.reset && { goal: agent?.goal, goalsDisabled: agent?.goalsDisabled, compactQueued: agent?.compactQueued }), ...st };
+    if (c.gpt && (frame.reset || prior?.goal?.rev !== agent.goal?.rev || prior?.compactQueued !== agent.compactQueued ||
+        agent.goal && !!(prior?.busy || prior?.ask) !== !!(agent.busy || agent.ask))) drawTasks();
     if (frame.settings || frame.reset) drawSettings();
-    else if (wasBusy !== !!(agent.busy || agent.ask)) $p('.agentPick')?.close();
-    if (frame.commands) slashDraw();
+    else if (wasBusy !== agentBusy()) $p('.agentPick')?.close();
+    if (frame.skillsChanged || frame.reset) resetSkills();
+    if (frame.reset && sideBadge) sideBadge.hidden = sideStart() < 0;
+    if (frame.reset || frame.commands || frame.settings || frame.skillsChanged || 'goalsDisabled' in frame) slashDraw();
     if (frame.queue) {
       const pending = $p('.hQueue');
       pending.innerHTML = frame.queue.map((m) => `<div class="hm user pending"><span class="lab">排队中</span>${userBody(shownText(m.text), filesOf(m.text), true)}</div>`).join('');
@@ -3409,45 +4027,161 @@ function makeConv(body, title) {
     if (atEnd) hist.scrollTop = hist.scrollHeight;
     else if (!frame.reset && !frame.settings) { unseen = true; endBtn(); }
   }
+  const questionFields = (a) => a.questions?.map((q) => `<div class="choices">${askHead({ ask: q.text })}
+    ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
+    ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="${a.async ? '或自行撰写回复' : '填写回答'}" maxlength="8192">` : ''}</div>`).join('') ?? '';
+  function bindQuestions(form, a, changed) {
+    return [...form.querySelectorAll('.choices')].map((field, i) => {
+      const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
+      function select(b) {
+        for (const o of choices) o.setAttribute('aria-pressed', String(o === b));
+        if (b && input) input.value = '';
+        changed?.();
+      }
+      if (input) input.oninput = () => select();
+      for (const b of choices) b.onclick = () => select(b);
+      return { field, value() {
+        const pick = field.querySelector('[aria-pressed=true]');
+        return pick ? a.questions[i].options[+pick.dataset.choice].label : input?.value.trim() ? input.value : null;
+      } };
+    });
+  }
+  async function submitAnswer(form, a, value) {
+    if (agent?.ask?.key !== a.key || c.closed || c.ended) return;
+    const buttons = form.querySelectorAll('button:enabled, input:enabled');
+    buttons.forEach((b) => b.disabled = true);
+    try { await action('answer', { question: a.key, value }); }
+    catch (e) { buttons.forEach((b) => b.disabled = false); toast(e.message); }
+  }
+  function newFollowUp(a) {
+    const panel = document.createElement('div'), count = a.questions.length;
+    panel.className = 'ask followUp'; panel.dataset.question = a.key;
+    panel.setAttribute('role', 'group'); panel.setAttribute('aria-label', a.title);
+    panel.innerHTML = `<div class="questionNav"><span>${svg('<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1-2 2.8m0 3h.01"/>')}问题</span>
+      ${count > 1 ? `<button class="ico" data-prev aria-label="上一题">${svg(I.down)}</button><span aria-live="polite"></span><button class="ico" data-next aria-label="下一题">${svg(I.down)}</button>` : ''}
+      <button class="ico" data-dismiss aria-label="关闭问题" title="关闭，不发送回答">${svg(I.close)}</button></div>
+      ${questionFields(a)}<div class="questionActions"><button class="btn" data-skip>跳过</button><button class="btn primary" data-submit></button></div>`;
+    const find = (s) => panel.querySelector(s), submit = find('[data-submit]'), skip = find('[data-skip]');
+    const pages = bindQuestions(panel, a, draw);
+    let index = 0;
+    function draw() {
+      pages.forEach(({ field }, i) => field.hidden = i !== index);
+      if (count > 1) {
+        find('[aria-live]').textContent = `第 ${index + 1} 题，共 ${count} 题`;
+        find('[data-prev]').disabled = !index;
+        find('[data-next]').disabled = index === count - 1;
+      }
+      const last = index === count - 1, prior = pages.slice(0, index).some((p) => p.value());
+      submit.textContent = last ? '提交回答' : '下一步';
+      submit.disabled = !(pages[index].value() || last && prior);
+      skip.hidden = last && prior;
+    }
+    function move(to) {
+      index = to; draw(); panel.scrollTop = 0;
+    }
+    if (count > 1) {
+      find('[data-prev]').onclick = () => move(index - 1);
+      find('[data-next]').onclick = () => move(index + 1);
+    }
+    const dismiss = () => submitAnswer(panel, a, null);
+    find('[data-dismiss]').onclick = dismiss;
+    skip.onclick = () => {
+      if (index === count - 1) return dismiss();
+      const input = pages[index].field.querySelector('input');
+      input.value = ''; input.oninput(); move(index + 1);
+    };
+    submit.onclick = () => index < count - 1 ? move(index + 1) : submitAnswer(panel, a, pages.map((p) => p.value()));
+    panel.onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.isComposing && e.target.tagName === 'INPUT') { e.preventDefault(); submit.click(); }
+    };
+    draw();
+    return panel;
+  }
   function showAgent(live) {
     const a = !c.ended && agent?.ask;
-    busyNow = !!agent?.busy && !c.ended; menuNow = !!a; typeNow = writeNow = false;
+    const waits = !!a && !!agent.waiting && !agent.stopping; // Codex sleeps till the question below is answered
+    busyNow = !!agent?.busy && !c.ended && !waits; menuNow = !!a && !a.async; typeNow = writeNow = false;
     goMode();
-    const st = menuNow ? 'ask' : busyNow ? 'busy' : '';
+    const st = menuNow || waits ? 'ask' : busyNow ? 'busy' : '';
     if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
-    const status = agent?.stopping && busyNow ? 'stopping' : a?.key ?? (busyNow ? 'busy' : '');
-    if (live.$status === status) return; // no redraw of a partially answered question during streaming
+    const status = agent?.stopping && busyNow ? 'stopping' : menuNow ? a.key : waits ? 'waits' : busyNow ? agent.commandTurn || 'busy' : '';
+    // Keep the form (including a half-written answer) through streaming, turn completion and intervening approvals.
+    if (a?.async && !agent.stopping) {
+      if (followUpPanel?.dataset.question !== a.key) { followUpPanel?.remove(); followUpPanel = newFollowUp(a); }
+      if (!followUpPanel.parentNode) $p('.send > .box').before(followUpPanel);
+    } else {
+      followUpPanel?.remove();
+      if (!a) followUpPanel = null;
+    }
+    if (live.$status === status) return;
     live.$status = status;
     const cancel = '<button type="button" data-cancel>停止本轮</button>';
-    if (!a || agent.stopping) {
-      live.innerHTML = !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复 ' + cancel}</div>`;
+    if (!menuNow || agent.stopping) {
+      const label = status === 'review' ? '正在审查' : status === 'compact' ? '正在压缩上下文' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复';
+      live.innerHTML = waits ? `<div class="busy still" role="status"><i></i>GPT 在等你回答下面的问题 ${cancel}</div>` : !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : label + ' ' + cancel}</div>`;
     } else {
-      const questions = a.questions?.map((q, i) => `<div class="choices">${askHead({ ask: q.text })}
-        ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
-        ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="填写回答" maxlength="8192">` : ''}</div>`).join('');
-      live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questions ?? ''}
+      live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questionFields(a)}
         <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow && i === 0 ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')
           : '<button class="btn primary" data-submit>提交回答</button>'}</div>${a.options ? '' : `<div class="row2">${cancel}</div>`}</div>`;
-      for (const field of live.querySelectorAll('.choices')) {
-        const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
-        const select = (b) => { for (const o of choices) o.setAttribute('aria-pressed', String(o === b)); };
-        if (input) input.oninput = () => select();
-        for (const b of choices) b.onclick = () => { select(b); if (input) input.value = ''; };
-      }
-      const buttons = live.querySelectorAll('[data-decision], [data-submit]');
-      for (const b of buttons) b.onclick = async () => {
-        const value = a.options ? a.options[+b.dataset.decision].value : [...live.querySelectorAll('.choices')].map((field, i) => {
-          const pick = field.querySelector('[aria-pressed=true]');
-          return pick ? a.questions[i].options[+pick.dataset.choice].label : field.querySelector('input')?.value ?? '';
-        });
-        if (Array.isArray(value) && !value.every((v) => v.trim())) return toast('请完整回答问题');
-        buttons.forEach((b) => b.disabled = true);
-        try { await action('answer', { question: a.key, value }); }
-        catch (e) { buttons.forEach((b) => b.disabled = false); toast(e.message); }
+      const fields = bindQuestions(live, a);
+      for (const b of live.querySelectorAll('[data-decision], [data-submit]')) b.onclick = () => {
+        const value = a.options ? a.options[+b.dataset.decision].value : fields.map((p) => p.value());
+        if (Array.isArray(value) && !value.every(Boolean)) return toast('请完整回答问题');
+        submitAnswer(live, a, value);
       };
     }
     const btn = live.querySelector('[data-cancel]');
     if (btn) btn.onclick = stop;
+  }
+  async function branchCommand(name, text, skills, quoteEnd = 0) {
+    const fresh = name === 'clear' || name === 'new', side = name === 'side' || name === 'btw';
+    if (!c.g || !agent?.id) return false;
+    if (!side && text) { toast(`/${name} 请单独使用，内容已保留`); return false; }
+    if (!c.id) { toast(fresh ? '当前已经是空白对话' : '有了第一条消息才能复制对话'); return fresh; }
+    if (fresh && agent.ask) { toast('请先处理原对话里等待回答的问题'); return false; }
+    const from = { key, id: c.id }, draft = line.value, group = c.g;
+    const offset = draft.trimEnd().length - text.length;
+    const picked = skills ? marks.map((m) => ({ ...m, start: m.start - (m.start < quoteEnd ? draft.length - draft.trimStart().length : offset) })) : [];
+    const current = () => shown && group.active === c && !c.closed && !c.ended && key === from.key && c.id === from.id &&
+      line.value === draft && !atts.length && !(fresh && agent?.ask);
+    const label = fresh ? '新开对话' : side ? '另问一句' : '在网页打开副本';
+    const ok = await new Promise((done) => {
+      $('#sheetIn').innerHTML = `<div class="stitle">${label}？</div>
+        <p>${fresh ? '在当前标签页用同一个账号和文件夹开始新对话，旧记录保留在列表中。'
+          : '复制到最近一次完整回复。副本沿用模型和思考深度，权限从「请求批准」开始。两边共用文件夹。' +
+            (c.gpt ? '保留 Fast 和规划模式的设置，不延续原目标。' : '原对话忙碌或 agy 不支持直接复制时，首次发送会附带已完成的对话文字，可能增加用量。')}
+        原对话里正在进行的任务会继续。${text ? '这条消息将发到副本。' : ''}</p>
+        <div class="btns"><button class="btn" id="branchCancel">取消</button><button class="btn primary" id="branchGo">${label}</button></div>`;
+      const finish = (go) => { sheetOff(); done(go); };
+      $('#branchCancel').onclick = () => finish(false);
+      $('#branchGo').onclick = () => finish(true);
+      $('#sheet').onclick = (e) => { if (e.target.id === 'sheet') finish(false); };
+      $('#sheet').classList.add('on');
+    });
+    if (!ok || !current()) return false;
+    const type = { gpt: c.gpt, gem: c.gem };
+    const r = await post('/api/open', { ...type, chat: true, [fresh ? 'branch' : 'fork']: from });
+    if (r.kind !== 'agent' || !r.id || r.id === from.id || !r.key || r.key === from.key) throw new Error('未取得独立的新对话');
+    if (!current()) {
+      toast('对话或草稿已变化，保留当前输入');
+      post('/api/agent', { op: 'release', key: r.key, id: r.id, from: from.key }).catch(() => {});
+      return false;
+    }
+    const next = makeConv({ ...type, id: fresh ? null : r.id, acct: c.acct, open: true, dir: c.dir() },
+      fresh ? '新对话' : c.title + (side ? ' · 旁问' : ' · 副本'), r);
+    const projects = (state?.projects ?? []).filter((p) => p.ids.includes(c.id)).map((p) => p.id);
+    if (fresh) next.joins = projects;
+    else for (const id of projects) post('/api/project', { op: 'add', id, conv: [r.id] }).catch(() => {});
+    addConv(side ? sideGroup(group) : group, next);
+    if (fresh) closeConv(c); // close only the tab after the replacement is ready
+    if (text) try {
+      await post('/api/agent', { op: 'send', key: r.key, id: r.id, text, skills });
+    } catch (e) {
+      toast(e.uncertain || e.away || e instanceof TypeError ? '无法确认消息是否送达，已放回草稿，请核实后再发' : e.message, 5000);
+      if (next.closed || next.id !== r.id) return false;
+      next.restoreInput(text, picked);
+    }
+    return true;
   }
   function moved(r) {
     if (c.closed || r.key === key && !switching && !r.acct) return;
@@ -3458,30 +4192,83 @@ function makeConv(body, title) {
     if (switching) switched(); else stopTools(); // another tab may have switched this Claude
     if (kind === 'agent' || was === 'agent') {
       agent = null; cmds = asking = null; slashNote = ''; liveHtml = ''; busyNow = menuNow = false;
+      followUpPanel?.remove(); followUpPanel = null;
+      resetSkills(); slash.hidden = true;
       resetHist();
       if (r.terminal && !r.id) { c.id = session.id = null; save(); }
       setView(r.terminal ? 'term' : 'hist');
     }
     connect();
   }
-  function handoff() {
-    if (handingOff || !agent) return;
-    if (configuring) return toast('正在修改对话设置，请稍后再试');
-    if (agent.ask) return toast('请先回答当前问题，再切换到终端');
-    if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
-    const current = key;
-    $('#sheetIn').innerHTML = `<div class="stitle">切换到终端？</div>
-      <p>网页将关闭当前的 ${c.gem ? 'agy ACP' : 'Codex App Server'} 进程，在终端接着聊。之后「对话」和「同步终端」共用这个终端，模型和权限以终端为准。</p>
-      <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">切换到终端</button></div>`;
+  function openMcp() {
+    const owner = key, sheet = $('#sheet'), inside = $('#sheetIn');
+    inside.innerHTML = `<section class="mcpPanel"><div class="shead"><span class="stitle">${c.gem ? 'Gemini' : 'GPT'} · MCP 服务器</span>
+      <button class="ico" aria-label="关闭" data-mcp-act="close">${svg(I.close)}</button></div><div role="status"></div></section>`;
+    const panel = inside.firstChild, body = panel.lastChild;
+    sheet.classList.add('on');
+    const current = () => panel.isConnected && sheet.classList.contains('on') && key === owner && !c.closed && !c.ended;
+    const labels = { notStarted: '未启动', starting: '连接中', connected: '已连接', failed: '连接失败', cancelled: '已取消',
+      disabled: '已停用', authenticationRequired: '需要登录', enabled: '已启用' };
+    const button = (act, title, i = '') => `<button class="btn" data-mcp-act="${act}" data-i="${i}">${title}</button>`;
+    const refresh = button('refresh', '刷新状态');
+    let servers = [], note;
+    function draw() {
+      body.innerHTML = `<div class="btns">${refresh}${c.gem ? '' : button('reload', '重新连接')}</div>
+        <div class="m">${esc(note || (agentBusy() ? '当前有任务进行中，请等空闲后再更改设置。' : '仅可开关当前账号配置的服务器。'))}</div>` +
+        (servers.map((s, i) => `<article><div class="shead"><b>${esc(s.name)}</b>
+          <span class="m" style="color:var(--${s.status === 'connected' ? 'green' : s.status === 'failed' ? 'red' : 'fg2'})">${esc(labels[s.status] ?? '状态未知')}</span>
+          ${s.login ? button('login', '登录', i) : ''}
+          ${!s.version ? '' : s.status === 'disabled' ? button('enable', '启用', i) : button('disable', '停用', i)}</div>
+          ${s.tools.length ? `<details><summary>${s.tools.length} 个工具</summary>${s.tools.map((name) => `<code>${esc(name)}</code>`).join('')}</details>` : ''}</article>`).join('') || '暂无 MCP 服务器');
+    }
+    async function run(act, data) {
+      body.textContent = act === 'list' ? '正在读取服务器…' : '正在处理…';
+      try {
+        const r = await action('mcp', { act, ...data });
+        if (!current()) return;
+        if (act === 'login') {
+          const link = new URL(r.authorizationUrl);
+          if (link.protocol !== 'https:' || link.username || link.password) throw new Error('无法打开登录地址');
+          body.innerHTML = `<p>请在运行 Codex 的电脑上打开登录页，完成后刷新状态。</p>
+            <p><a href="${esc(link.href)}" target="_blank" rel="noopener noreferrer">前往 ${esc(link.host)} 登录</a></p>${refresh}`;
+        } else { ({ servers, note } = r); draw(); }
+      } catch (e) { if (current()) body.innerHTML = `<p class="warn">${esc(e.message)}</p>${refresh}`; }
+    }
+    panel.onclick = (e) => {
+      const b = e.target.closest('[data-mcp-act]');
+      if (!b) return;
+      const act = b.dataset.mcpAct, i = +b.dataset.i, row = servers[i];
+      if (act === 'close' || !current()) return sheetOff();
+      if (act === 'refresh') return run('list');
+      if (act === 'cancel') return draw();
+      if (agentBusy()) return toast('请等对话空闲后再操作');
+      if (act === 'reload') return run(act);
+      if (act === 'login') return run(act, { name: row.name });
+      if (act === 'confirm') return run(row.status === 'disabled' ? 'enable' : 'disable', { name: row.name, version: row.version, confirmed: true });
+      const scope = c.gem ? '此电脑所有 Gemini 账号共用这份 agy 配置，新启动的会话将使用更改后的设置。'
+        : '会更改当前 GPT 账号的配置，并重新连接 MCP。该账号新开的对话也会使用此设置。';
+      body.innerHTML = `<p>确认${act === 'enable' ? '启用' : '停用'} <b>${esc(row.name)}</b>？</p>
+        <p>${scope}${act === 'enable' ? '启用可能运行本机程序，请先确认来源可信。' : ''}</p>
+        <div class="btns">${button('cancel', '取消')}${button('confirm', '确认' + b.textContent, i)}</div>`;
+      body.querySelector('[data-mcp-act=cancel]').focus();
+    };
+    run('list');
+  }
+  function forkTerminal() {
+    if (!agent || !c.gpt || !c.id || !c.g) return;
+    const current = key, mode = agent.settings?.controls.find((o) => o.field === 'mode');
+    if (!mode?.value || !mode.options.some((o) => o.value === mode.value))
+      return toast('无法复制当前权限，请先在网页选择一档可用权限');
+    $('#sheetIn').innerHTML = `<div class="stitle">在终端打开副本？</div>
+      <p>Codex 会在新标签页里复制已保存的对话。原对话继续运行，之后的消息各自独立。两边使用同一个文件夹。</p>
+      <p>副本从第一轮起使用${mode.activeValue != null ? '你为下一轮选择的' : ''}「<b>${esc(settingName(mode))}</b>」权限。</p>
+      <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">打开副本</button></div>`;
     $('#stayChat').onclick = sheetOff;
-    $('#toTerminal').onclick = async () => {
+    $('#toTerminal').onclick = () => {
       sheetOff();
-      if (c.closed || c.ended || current !== key || !agent || handingOff) return;
-      if (agent.ask) return toast('请先回答当前问题，再切换到终端');
-      if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
-      handingOff = true;
-      try { moved(await action('terminal')); } catch (e) { toast(e.message, 5000); }
-      finally { handingOff = false; }
+      if (c.closed || c.ended || current !== key || !agent) return;
+      if (agent.settings?.controls.find((o) => o.field === 'mode')?.value !== mode.value) return toast('权限已变化，请重新确认');
+      addConv(c.g, makeConv({ fork: { key, id: c.id, mode: mode.value }, gpt: true, acct: c.acct, open: true, dir: c.dir() }, c.title + ' · 副本'));
     };
     $('#sheet').classList.add('on');
   }
@@ -3784,6 +4571,7 @@ function makeConv(body, title) {
   async function start() {
     c.started = true; c.ended = false; notice();
     agent = null; activity.clear(); busyNow = menuNow = false; cmds = asking = null; slashNote = '';
+    resetSkills(); slash.hidden = true;
     drawSettings();
     gen++; es?.close(); es = null; term?.dispose(); term = txt = null; scr.innerHTML = '';
     mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
@@ -3791,10 +4579,13 @@ function makeConv(body, title) {
     const chat = (c.gem || c.gpt) && view === 'hist';
     clearInterval(histTimer);
     if (!chat) { openTerminal(); setView(view); }
-    else if (c.id) loadHist();
+    else if (c.id && !opened) loadHist();
     redraw();
     let terminal;
-    try { ({ key, kind, terminal } = await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 })); }
+    try {
+      ({ key, kind, terminal } = opened ?? await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 }));
+      opened = null;
+    }
     catch (e) {
       if (c.closed) return;
       if (e.retry) {
@@ -3806,7 +4597,7 @@ function makeConv(body, title) {
     }
     if (c.closed) return;
     if (kind === 'agent') setView('hist');
-    else if (!term) { openTerminal(); setView(terminal ? 'term' : view); }
+    else { if (!term) openTerminal(); setView(terminal ? 'term' : view); }
     redraw(); connect();
     if (FINE && shown) line.focus(); // a phone would pop its keyboard over the screen
   }
@@ -3889,8 +4680,8 @@ function makeConv(body, title) {
 
   let busyIdle = 0, healAt = 0; // since when the service has had it idle while its screen says answering; the last reopen for that
   c.sync = () => { // from the list: its title and account; and where it runs
-    if (c.gem && !c.id && key) { // a new Gemini one: listed once you've said something (⋯'s 新对话: in its origin's 项目 then)
-      const n = state?.sessions.find((x) => x.gem && x.key === key);
+    if (!c.id && key && (c.gem || c.gpt && kind === 'pty')) { // the terminal view doesn't poll history for a new session's id
+      const n = state?.sessions.find((x) => (c.gem ? x.gem : x.gpt) && x.key === key);
       if (n) { c.id = session.id = n.id; markRows(); save(); if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [n.id] }).catch(() => {}); c.joins = null; } }
     }
     const s = c.id ? state?.sessions.find((x) => x.id === c.id) : null;
@@ -3928,6 +4719,24 @@ function makeConv(body, title) {
   // ⋯'s 新对话: another one beside it, in its folder: which of them first, then on its account if it's the same kind, else
   // that kind's first (a Mac's: that Mac, its folder here if it has one, Claude only)
   c.dir = () => (c.id && state?.sessions.find((x) => x.id === c.id)?.cwd) || body.dir || '';
+  async function localAgentPanel(name, text) {
+    if (!state) { toast('还在加载，稍等'); return false; }
+    if (name === 'resume') {
+      findSheet(null, c.gem ? 'gem' : 'gpt', text);
+      return true;
+    }
+    if (name !== 'usage') return false;
+    if (text) { toast('/usage 不接受参数，输入内容已保留'); return false; }
+    const accounts = (c.gem ? state.gemini : state.gpt) ?? [];
+    const s = state.sessions.find((x) => x.id === c.id), id = s?.accountId ?? body.accountId;
+    const i = id ? accounts.findIndex((a) => a.id === id) : s?.acct ?? c.acct - 1;
+    if (!accounts[i]) { toast('找不到这个对话的账号，请刷新后再试'); return false; }
+    $('#sheetIn').innerHTML = `<div class="shead"><span class="stitle">${c.gem ? 'Gemini' : 'GPT'} 账号额度</span>
+      <button class="ico" id="usageClose" aria-label="关闭">${svg(I.close)}</button></div>${agentUsageCard(accounts[i], i, c.gem)}`;
+    $('#usageClose').onclick = sheetOff;
+    $('#sheet').classList.add('on');
+    return true;
+  }
   c.fresh = (k) => {
     const s = c.id ? state?.sessions.find((x) => x.id === c.id) : null, cwd = c.dir(), mac = c.mac || s?.mac, here = cwd && cwd !== s?.macCwd;
     const title = `在「${base(cwd) || cwd}」开新对话`;
@@ -4462,7 +5271,10 @@ function toolRow(row, m) {
     : `${tools.length} 个操作 · ${[...counts].map(([k, v]) => `${k} ${v}`).join('、')}${failed ? ` · ${failed} 个失败` : ''}`;
 }
 // Codex's and agy's own commands that take words after them
-const TERMINAL_CMDS = new Set(['model', 'review', 'plan', 'goal', 'rename', 'resume', 'fork', 'compact', 'fast', 'permissions', 'side', 'btw', 'mcp', 'usage', 'rewind']);
+const TERMINAL_CMDS = new Set(['model', 'effort', 'review', 'plan', 'default', 'goal', 'rename', 'resume', 'fork', 'compact', 'fast', 'permissions', 'side', 'btw', 'mcp', 'usage', 'skills', 'clear', 'new', 'rewind']);
+const AGY_PENDING = Object.entries({ goal: '持续执行直到达成目标', schedule: '定时执行任务', browser: '使用浏览器完成任务',
+  plan: '先规划再执行', 'grill-me': '通过提问确定方案', teamwork: '分配给多个智能体', learn: '总结可复用的技能和规则', boost: '协调多个智能体处理复杂任务' })
+  .map(([name, desc]) => ({ name, desc, source: '等待 agy 确认' }));
 function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
   if (items.length === 1 && items[0].role === 'chunk' && box.$partial) return box.$partial.firstChild.appendData(items[0].text);
   // the turn's 改动 card sits last: out while the turn's new items go in, back at its end after them (a box emptied
@@ -4723,9 +5535,12 @@ function pvMin(on) {
   pv.el.classList.toggle('min', on); $('#pvSash').hidden = on;
   const b = pv.el.querySelector('[data-pv=min]'); b.title = on ? '展开预览' : '收起预览'; b.innerHTML = svg(on ? I.max : I.min);
 }
-function pvDraw() {
+function pvDraw(loaded) {
   const t = pv.on, up = pvUp(t.p), tab = pv.el.querySelector('[data-pv=tab]');
-  pv.el.querySelector('.pvTabList').innerHTML = pv.tabs.map((x, i) => `<button class="pvTab${x === t ? ' on' : ''}" role="tab" aria-selected="${x === t}" data-pvt="${i}" title="${esc(x.p)}">${svg(x.dir ? I.folder : I.file)}<span>${esc(pvName(x.p))}</span><i class="x" data-pvx="${i}" title="关闭">${svg(I.close, 2)}</i></button>`).join('');
+  // Keep the tab buttons under the mouse when a load finishes between pointer down and up.
+  const tabs = pv.el.querySelector('.pvTabList');
+  if (loaded) tabs.querySelector('.on > svg').outerHTML = svg(t.dir ? I.folder : I.file);
+  else tabs.innerHTML = pv.tabs.map((x, i) => `<button class="pvTab${x === t ? ' on' : ''}" role="tab" aria-selected="${x === t}" data-pvt="${i}" title="${esc(x.p)}">${svg(x.dir ? I.folder : I.file)}<span>${esc(pvName(x.p))}</span><i class="x" data-pvx="${i}" title="关闭">${svg(I.close, 2)}</i></button>`).join('');
   const at = pv.el.querySelector('.pvPath'); at.textContent = t.p; at.title = t.p;
   pv.el.querySelector('[data-pv=up]').hidden = !up || up === t.p;
   tab.hidden = !t.q; if (t.q) tab.href = t.q;
@@ -4754,7 +5569,7 @@ async function pvLoad(t) {
   if (t.dir) {
     body.innerHTML = dirRows(r) || '<div class="pvWait">这个文件夹是空的</div>';
     if (r.files.some((f) => OFFICE.test(f))) fetch('/api/peek?' + new URLSearchParams({ path: r.path, warm: 1 })).catch(() => {}); // its Office files' PDFs made meanwhile
-    if (pv.on === t) pvDraw();
+    if (pv.on === t) pvDraw(true);
     return;
   }
   const q = `/api/peek/${encodeURIComponent(name)}?` + new URLSearchParams({ path: p }); // its name in the address: the PDF viewer's title
@@ -4762,7 +5577,7 @@ async function pvLoad(t) {
   const w = await fetch(q + '&warm=1').then(async (x) => { const t = await x.text(); let j = null; try { j = JSON.parse(t); } catch {} return { ok: x.ok, j, t }; }, () => null);
   if (gen !== t.gen) return;
   if (!w || !w.ok) { body.innerHTML = `<div class="pvWait">${esc(!w ? '连不上网页服务' : w.j ? '预览要等网页服务重启后才能用' : w.t || '打不开这个文件')}</div>`; return; }
-  t.q = q; if (pv.on === t) pvDraw();
+  t.q = q; if (pv.on === t) pvDraw(true);
   const app = /\.pptx?$/i.test(p) ? 'PowerPoint' : /\.xlsx?$/i.test(p) ? 'Excel' : 'Word', type = w.j?.type ?? '';
   // a phone shows a PDF in a frame as its first page only: there it's opened in a tab of its own
   if (!FINE && type === 'application/pdf') { body.innerHTML = `<div class="pvWait"><a href="${q}" target="_blank" rel="noopener">打开${OFFICE.test(p) ? '（先转成 PDF，第一次要几秒）' : ''}</a></div>`; return; }
@@ -4793,7 +5608,7 @@ async function pvText(t, q, gen) {
   Object.assign(t, { text: textOf(b), cut: b.byteLength >= 2 << 20, md: ext === 'md' || ext === 'markdown', src: false, lang: lang && window.hljs?.getLanguage(lang) ? lang : null });
   t.wrap = !t.lang || t.md;
   pvTextDraw(t);
-  if (pv.on === t) pvDraw();
+  if (pv.on === t) pvDraw(true);
 }
 function pvTextDraw(t) {
   if (t.md && !t.src) { t.body.innerHTML = `<div class="hm pvMd">${md(t.text)}</div>`; return; }

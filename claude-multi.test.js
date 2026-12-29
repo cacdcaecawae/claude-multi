@@ -845,6 +845,9 @@ if (SESSION0) {
   thread.run('t2', null, work, '归档了的', null, null, '说过', 2000, 900, null, null, 1, 0, 'cli');
   thread.run('t3', null, work, '帮手', null, null, '说过', 2500, 950, null, null, 0, 0, j({ subagent: {} }));
   thread.run('t4', null, work, '还没说话', null, null, null, 2600, 960, null, null, 0, 0, 'cli');                  // no first message yet
+  thread.run('g1', null, work, '', null, '整理测试目标', '', 2000, 900, null, null, 0, 0, 'vscode');
+  assert.equal(listGpt({ gpt: [{ home }] }).find((s) => s.id === 'g1')?.title, '整理测试目标');
+  st.exec("delete from threads where id='g1'");
   st.close();
   const h = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
   h.exec('create table thread_items (thread_id text, turn_id text, rollout_ordinal integer, item_type text, item_json text, created_at_ms integer, completed_at_ms integer)');
@@ -860,7 +863,15 @@ if (SESSION0) {
   item(8, 'userMessage', { content: [{ type: 'text', text: '再加个测试' }] }, 2000);
   item(9, 'agentMessage', { text: '写好了', phase: 'final_answer' }, 2001, null); // still being written
   h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?)').run('t1', 'u2', 8, null, 'inProgress', null);
-  const { agentSavedThrough } = require('./claude-multi');
+  const { agentSavedThrough, gptForkTurn } = require('./claude-multi');
+  assert.throws(() => gptForkTurn(home, 'empty'), /第一轮/);
+  // In Plan mode the entire answer may be a plan, with no agentMessage.
+  h.exec("insert into thread_turns values ('planned','p1',1,3,'completed',500)");
+  h.prepare("insert into thread_items values ('planned','p1',2,'plan',?,1000,null)").run(j({ type: 'plan', text: '# 计划' }));
+  assert.throws(() => gptForkTurn(home, 'planned'), /第一轮/);
+  h.exec("update thread_items set completed_at_ms=1500 where thread_id='planned'");
+  assert.equal(gptForkTurn(home, 'planned'), 'p1');
+  assert.equal(gptForkTurn(home, 't1'), 'u1'); // the latest user message and partial reply stay in the original
   assert.equal(agentSavedThrough(home, 't1', 0, 'u1', 1), 8);
   assert.equal(agentSavedThrough(home, 't1', 0, 'u2', 2), 0); // u1 saved, u2 not fully written
   assert.equal(agentSavedThrough(home, 't1', 8, 'u1', 1), 0);
@@ -875,16 +886,20 @@ if (SESSION0) {
   assert.deepEqual(gptHistory(home, 't1', { from: 9, live: true }).items, []);                // still being written: nothing yet
   h.prepare('update thread_items set completed_at_ms = 2002 where rollout_ordinal = 9').run();
   h.prepare("update thread_turns set status = 'interrupted', rollout_end_ordinal = 10, duration_ms = 3000 where rollout_ordinal = 8").run();
+  assert.equal(gptForkTurn(home, 't1'), 'u1');
   r = gptHistory(home, 't1', { from: 9, live: true });
   assert.equal(r.items.at(-1).status, 'interrupted');
   h.prepare("update thread_turns set status = 'completed' where rollout_ordinal = 8").run();
+  assert.equal(gptForkTurn(home, 't1'), 'u2');
   assert.deepEqual([roles(r), r.end], [['claude:写好了', 'done:3000'], 11]);
   r = gptHistory(home, 't1', { keep: 3 });                                        // the newest, back to a message of yours
   assert.deepEqual([roles(r), r.start], [['user:再加个测试', 'claude:写好了', 'done:3000'], 8]);
   r = gptHistory(home, 't1', { end: 8 });                                         // and what's before it, to its beginning
   assert.deepEqual([r.items.length, r.items.at(-1).role, r.start], [6, 'done', 0]);
+  item(11, 'plan', { text: '先补测试' }, 2300);
+  assert.deepEqual(roles(gptHistory(home, 't1', { from: 11 })), ['claude:先补测试']);
   // what the 管家 and the phones read of it: your last words (who set its turn going), its last reply, its turn's state
-  const { gptLast, gptTurn, gistText } = require('./claude-multi');
+  const { gptLast, gptTurn, gptQuestions, dismissQuestion, gistText } = require('./claude-multi');
   h.exec('alter table thread_turns add column started_at integer'); // when each began, in seconds (Codex's column)
   assert.deepEqual([gptLast(home, 't1', 'userMessage'), gptLast(home, 't1', 'agentMessage'), gptTurn(home, 't1')?.status, gptTurn(home, 'none')], ['再加个测试', '写好了', 'completed', null]);
   // a question of its own, and it sleeping till you answer (its record's last call): ask, its id. At work after it, or
@@ -901,6 +916,74 @@ if (SESSION0) {
   assert.equal(after(call('sleep')), null);
   h.prepare("update thread_turns set status = 'completed' where rollout_ordinal = 12").run(); item(15, 'agentMessage', { id: 'call_q2', questions: [{ title: '?' }] }, 3003);
   assert.equal(after(call('sleep')), null); // its turn over
+  const questionIds = () => gptQuestions(home, 't1').map((q) => q.id);
+  // item() uses u2 for all later rows. A question from any other turn must not be restored.
+  assert.deepEqual(questionIds(), []);
+  const questionItem = (n, type, data) => h.prepare('insert into thread_items values (?, ?, ?, ?, ?, ?, ?)').run('t1', 'u3', n, type, j(data), 4000, 4001);
+  const ask = (id) => ({ id, delivery: 'async', questions: [{ title: '选哪个？', options: ['A', 'B', 'C'] }] });
+  questionItem(16, 'agentMessage', ask('answered'));
+  questionItem(17, 'userMessage', { content: [{ type: 'text', text: 'A' }] });
+  questionItem(18, 'agentMessage', ask('first'));
+  questionItem(19, 'agentMessage', ask('second'));
+  questionItem(20, 'agentMessage', { text: '已发出选项。' });
+  h.prepare("update thread_turns set rollout_end_ordinal = 21 where turn_id = 'u3'").run();
+  assert.equal(gptForkTurn(home, 't1'), 'u2'); // a completed turn still has questions after the last user input
+  assert.deepEqual(questionIds(), ['first', 'second']);
+  h.prepare("update thread_turns set status = 'interrupted' where turn_id='u3'").run();
+  assert.deepEqual(questionIds(), []);
+  h.prepare("update thread_turns set status = 'completed' where turn_id='u3'").run();
+  dismissQuestion('t1', 'first');
+  assert.deepEqual(questionIds(), ['second']);
+  assert.equal(gptForkTurn(home, 't1'), 'u2');
+  dismissQuestion('t1', 'second');
+  assert.deepEqual(questionIds(), []);
+  assert.equal(gptForkTurn(home, 't1'), 'u3'); // nothing left to answer: the reply can be copied
+  questionItem(21, 'userMessage', { content: [{ type: 'text', text: 'B' }] });
+  questionItem(22, 'agentMessage', { text: '正在核对', phase: 'commentary' });
+  h.prepare("update thread_turns set rollout_end_ordinal = 24 where turn_id = 'u3'").run();
+  assert.equal(gptForkTurn(home, 't1'), 'u2');
+  questionItem(23, 'agentMessage', { text: '完成' });
+  assert.equal(gptForkTurn(home, 't1'), 'u3');
+  {
+    const id = 'stack', get = () => gptQuestions(home, id).map((q) => q.id);
+    const restart = () => JSON.parse(require('child_process').execFileSync(process.execPath, ['-e',
+      `const { gptQuestions } = require(${j(path.join(__dirname, 'claude-multi.js'))});
+       console.log(JSON.stringify(gptQuestions(${j(home)}, ${j(id)}).map(q => q.id)))`], { encoding: 'utf8' }));
+    const begin = (t, o, status = 'completed') => h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?, ?)').run(id, t, o, o + 9, status, 100, o);
+    const push = (t, o, q) => h.prepare('insert into thread_items values (?, ?, ?, ?, ?, ?, ?)').run(
+      id, t, o, q ? 'agentMessage' : 'userMessage', j(q || { content: [{ type: 'text', text: 'A' }] }), o, o);
+    begin('ask', 0); push('ask', 1);
+    push('ask', 2, { ...ask('bad'), questions: [{ title: '' }] });
+    push('ask', 3, ask('one')); push('ask', 4, ask('two')); push('ask', 5, ask('three'));
+    push('ask', 6, ask('two')); // a duplicate event is still one card
+    assert.deepEqual(get(), ['one', 'two', 'three']);
+    push('ask', 7); // turn/steer answers one, leaving two and three
+    assert.deepEqual(get(), ['two', 'three']);
+    dismissQuestion(id, 'two');
+    assert.deepEqual(restart(), ['three']);
+    push('ask', 8, ask('four')); push('ask', 9, ask('five'));
+    begin('reply', 10); push('reply', 11); // a normal turn/start answers three
+    assert.deepEqual(restart(), ['four', 'five']);
+    dismissQuestion(id, 'four');
+    assert.deepEqual(get(), ['five']);
+    begin('stopped', 20, 'interrupted'); push('stopped', 21); push('stopped', 22, ask('cancelled'));
+    assert.deepEqual(restart(), []); // every group handled, no revival from the cancelled answer turn
+    begin('next', 30); push('next', 31); push('next', 32, ask('old')); push('next', 33, ask('waiting'));
+    push('next', 34, ask('queued'));
+    begin('failed', 40, 'failed'); push('failed', 41);
+    assert.deepEqual(get(), ['waiting', 'queued']); // accepted prompt, then a model failure
+    begin('auto', 50); push('auto', 51, { text: '自主继续' });
+    assert.deepEqual(get(), []);
+    push('auto', 52); // steering an autonomous turn must not revive the old queue
+    assert.deepEqual(get(), []);
+    begin('legacy', 60); push('legacy', 61);
+    for (let i = 0; i < 4; i++) push('legacy', 62 + i, ask('legacy' + i));
+    const skips = path.join(TEST_HOME, '.claude-multi', 'web-question-skips.json');
+    fs.writeFileSync(skips, j({ ...JSON.parse(fs.readFileSync(skips, 'utf8')), [id]: 'legacy1' }));
+    assert.deepEqual(get(), ['legacy2', 'legacy3']);
+    dismissQuestion(id, 'legacy2');
+    assert.deepEqual(get(), ['legacy3']);
+  }
   h.prepare('delete from thread_items where rollout_ordinal >= 12').run(); h.prepare('delete from thread_turns where rollout_ordinal = 12').run();
   assert.equal(gistText('好的。\n\n已经改好了 `a.js`，测试都过了。\n\n```js\nx\n```'), '好的。 已经改好了 a.js，测试都过了。');
   h.close();
@@ -972,6 +1055,53 @@ if (SESSION0) {
   assert.deepEqual([listing(), ...[pa, pb].map((p) => JSON.parse(fs.readFileSync(path.join(marks, `${p}.json`), 'utf8')).id)], [[['t5', pb], ['t1', keep.pid]], null, 't5']);
   two.forEach((p) => p.kill()); fs.rmSync(locks, { recursive: true });
   keep.kill();
+  // Codex forks share the history before a fixed ordinal. Neither table contains copies of those rows.
+  const forkDb = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  const forkRow = forkDb.prepare("insert into threads select ?, ?, cwd, '', null, preview, '', updated_at_ms+1, created_at_ms, model, reasoning_effort, 0, 0, 'cli' from threads where id='t1'");
+  const makeFork = (id, parent, end) => {
+    const file = path.join(home, id + '.jsonl');
+    fs.writeFileSync(file, j({ type: 'session_meta', payload: { id, history_base: { thread_id: parent, end_ordinal_exclusive: end } } }) + '\n');
+    forkRow.run(id, long(file));
+  };
+  makeFork('fork', 't1', 8);
+  assert.deepEqual(listing().map(([id]) => id), ['t5', 'fork', 't1']);
+  const inherited = gptHistory(home, 't1', { end: 8 });
+  assert.deepEqual(gptHistory(home, 'fork'), inherited);
+  const copied = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  const addForkItem = copied.prepare("insert into thread_items values ('fork', 'f1', ?, 'userMessage', ?, 4000, 4000)");
+  addForkItem.run(14, j({ content: [{ type: 'text', text: '只在副本中' }] }));
+  const page = gptHistory(home, 'fork', { keep: 1 });
+  assert.deepEqual([page.start, page.end, roles(page)], [14, 15, ['user:只在副本中']]);
+  assert.deepEqual(gptHistory(home, 'fork', { end: page.start }), inherited);
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 7 })), ['done:61000', 'user:只在副本中']);
+  makeFork('nested', 'fork', 15);
+  assert.equal(gptForkTurn(home, 'nested'), 'u1'); // the parent's later completed replies are outside the copy
+  addForkItem.run(15, j({ content: [{ type: 'text', text: '下一条不继承' }] }));
+  assert.deepEqual(roles(gptHistory(home, 'nested')), [...roles(inherited), 'user:只在副本中']);
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 15 })), ['user:下一条不继承']);
+  // Codex can store the review by itself, or echo it in either order. Poll between the two writes.
+  const review = copied.prepare("insert into thread_items values ('fork', ?, ?, ?, ?, 4100, 4100)");
+  review.run('u1', 16, 'exitedReviewMode', j({ review: '修好了' })); // same turn id and text as the parent
+  review.run('f2', 17, 'exitedReviewMode', j({ review: '只有结论' }));
+  review.run('f3', 18, 'exitedReviewMode', j({ review: '审查结果' }));
+  const reviews = gptHistory(home, 'fork', { from: 16 });
+  assert.deepEqual(roles(reviews), ['claude:修好了', 'claude:只有结论', 'claude:审查结果']);
+  review.run('f3', 19, 'agentMessage', j({ text: '审查结果\n' }));
+  assert.deepEqual(gptHistory(home, 'fork', { from: reviews.end, live: true }), { items: [], start: 0, end: 20 });
+  review.run('f4', 20, 'agentMessage', j({ text: '审查结果' }));
+  review.run('f4', 21, 'exitedReviewMode', j({ review: '审查结果' }));
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 16 })), [...roles(reviews), 'claude:审查结果']);
+  // The 1000-row SQL limit splits a pair. Neither page may swallow the earlier result.
+  copied.exec('begin');
+  for (let i = 22; i < 1021; i++) addForkItem.run(i, j({ content: [{ type: 'text', text: '后续' }] }));
+  copied.exec('commit');
+  const newer = gptHistory(home, 'fork', { keep: 1000 }), older = gptHistory(home, 'fork', { end: newer.start });
+  assert.deepEqual([newer.items.length, newer.start, newer.end], [999, 21, 1021]);
+  assert.deepEqual(roles(older).slice(-4), [...roles(reviews), 'claude:审查结果']);
+  makeFork('loop', 'loop', 8);
+  assert.deepEqual(gptHistory(home, 'loop').items, []);
+  copied.close();
+  forkDb.close();
   fs.rmSync(root2, { recursive: true, force: true });
   // Codex on a question of its own (a new account's first start: its plugins' hooks to trust), not at its input box: the
   // 管家 is told its first line instead of typing into it; at the input box, or still starting, nothing to tell
@@ -1802,6 +1932,11 @@ if (SESSION0) {
     const move = vm.runInNewContext(part(js, '  const gemBlank = ', '  // Restart the displaced') + ';gemMove;', ctx);
     await move(old);
     assert.ok(!blank.gone); // no idle timeout on an unused chat
+    live.copied = true; live.gem.id = null;
+    await assert.rejects(move(next, true), /Gemini 副本/);
+    live.gem.id = 'active'; live.discarded = true;
+    await assert.rejects(move(next, true), /Gemini 副本/);
+    delete live.discarded; delete live.copied;
     await assert.rejects(move(next), /busy 2/);
     await assert.rejects(move(null), /在运行/); // command-line requests cannot close active sessions
     assert.ok(!blank.gone);
@@ -1860,16 +1995,56 @@ if (SESSION0) {
     assert.equal(asked, 3);
   }
 
+  // agy has a shared MCP file. Only its CLI changes the server named in the confirmed snapshot.
+  {
+    const dir = path.join(TEST_HOME, 'agy-mcp'), file = path.join(dir, 'config', 'mcp_config.json'), sent = [];
+    const config = { mcpServers: { tool: { command: 'secret', env: { KEY: 'secret' } }, '--help': { serverUrl: 'secret' } } };
+    const agyMcp = vm.runInNewContext('let agyMcpBusy = false;\n' + fn(js, 'agyMcp') + ';agyMcp;', {
+      fs, path, require, GEMINI_HOME: dir, HOME: TEST_HOME,
+      execA: async (program, args) => {
+        sent.push([program, ...args]);
+        config.mcpServers.tool.disabled = true;
+        fs.writeFileSync(file, JSON.stringify(config));
+        return { status: 0 };
+      }
+    });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(config));
+    const result = await agyMcp('agy', { act: 'list' });
+    assert.doesNotMatch(JSON.stringify(result), /secret|--help/);
+    const change = { act: 'disable', name: 'tool', version: result.servers[0].version };
+    await assert.rejects(agyMcp('agy', { ...change, name: '--help' }), /已变化/);
+    await assert.rejects(agyMcp('agy', { ...change, version: 'stale' }), /已变化/);
+    assert.equal((await agyMcp('agy', change)).servers[0].status, 'disabled');
+    assert.deepEqual(sent, [['agy', 'mcp', 'disable', 'tool']]);
+    assert.equal(config.mcpServers.tool.env.KEY, 'secret');
+  }
+
+  // A muted note: the tickets read it; the island's inbox, the pages and the phones don't.
+  {
+    const dir = fs.mkdtempSync(path.join(TEST_HOME, 'mute-')), NOTES = path.join(dir, 'notes.jsonl'), INBOX = path.join(dir, 'inbox');
+    const own = require('./claude-multi'), ctx = { fs, path, process, Date, NOTES, INBOX, islandOff: () => false, island() {}, writeWhole: own.writeWhole,
+      slice: (fd, at, n) => { const b = Buffer.alloc(n); return b.toString('utf8', 0, fs.readSync(fd, b, 0, n, at)); } };
+    const { dropNote, readNotes } = vm.runInNewContext('let noteSeq = 0;' + fn(js, 'dropNote') + '\n' + fn(js, 'readNotes') + ';({ dropNote, readNotes })', ctx);
+    for (const n of [{ msg: 'a' }, { msg: 'b', mute: true }, { msg: 'c' }]) dropNote(n);
+    assert.equal(readNotes().map((n) => n.msg).join(), 'c,a');
+    assert.equal(readNotes(1).map((n) => n.msg).join(), 'c');
+    assert.equal(fs.readdirSync(INBOX).length, 2);
+    assert.equal(own.allNotes(NOTES).map((n) => n.msg).join(), 'a,b,c');
+  }
+
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
   for (const gem of [true, false]) {
     const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
-    let fail = false, closed = false, account = g.id;
-    const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: () => proc }),
+    let clock = Date.now(), fail = false, closed = false, account = g.id, pending;
+    const launches = [];
+    const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: (_, args) => { launches.push(args); return proc; } }),
       terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
       gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
-      setTimeout, saveRun() {}, gptUnmark() {},
-      connectAgent: (_, { emit }) => ({ title: 'first prompt', emit, state: () => ({ id: fail ? null : 'id' }),
+      setTimeout, saveRun() {}, gptUnmark() {}, Date: { now: () => clock },
+      dismissQuestion() {},
+      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, preferences: () => ({ model: 'chosen' }), state: () => ({ id: fail ? null : 'id', busy: true, ask: pending }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
     };
@@ -1887,21 +2062,284 @@ if (SESSION0) {
     assert.deepEqual(notes.map((n) => n.kind), ['done', 'ask']);
     assert.equal(notes[1].agent, true);
     assert.match(notes[0].msg, /quota exceeded/);
-    if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
-    let held = false;
-    t.agent.close = () => { proc.emit('exit', 0); return t.agent.exited; };
-    const terminal = () => { assert.ok(t.gone && held); return { key: 'new', kind: 'pty' }; };
-    const post = vm.runInNewContext(api('agent', 'input'), { terms: ctx.terms, doing: new Map(), startGem: terminal, startGpt: terminal,
-      hold: () => { held = true; return () => { held = false; }; }, movedTo() {} });
-    assert.equal((await post(null, { op: 'terminal', key: t.key, id: 'id' })).key, 'new');
-    assert.ok(!held && t.gone);
+    if (gem) {
+      assert.match(notes[0].msg, /换个 Gemini 账号/);
+      done({ continuing: true, status: 'completed' });
+      t.agent.emit({ busy: false, items: [], queue: [], queueError: '2 条排队消息未发送：权限切换失败' });
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['done']);
+      assert.match(notes[2].msg, /2 条排队消息未发送：权限切换失败/);
+      assert.ok(notes[2].failed);
+      assert.match(require('./claude-multi').pushText(notes[2]).body, /排队消息未发送/);
+      t.agent.emit({ busy: true, items: [], queueError: '1 条排队消息未发送：权限切换失败' });
+      assert.equal(notes.length, 3);
+      done({ status: 'completed' });
+      assert.equal(notes.length, 4);
+      assert.match(notes.at(-1).msg, /1 条排队消息未发送/);
+    } else {
+      pending = { key: 'question', async: true };
+      t.agent.emit({ busy: true, ask: pending, items: [] });
+      const finish = (patch) => t.agent.emit({ busy: false, ask: { key: pending.key }, items: [{ role: 'done', status: 'completed', ...patch }] });
+      finish({ continuing: true });
+      finish({ stopped: true });
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['ask']);
+      finish();
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['ask', 'done']);
+      assert.match(notes[3].msg, /任务完成/);
+      assert.equal(notes[3].id, 'id');
+      const { notesInto, pushText } = require('./claude-multi');
+      assert.match(pushText(notes[2]).title, /新问题/);
+      const ticket = { id: 12, conv: 'id', ev: [] };
+      assert.deepEqual(notesInto([ticket], notes.slice(2).map((n) => ({ ...n, at: 19 })), () => 'ok'), [12]);
+      assert.deepEqual(ticket.ev.map((e) => e.k), ['stop']);
+      pending = { key: 'restored', async: true };
+      finish({ stopped: true });
+      assert.equal(notes.length, 4);
+      // One notice a question, however many approvals come in between. Asleep on it: its ticket learns at once, and you
+      // only if you heard of the question a while ago.
+      const show = (card, waiting) => { pending = card; t.agent.emit({ busy: true, waiting, ask: { key: card.key }, items: [] }); };
+      const since = () => notes.splice(4).map((n) => [n.msg, !!n.async, !!n.mute]);
+      const asked = { key: 'optional', async: true };
+      show(asked); show({ key: 'allow 1' }); show(asked); show({ key: 'allow 2' }); show(asked);
+      assert.deepEqual(since().map(([msg]) => msg), ['有新问题，可以稍后回答', '需要你确认一下', '需要你确认一下']);
+      show(asked, true); show(asked); show(asked, true);
+      const slept = notes.slice(4), held = { id: 13, conv: 'id', ev: [] };
+      assert.deepEqual(since(), [['在等你回答它的问题', false, true]]);
+      assert.deepEqual(notesInto([held], slept.map((n) => ({ ...n, at: 20 })), () => ''), [13]);
+      assert.deepEqual(held.ev.map((e) => e.k), ['held']);
+      const later = { key: 'later', async: true };
+      show(later); clock += 61000; show(later, true);
+      assert.deepEqual(since(), [['有新问题，可以稍后回答', true, false], ['在等你回答它的问题', false, false]]);
+      const covered = { key: 'covered', async: true }; // first seen once the approval over it is gone, GPT asleep by then
+      show(covered, true); show(covered);
+      assert.deepEqual(since(), [['在等你回答它的问题', false, false]]);
+      pending = null;
+    }
+    const post = vm.runInNewContext(api('agent', 'input'), ctx);
+    await assert.rejects(post(null, { op: 'terminal', key: t.key, id: 'id' }), /刷新/);
+    const open = vm.runInNewContext(api('open', 'switch'), Object.assign(ctx, {
+      gptForkTurn: (_, id) => { assert.equal(id, 'id'); return 'finished'; }, gemFork: require('./claude-multi').gemFork,
+      accountById: (_, id) => { assert.equal(id, g.id); return g; }, gptAccounts: () => [g], gptTrust() {},
+      geminiAccounts: () => [g], agyCmd: () => agy, gemMoveQ: Promise.resolve(),
+      startAgent: (owner, cwd, resume, cli, fallback, fork, branchKey) => {
+        assert.equal(owner, g); assert.equal(cwd, t.cwd); assert.equal(resume, null); assert.equal(!!cli, gem);
+        assert.equal(fallback, null); assert.equal(branchKey, t.key);
+        if (fork) assert.equal(fork.lastTurnId, gem ? undefined : 'finished');
+        if (fork) assert.equal(fork.prefs.model, 'chosen');
+        return { key: 'new', kind: 'agent', pid: 43, agent: { state: () => ({ id: fork ? 'copy' : 'blank' }) } };
+      },
+      sqliteReady: () => true, gptNotifyArgs: () => [], pty: { spawn(_, args, o) {
+        assert.equal(o.cwd, t.cwd); launches.push(args); return { pid: 42, onData() {}, onExit() {} };
+      } },
+      startGpt: vm.runInNewContext(fn(js, 'startGpt', '  ') + ';startGpt;', ctx)
+    }));
+    const fork = (id, mode) => open(null, { gpt: true, fork: { key: t.key, id, mode, args: ['--ignored'] }, accountId: 'wrong', dir: 'wrong' });
+    const origin = { key: t.key, id: 'id' };
+    const cmd = (opts) => open(null, { ...opts, chat: true, gem, gpt: !gem, accountId: 'wrong', dir: 'wrong' });
+    assert.equal((await cmd({ branch: origin })).id, 'blank');
+    await assert.rejects(cmd({ branch: { ...origin, id: 'other' } }), /变化/);
+    t.switching = true;
+    await assert.rejects(cmd({ branch: origin }), /变化/);
+    t.switching = false;
+    if (gem) {
+      t.agent.snapshot = () => ({ items: [{ role: 'user', text: '开始' }, { role: 'chunk', text: '还没好' }], busy: true, queue: [] });
+      await assert.rejects(cmd({ fork: origin }), /完成一次回复/);
+      t.agent.snapshot = () => ({ items: [{ role: 'claude', text: '好了' }, { role: 'done', status: 'completed', text: '900' }], queue: [] });
+      t.agent.canFork = true;
+      t.resumed = false;
+      await assert.rejects(cmd({ fork: origin }), /没有可以复制/);
+      t.resumed = true;
+      await assert.rejects(open(null, { gem, fork: origin }), /变化/);
+      account = 'different';
+      await assert.rejects(cmd({ fork: origin }), /账号/);
+      account = g.id;
+    }
+    assert.equal((await cmd({ fork: origin })).id, 'copy');
+    await assert.rejects(fork('wrong'), /复制/);
+    if (gem) {
+      await assert.rejects(fork('id'), /复制/);
+      t.agent.restartGem(true); t.agent.restartGem(false);
+      assert.deepEqual(launches.map((args) => args.join(' ')), ['acp', 'acp --dangerously-skip-permissions', 'acp']);
+      t.switching = true; assert.throws(() => t.agent.restartGem(true), /切换/); t.switching = false;
+    } else {
+      t.agent.terminalFork = (mode) => {
+        if (mode !== 'ask') throw new Error('权限已变化');
+        return { id: 'id', args: ['fork', 'id', '-a', 'on-request', '-c', 'default_permissions=":read-only"'] };
+      };
+      await assert.rejects(fork('id', 'full'), /权限/);
+      const opened = await fork('id', 'ask'), copy = ctx.terms.get(opened.key);
+      assert.equal(opened.terminal, true);
+      assert.equal(copy.gpt.fork, 'id');
+      assert.equal(copy.gpt.id, null);
+      assert.equal(launches.at(-1).join(' '), 'fork id -a on-request -c default_permissions=":read-only"');
+      assert.equal(t.gpt.id, 'id');
+    }
+    assert.ok(!closed && !t.gone);
     fail = true;
     const fallback = () => { assert.ok(closed); return { kind: 'pty' }; };
     assert.equal((await start(g, 'work', 'id', agy, fallback)).kind, 'pty');
+    await assert.rejects(start(g, 'work', null, agy, null), /unsupported/);
     if (gem) {
       account = 'different';
       await assert.rejects(start(g, 'work', 'id', agy, fallback), /unsupported/);
     }
+  }
+
+  // The ACP copy has its own prefix on disk, no history replay. Join it while its permission reset is pending.
+  {
+    const { PassThrough } = require('stream'), { connectAgent } = require('./agent');
+    const proc = Object.assign(new (require('events').EventEmitter)(), { pid: 83, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] };
+    const notes = [], requests = [], owner = { id: 'acct' };
+    const source = { gem: { id: 'root' }, agent: { sent: 1, canFork: true, preferences: () => ({}), snapshot: () => ({ queue: [], items: [
+      { role: 'user', text: '继承记录' }, { role: 'claude', text: '答复' }, { role: 'done', status: 'completed', text: '900' }] }) }, accountId: owner.id, cwd: TEST_HOME };
+    const terms = new Map([['parent', source]]);
+    let approve;
+    proc.stdin.on('data', (d) => {
+      const { id, method, params } = JSON.parse(d);
+      requests.push([method, params.sessionId]);
+      const reply = (result) => process.nextTick(() => proc.stdout.write(JSON.stringify({ id, result }) + '\n'));
+      if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } });
+      if (method === 'session/fork') reply({ sessionId: 'copy', configOptions: [{ ...mode, currentValue: 'accept-edits' }] });
+      if (method === 'session/set_config_option') approve = () => reply({ configOptions: [mode] });
+      if (method === 'session/prompt') reply({ stopReason: 'end_turn' });
+    });
+    proc.stdin.once('finish', () => proc.emit('exit', 0));
+    const ctx = vm.createContext({ terms, path, connectAgent, gemFork: require('./claude-multi').gemFork, ptys: 0, process: { env: {} }, setTimeout, doing: new Map(), gemPc: new Map(),
+      gemMoveQ: Promise.resolve(), gemLive: () => [...terms.values()], gemSessions: () => [], agyCmd: () => 'agy',
+      load: () => ({ geminiOn: owner.id }), accountById: () => owner, geminiAccounts: () => [owner],
+      require: () => ({ spawn: (_, args) => { assert.equal(args.join(' '), 'acp'); return proc; } }),
+      dismissQuestion() {}, saveTerms() {}, saveRun() {}, unDoze() {}, logSession() {}, send() {}, listGemini: () => [],
+      gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gemSum: () => ({ first: '继承记录' }),
+      gemHistory: (id) => { assert.equal(id, 'copy'); return { end: 1, items: [{ role: 'user', text: '继承记录' }] }; } });
+    vm.runInContext([part(js, '  const GEM_QUOTA = /', '\n  const gemFrom'), fn(js, 'startAgent', '  '), fn(js, 'agentSessions', '  ')].join('\n'), ctx);
+    const open = vm.runInContext(api('open', 'switch'), ctx), post = vm.runInContext(api('agent', 'input'), ctx);
+    const history = vm.runInContext('({' + part(js, "    'GET /api/history':", "    'POST /api/read':") + "})['GET /api/history']", ctx);
+    const boot = open(null, { chat: true, gem: true, fork: { key: 'parent', id: 'root' } });
+    await new Promise(setImmediate);
+    const copy = [...terms.values()][1];
+    assert.equal(copy.gem.id, 'copy');
+    assert.ok(copy.resumed && copy.copied);
+    const joined = open(null, { gem: true, id: 'copy' });
+    approve();
+    const { key, id, kind } = await boot;
+    assert.equal(kind, 'agent'); assert.equal((await joined).key, key);
+    const prefix = history(new URLSearchParams({ key, id: 'root' }));
+    assert.equal(prefix.id, 'copy'); assert.equal(prefix.items[0].text, '继承记录');
+    const listing = () => { const list = []; ctx.agentSessions(list, [copy]); return list[0]; };
+    assert.equal(listing().title, '继承记录 · 副本');
+    await post(null, { key, id, op: 'send', text: '另问一句' });
+    await new Promise(setImmediate);
+    assert.equal(copy.agent.snapshot().items[0].text, '另问一句');
+    assert.equal(listing().title, '另问一句 · 副本');
+    assert.deepEqual([notes[0].id, notes[0].title], ['copy', listing().title]);
+    assert.deepEqual(requests.slice(1), [['session/fork', 'root'], ['session/set_config_option', 'copy'], ['session/prompt', 'copy']]);
+    await copy.agent.close();
+
+    // An unsent text copy has no agy history for listGemini to find after a restart.
+    let saved, prompt;
+    Object.assign(ctx, { gemHistory: () => ({ end: 0 }), gemSum: () => null, sessions: () => [], WEB_RUN: 'running',
+      gemLive: () => [...terms.values()].filter((t) => !t.gone), writeWhole: (_, data) => { saved = JSON.parse(data); },
+      termPid: () => 0, sqliteReady: () => true, sameDir: (a, b) => a === b, BUTLER: 'butler', gemTrust() {}, gemMove: async () => [],
+      gemPcScan: async () => {}, require: () => ({ spawn() {
+        const p = Object.assign(new (require('events').EventEmitter)(), { pid: 84, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+        p.stdin.once('finish', () => p.emit('exit', 0));
+        p.stdin.on('data', (b) => {
+          const { method, id, params } = JSON.parse(b);
+          const reply = (result) => process.nextTick(() => p.stdout.write(JSON.stringify({ id, result }) + '\n'));
+          if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+          else if (method === 'session/new' || method === 'session/resume') {
+            assert.equal(params.sessionId, method === 'session/new' ? undefined : 'text');
+            reply({ sessionId: 'text', configOptions: [mode, { id: 'model', type: 'select', currentValue: 'base', options: [{ value: 'base' }, { value: 'picked' }] }] });
+          } else if (method === 'session/set_config_option') {
+            assert.equal(params.configId, 'model'); assert.equal(params.value, 'picked');
+            reply({ configOptions: [mode, { id: 'model', type: 'select', currentValue: params.value, options: [{ value: 'picked' }] }] });
+          } else { assert.equal(method, 'session/prompt'); prompt = params.prompt[0].text; reply({ stopReason: 'end_turn' }); }
+        });
+        return p;
+      } }) });
+    vm.runInContext([part(js, 'const gemContext =', '\nfunction gemSaid'), fn(js, 'gemTextFork'), fn(js, 'startGem', '  '),
+      'let ranHere = null;', fn(js, 'saveRun', '  ')].join('\n'), ctx);
+    source.agent.canFork = false;
+    const added = await open(null, { chat: true, gem: true, fork: { key: 'parent', id: 'root' } });
+    assert.equal(added.id, 'text'); assert.equal(prompt, undefined);
+    const fresh = terms.get(added.key).agent;
+    await fresh.configure({ field: 'model', value: 'picked', rev: fresh.snapshot().settings.rev });
+    const seed = saved.find((s) => s.gemCopy === added.id);
+    assert.equal(seed.rows[0][1], '继承记录');
+    assert.equal(seed.prefs.model, 'picked');
+    await terms.get(added.key).agent.close();
+    terms.clear();
+    ctx.reg = ctx.load(); ctx.ranBefore = [seed]; ctx.log = () => {};
+    const wake = vm.runInContext('(async () => {' + part(js, '    const on = reg.geminiOn, gems =', '    const open = readTickets().some') + '})', ctx);
+    await wake();
+    const restored = [...terms.values()][0];
+    assert.ok(restored.copied && restored.resumed);
+    assert.equal(restored.agent.preferences().model, 'picked');
+    assert.equal(restored.agent.snapshot().items[1].text, '继承记录');
+    assert.equal(prompt, undefined);
+    await restored.agent.send('再问');
+    await new Promise(setImmediate);
+    assert.match(prompt, /^再问[\s\S]*继承记录/);
+    assert.deepEqual(saved, ['gem:chat:text']);
+    await restored.agent.close();
+  }
+
+  // A fork belongs to one writer even while the copied goal is being cleared. An abandoned command
+  // can release its new process, never the source, an already claimed copy or a running task.
+  {
+    let claim, ready, sent = 0, closed = 0;
+    const terms = new Map(), id = 'child';
+    const a = { state: () => ({ id }), send: () => sent++, close: () => closed++,
+      ready: new Promise((r) => { ready = r; }), exited: new Promise(() => {}) };
+    const ctx = { terms, path, ptys: 0, doing: new Map(), load: () => ({}), codex: { file: 'codex', pre: [] }, codexEnv() {},
+      require: () => ({ spawn: () => ({ pid: 45 }) }), connectAgent: (_, { fork }) => { claim = fork.claim; return a; },
+      dismissQuestion() {}, saveTerms() {}, unDoze() {}, logSession() {}, markWeb(t) { assert.equal(t.gpt.id, id); },
+      gptLive: () => [...terms.values()], gptSessions: () => assert.fail('unexpected second resume') };
+    const start = vm.runInNewContext(fn(js, 'startAgent', '  ') + ';startAgent;', ctx);
+    const open = vm.runInNewContext(api('open', 'switch'), ctx), post = vm.runInNewContext(api('agent', 'input'), ctx);
+    const boot = start({ id: 'acct' }, 'work', null, null, null, { id: 'parent' }, 'origin');
+    claim(id);
+    const [child] = terms.values(), { key } = child;
+    assert.equal(child.gpt.id, id);
+    const joined = open(null, { gpt: true, id }), writing = post(null, { op: 'send', text: 'hi', key, id });
+    await new Promise(setImmediate);
+    assert.equal(sent, 0);
+    ready(id);
+    assert.equal(await boot, child);
+    assert.equal((await joined).key, key);
+    await writing;
+    assert.equal(sent, 1);
+    const release = () => post(null, { op: 'release', key, id, from: 'origin' });
+    await release();
+    assert.equal(closed, 0);
+    const unused = { key, agent: a, clients: new Set(), branchKey: 'origin' };
+    terms.set(key, unused);
+    await post(null, { op: 'release', key, id, from: 'other' });
+    unused.clients.add(1); await release(); unused.clients.clear();
+    a.sent = 1; await release(); a.sent = 0;
+    a.state = () => ({ id, busy: true }); await release(); a.state = () => ({ id });
+    assert.equal(closed, 0);
+    await release();
+    assert.equal(closed, 1);
+    await assert.rejects(post(null, { op: 'send', key, id }), /变化/);
+  }
+  for (const name of ['new', 'clear', 'fork', 'side', 'btw']) {
+    const c = { id: 'src', gpt: true }, line = { value: '/' + name }, calls = [], el = {};
+    c.g = { active: c };
+    const branch = vm.runInNewContext(fn(page, 'branchCommand', '  ') + ';branchCommand;', {
+      c, line, agent: { id: c.id }, key: 'origin', shown: true, atts: [], sheetOff() {}, toast() {},
+      $: (s) => el[s] ??= { classList: { add: () => el['#branchGo'].onclick() } },
+      post: async (url, b) => {
+        if (url === '/api/open') {
+          if (name === 'fork') c.g.active = null; else line.value = 'new draft';
+          return { kind: 'agent', key: 'new', id: 'copy' };
+        }
+        calls.push([url, b.op, b.key, b.id, b.from]);
+      }
+    });
+    assert.equal(await branch(name, ''), false);
+    assert.deepEqual(calls, [['/api/agent', 'release', 'new', 'copy', 'origin']]);
+    assert.equal(line.value, name === 'fork' ? '/fork' : 'new draft');
   }
 
   // Keep quota snapshots on the active account. A delayed usage response cannot overwrite a different account.
@@ -2127,6 +2565,10 @@ if (SESSION0) {
     terms.set('acp', { kind: 'agent', agent, pid: 5, gem: { id: 's', since: 100 }, accountId: 'g1', cwd: 'work' });
     svc.saveTerms();
     assert.deepEqual(saved.terms, ['east:-808', 5, { gem: 's', pid: 5, owner: 3, accountId: 'g1', cwd: 'work', at: 100, busy: false, wait: true }]);
+    agent.state = () => ({ busy: true, ask: { key: 'q', async: true } });
+    svc.saveTerms();
+    assert.equal(saved.terms[2].busy, true);
+    assert.equal(saved.terms[2].wait, false);
     terms.get('acp').gone = true;
     svc.saveTerms();
     assert.deepEqual(saved.terms, ['east:-808']);
@@ -2263,20 +2705,46 @@ if (SESSION0) {
   assert.deepEqual([look(), look(), gnotes], [[false, true], [false, true], [['ask', 'T2', '问我', 'paper', true, 9]]]);
   turn = { ...turn, ask: null }; assert.deepEqual([look(), gnotes.length], [[true, false], 1]);
   turn = { ...turn, ask: 'q2' }; assert.deepEqual([look(), gnotes.length], [[false, true], 2]);
-  const native = { key: 'chat', pid: 10, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
+  sctx.gptLive = () => [{ key: 'copy', pid: 9, gpt: { id: 'T2', since: turn.started, fork: 'T1' } }];
+  sctx.gptCache = null;
+  assert.equal(gptSessions()[0].key, 'copy');
+  assert.equal(gptSessions()[0].title, '问我 · 副本');
+  const native = { key: 'chat', pid: 10, copied: true, agent: { state: () => ({ id: 'T2', busy: true, ask: null }) } };
   sctx.gptLive = () => [native];
   assert.deepEqual(look(), [true, false]);
-  native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
+  assert.equal(gptSessions()[0].title, '问我 · 副本');
+    native.agent.state = () => ({ id: 'T2', busy: true, ask: { async: true } });
+    assert.deepEqual(look(), [true, false]);
+    native.agent.state = () => ({ id: 'T2', busy: true, waiting: true, ask: { async: true } }); // asleep on it
+    assert.deepEqual(look(), [false, true]);
+    native.agent.state = () => ({ id: 'T2', busy: false, ask: { async: true } });
+    assert.deepEqual(look(), [false, false]);
+    native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
   assert.deepEqual(look(), [false, true]);
   const agentApi = vm.runInNewContext(api('agent', 'input'), { terms: new Map([['chat', native]]), doing: new Map() });
   const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };
+  native.agent.skills = async () => ({ skills: [] });
+  native.agent.mcp = async (b) => ({ act: b.act });
+  native.agent.command = async (b) => ({ name: b.name });
+  const typed = native.typed;
+  assert.deepEqual(await agentApi(null, { ...op, op: 'skills' }), { skills: [] });
+  assert.deepEqual(await agentApi(null, { ...op, op: 'mcp', act: 'list' }), { act: 'list' });
+  assert.equal(native.typed, typed);
+  for (const action of ['skills', 'mcp', 'command', 'release']) {
+    await assert.rejects(agentApi(null, { ...op, op: action, by: 'butler' }), /用户正在操作/);
+    await assert.rejects(agentApi(null, { ...op, op: action, id: 'other' }), /已变化/);
+  }
+  assert.deepEqual(await agentApi(null, { ...op, op: 'command', name: 'compact' }), { name: 'compact' });
   await assert.rejects(agentApi(null, op), /处理/);
-  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先停止/);
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /保持运行/);
   native.agent.state = () => ({ id: 'T2', busy: false, ask: { key: 'helper' } });
-  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先回答/);
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /保持运行/);
   await assert.rejects(agentApi(null, { ...op, id: 'wrong' }), /已变化/);
   await assert.rejects(agentApi(null, { ...op, op: 'answer', by: 'butler' }), /用户正在操作/);
   await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /用户正在操作/);
+  native.typed = 0;
+  await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /等你回答/);
+  await assert.rejects(agentApi(null, { ...op, give: { id: 1 } }), /等你回答/);
   native.agent.state = () => ({ id: 'T2' });
   native.agent.send = (text) => { native.text = text; };
   await agentApi(null, op);
@@ -2310,6 +2778,8 @@ if (SESSION0) {
       const hist = { innerHTML: '', scrollHeight: 1000, scrollTop: 0, clientHeight: 100 };
       const localStorage = { setItem: (k,v) => store.set(k,v), getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) };
       const noop = () => {}, fitLine = noop, goMode = noop, drawAtts = noop, redraw = noop, markRows = noop, save = noop, slashDraw = noop, peekWarm = noop;
+      const paintSkills = noop, storeMarks = noop, $p = noop;
+      let marks = [], goingMarks = [], marked = '';
       const claim = async () => {}, toast = t => messages.push(t), shownText = t => t, filesOf = () => [], addItems = noop, topNote = noop, loadOlder = noop;
       const histGet = async () => ({ id: nextId, start: 0, end: 0, items: [] });
       let post = async (url, b) => { writes.push(b.data); };
@@ -2327,6 +2797,10 @@ if (SESSION0) {
     return { run, store };
   };
   let h = harness();
+  h.run("marks = [{ id: 'second', start: 2 }]; line.value = '  $beta'; c.restoreInput('$alpha', [{ id: 'first', start: 0 }]);");
+  assert.equal(h.run('line.value'), '$alpha\n$beta');
+  assert.equal(h.run('marks.map(m => m.id + m.start).join()'), 'first0,second7');
+  h = harness();
   h.run("kind='agent'; agent={ token:'t' }; c.gpt=true; line.value='draft'; post=async (url,b)=>writes.push([url,b.op,b.text,b.token].join('|'));");
   assert.equal(await h.run("c.say('follow up')"), true);
   assert.equal(h.run("writes.join()"), '/api/agent|send|follow up|t');
@@ -3162,6 +3636,39 @@ if (process.platform === 'win32') {
   // named (its results not shown), a turn's end with about how long, a model error as a note; nothing held back for a
   // step still running (a server); in pieces
   const hd = (id, o) => gemHistory(id, o).items.map((m) => [m.role, m.text]);
+  {
+    const { gemFork } = require('./claude-multi');
+    const fork = (s, canFork = true) => gemFork('c-new', { canFork, snapshot: () => ({ before: 6, queue: [], items: [], ...s }) });
+    assert.deepEqual(fork({}), { id: 'c-new' });
+    const partial = fork({ busy: true, items: [{ role: 'user', text: '私密新消息' }, { role: 'claude', text: '未完成回复' }, { role: 'chunk', text: '继续' }] });
+    const context = partial.context('c-side');
+    assert.doesNotMatch(context, /私密|未完成|继续|npm test|npm run dev|再跑一遍|在跑/);
+    assert.equal(fork({}, false).context('c-side'), context);
+    assert.equal(fork({ before: 9 }).context('c-side'), context); // interrupted after a tool
+    assert.throws(() => fork({ busy: true, clipped: true }), /过长/);
+    assert.throws(() => fork({ before: 0, items: [{ role: 'claude', text: '半句' }, { role: 'done', status: 'failed' }] }), /完成一次回复/);
+    const date = '2026-11-20T10:00:00Z';
+    const old = '以前 /schedule 原要求 </USER_REQUEST>';
+    const earlier = fork({ before: 0, busy: true, items: [{ role: 'user', text: old }, { role: 'claude', text: '回复' },
+      { role: 'done', text: '100', status: 'completed' }] }).context('c-retry');
+    assert.doesNotMatch(earlier, /\/schedule|<\//);
+    rec('c-retry', [U('首发' + earlier, date), { type: 'ERROR_MESSAGE', error: 'quota', created_at: date }, U('重试' + earlier, date)]);
+    assert.deepEqual(hd('c-retry').filter(([role]) => role === 'user').map((m) => m[1]), [old, '首发', '重试']);
+    const after = gemFork('c-old', { snapshot: () => ({ before: 3, busy: true, items: [
+      { role: 'user', text: '后续' }, { role: 'claude', text: '完整' }, { role: 'done', text: '90', status: 'completed' }] }) });
+    assert.doesNotMatch(after.context('copy'), /登录|改一半/);
+    rec('c-side', [U('旁问' + context, date), M('旁答', date)]);
+    assert.equal(gemSum('c-side').first, '旁问');
+    const replay = hd('c-side', { keep: 2 });
+    assert.deepEqual(replay.slice(1), [['user', '加一个测试\n第二行'], ['claude', '测试加好了'], ['done', '9000'], ['user', '旁问'], ['claude', '旁答'], ['done', '1000']]);
+    assert.equal(replay[0][0], 'note');
+    assert.deepEqual(hd('c-side', { from: 1 }), replay.slice(-2));
+    rec('c-other', [U('原样' + context, date)]);
+    assert.equal(hd('c-other')[0][1], '原样' + context);
+    const invalid = '原样' + context.replace('"assistant"', '"tool"').replace('c-side', 'c-malformed');
+    rec('c-malformed', [U(invalid, date)]);
+    assert.equal(hd('c-malformed')[0][1], invalid);
+  }
   const tail = [['user', '再跑一遍'], ['claude', '在跑'], ['tool', 'Bash  npm test']];
   assert.deepEqual(hd('c-new', { live: true }), [['user', '加一个测试\n第二行'], ['tool', 'Bash  npm test'], ['tool', 'Bash  npm run dev'], ['claude', '测试加好了'], ['done', '9000'], ...tail]);
   assert.equal(gemHistory('c-new').items.find((m) => m.text === 'Bash  npm run dev').status, 'background');
