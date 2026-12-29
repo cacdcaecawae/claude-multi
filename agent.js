@@ -179,7 +179,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   let available = [], nextMode, savingMode, gemFull = false, nativeMode, canResume = false, canFork = false, inherited = '';
   // Codex may keep working or finish without sleeping after an async question.
   const followUps = [], seenQuestions = new Set(), pendingAnswers = new Map();
-  let steering, lastCarried;
+  let steering, lastCarried, sleeping;
   let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
   const processes = new Map(), acpTools = new Map(), children = new Map();
   let draining;
@@ -191,7 +191,8 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     followUps.push({ key: randomUUID(), itemId: item.id, async: true, title: 'GPT 需要你补充信息', questions: qs.map((q) =>
       ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) });
   }
-  const state = () => ({ id, token, busy: !!started, stopping, ask: current(), commandTurn });
+  // waiting: its turn is open, but Codex only sleeps till a question of its own is answered.
+  const state = () => ({ id, token, busy: !!started, waiting: !!sleeping && !!current()?.async, stopping, ask: current(), commandTurn });
   function emit(frame) {
     // Cards are immutable per key. A new connection always gets the full card in snapshot().
     const key = frame.ask?.key;
@@ -745,7 +746,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const stopped = stopping;
     // Drop only questions from the interrupted turn. Earlier groups wait in order until answered or skipped.
     if (status !== 'completed') followUps.length = followUps.indexOf(lastCarried) + 1;
-    lastCarried = null;
+    lastCarried = sleeping = null;
     processes.clear(); acpTools.clear();
     if (closed) children.clear();
     for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
@@ -992,6 +993,11 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
       const key = i.clientId ?? [...pendingAnswers].find(([, a]) => i.content?.some((v) => v.type === 'text' && v.text === a.text))?.[0];
       pendingAnswers.delete(key);
       return;
+    }
+    if (i.type === 'sleep') {
+      if (!done) sleeping = i.id;
+      else if (sleeping === i.id) sleeping = null;
+      return publish();
     }
     if (done && i.type === 'exitedReviewMode' && typeof i.review === 'string') reviewResult = i.review;
     if (i.type === 'agentMessage' || i.type === 'plan') {
@@ -1412,7 +1418,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         emit({ ...state(), items: [], queue });
       } else {
         if (!turn || steering) throw new Error('正在处理上一条消息，请稍后再试');
-        if (nextMode && goal) throw new Error('本轮仍使用原权限，请等本轮结束后再发送');
+        if (nextMode && goal && goal.status !== 'complete') throw new Error('本轮仍使用原权限，请等本轮结束后再发送');
         const asked = followUps[0];
         // Only earlier groups survive an interrupted turn. Register before writing in case the item precedes the ACK.
         const clientUserMessageId = asked && followUps.includes(lastCarried) ? randomUUID() : undefined;

@@ -395,6 +395,7 @@ test('Codex saves the downgrade after the last child finishes even without anoth
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
   await sleep(0);
   assert.ok(a.hasChildren && !sent.some((m) => m.method === 'thread/settings/update'));
+  assert.ok(!a.snapshot().items.some((m) => m.role === 'note')); // waits for the child without a failure notice
   tell('thread/closed', { threadId: 'worker' });
   await sleep(0);
   assert.equal(sent.at(-1).method, 'thread/settings/update');
@@ -404,6 +405,16 @@ test('Codex saves the downgrade after the last child finishes even without anoth
   await sleep(0);
   assert.deepEqual([mode().value, mode().activeValue, a.updating], ['ask', undefined, false]);
   assert.equal(sent.filter((m) => m.method === 'turn/start').length, 1);
+});
+
+test('a finished goal does not hold back a word added after a permission change', async (t) => {
+  const { a, ask, mode, tell, sent, active } = await goalPermissions(t);
+  tell('thread/goal/updated', { goal: { ...active, status: 'complete' } });
+  await a.send('start');
+  await ask();
+  assert.equal(mode().value, 'ask');
+  await a.send('one more thing', a.state().token);
+  assert.equal(sent.at(-1).method, 'turn/steer');
 });
 
 test('a fresh Codex thread checks goal support without delaying permission changes', async (t) => {
@@ -1491,7 +1502,9 @@ test('Codex async questions appear immediately, survive completion and can be an
   const shown = a.state().ask;
   assert.ok(shown.async && a.state().busy);
   assert.equal(events.at(-1).ask.key, shown.key);
+  assert.equal(a.state().waiting, false); // it may still be at work
   tell('item/started', { item: clock });
+  assert.equal(events.at(-1).waiting, true);
   const q = a.snapshot().ask;
   assert.equal(q.key, shown.key);
   assert.deepEqual(q.questions[0].options.map((o) => o.label), ['甲', '乙']);
@@ -1501,6 +1514,7 @@ test('Codex async questions appear immediately, survive completion and can be an
   assert.throws(() => a.answer(q.key, ['甲']));
   await first;
   assert.equal(a.state().ask, null);
+  assert.equal(a.state().waiting, false); // answered: at work at once, before its sleep is reported over
   assert.equal(sent.at(-1).method, 'turn/steer');
   assert.equal(sent.at(-1).params.expectedTurnId, 'turn-1');
   assert.equal(sent.at(-1).params.input[0].text, '乙');
@@ -1510,11 +1524,20 @@ test('Codex async questions appear immediately, survive completion and can be an
   assert.equal(a.state().ask, null);
   tell('item/completed', { item: { ...question, id: 'q2' } });
   const next = a.state().ask;
+  assert.equal(a.state().waiting, true);
+  tell('item/commandExecution/requestApproval', { command: 'git status' }, 90);
+  assert.equal(a.state().waiting, false); // the approval blocks, and shows, first
+  a.answer(a.state().ask.key, 'decline');
+  assert.equal(a.state().waiting, true);
+  tell('item/completed', { item: { ...clock, id: 'older' } });
+  assert.equal(a.state().waiting, true);
   assert.notEqual(next.key, q.key);
   assert.throws(() => a.answer(q.key, ['乙']));
   tell('item/completed', { item: clock });
+  assert.equal(events.at(-1).waiting, false);
+  tell('item/started', { item: clock });
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
-  assert.equal(a.state().busy, false);
+  assert.deepEqual([a.state().busy, a.state().waiting], [false, false]);
   assert.equal(a.snapshot().ask.key, next.key);
   const reply = a.answer(next.key, ['甲']);
   assert.throws(() => a.answer(next.key, ['乙']), /失效/);

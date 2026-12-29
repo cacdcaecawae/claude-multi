@@ -4099,11 +4099,12 @@ function makeConv(body, title, opened) {
   }
   function showAgent(live) {
     const a = !c.ended && agent?.ask;
-    busyNow = !!agent?.busy && !c.ended; menuNow = !!a && !a.async; typeNow = writeNow = false;
+    const waits = !!a && !!agent.waiting && !agent.stopping; // Codex sleeps till the question below is answered
+    busyNow = !!agent?.busy && !c.ended && !waits; menuNow = !!a && !a.async; typeNow = writeNow = false;
     goMode();
-    const st = menuNow ? 'ask' : busyNow ? 'busy' : '';
+    const st = menuNow || waits ? 'ask' : busyNow ? 'busy' : '';
     if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
-    const status = agent?.stopping && busyNow ? 'stopping' : menuNow ? a.key : busyNow ? agent.commandTurn || 'busy' : '';
+    const status = agent?.stopping && busyNow ? 'stopping' : menuNow ? a.key : waits ? 'waits' : busyNow ? agent.commandTurn || 'busy' : '';
     // Keep the form (including a half-written answer) through streaming, turn completion and intervening approvals.
     if (a?.async && !agent.stopping) {
       if (followUpPanel?.dataset.question !== a.key) { followUpPanel?.remove(); followUpPanel = newFollowUp(a); }
@@ -4117,7 +4118,7 @@ function makeConv(body, title, opened) {
     const cancel = '<button type="button" data-cancel>停止本轮</button>';
     if (!menuNow || agent.stopping) {
       const label = status === 'review' ? '正在审查' : status === 'compact' ? '正在压缩上下文' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复';
-      live.innerHTML = !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : label + ' ' + cancel}</div>`;
+      live.innerHTML = waits ? `<div class="busy still" role="status"><i></i>GPT 在等你回答下面的问题 ${cancel}</div>` : !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : label + ' ' + cancel}</div>`;
     } else {
       live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questionFields(a)}
         <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow && i === 0 ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')

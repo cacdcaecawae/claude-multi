@@ -1385,6 +1385,7 @@ function gptForkTurn(home, id) {
   let d;
   try {
     d = codexDb(home, 'thread_history_1.sqlite');
+    const skips = readJson(GPT_SKIPS) ?? {};
     const turns = d.prepare(`select thread_id, turn_id, rollout_end_ordinal e from thread_turns
       where ${scope('rollout_end_ordinal')} and status = 'completed' and rollout_end_ordinal is not null order by rollout_end_ordinal desc`);
     const replies = d.prepare(`select item_type, item_json, completed_at_ms from thread_items where thread_id = ? and turn_id = ?
@@ -1394,7 +1395,7 @@ function gptForkTurn(home, id) {
       for (const r of replies.iterate(t.thread_id, t.turn_id, t.e)) {
         if (r.item_type === 'userMessage') break;
         const item = JSON.parse(r.item_json);
-        if (r.completed_at_ms == null || item.questions?.length) { answered = false; break; }
+        if (r.completed_at_ms == null || item.questions?.length && !questionSkips(skips[t.thread_id]).ids?.includes(item.id)) { answered = false; break; }
         if ((!item.phase || item.phase === 'final_answer') && (item.review || item.text)?.trim()) answered = true;
       }
       if (answered) return t.turn_id;
@@ -3342,10 +3343,10 @@ function notify(kind) {
 }
 // A note out: to the island's inbox (written to .tmp then renamed: it reads every 300 ms), with the Claude's pid that lets
 // a click find its terminal window; and for the pages and phones, the notes file, which lists the latest ones (trimmed to
-// its last 200 now and then). Then the island, made sure it runs.
+// its last 200 now and then). Then the island, made sure it runs. mute: only the tickets read it (allNotes).
 let noteSeq = 0;
 function dropNote(n, pid = null) {
-  if (!islandOff()) {
+  if (!islandOff() && !n.mute) {
     fs.mkdirSync(INBOX, { recursive: true });
     const f = path.join(INBOX, `${Date.now()}-${process.pid}-${++noteSeq}`); // (two in one millisecond: both kept)
     writeWhole(`${f}.json`, JSON.stringify({ ...n, pid }));
@@ -3798,7 +3799,7 @@ function readNotes(n = 30) {
   try {
     const fd = fs.openSync(NOTES, 'r'), size = fs.fstatSync(fd).size, t = slice(fd, Math.max(0, size - 65536), 65536);
     fs.closeSync(fd);
-    return t.split('\n').slice(-n - 1).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean).reverse();
+    return t.split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((x) => x && !x.mute).slice(-n).reverse();
   } catch { return []; }
 }
 
@@ -5048,7 +5049,7 @@ async function web() {
   function agentSessions(list, live) {
     for (const t of live) {
       if (!t.agent) continue;
-      const { id, busy, ask } = t.agent.state();
+      const { id, busy, ask, waiting } = t.agent.state();
       if (!id) continue;
       let s = list.find((x) => x.id === id);
       if (!s && (t.agent.sent || t.gem && t.copied)) {
@@ -5058,7 +5059,7 @@ async function web() {
         s = { id, acct, accountId: t.accountId, cwd: t.cwd, title, at: t.at ?? t.gem?.since, ...(t.gem ? { gem: true } : { gpt: true, home: t.gpt.home }) };
         list.unshift(s);
       }
-      const wait = !!ask && !ask.async;
+      const wait = !!ask && (!ask.async || !!waiting);
       if (s) Object.assign(s, { pid: t.pid, key: t.key, web: true, agent: true, wait, busy: busy && !wait, line: t.agent.line });
       if (s && t.copied) s.title += ' · 副本';
     }
@@ -5082,6 +5083,7 @@ async function web() {
       else if (fork) saveTerms();
       invalidate();
     }
+    const told = new Map(); // question → when its notice went; an approval in between brings the same card back
     const emit = (frame) => {
       if (t.switching || t.gone) return;
       t.outAt = Date.now();
@@ -5090,7 +5092,7 @@ async function web() {
       if (t.seed && frame.settings) { t.seed.prefs = t.agent.preferences(); saveRun(); }
       if (t.seed && done && t.agent.sent && (done.status === 'completed' || gemSum(info.id)?.first)) { delete t.seed; saveRun(); }
       if (frame.settings) invalidate();
-      if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
+      if (t.busy !== frame.busy || ask !== t.ask || t.waiting !== frame.waiting) { t.busy = frame.busy; t.waiting = frame.waiting; invalidate(); if (gem) saveTerms(); }
       // A daemon may still be replying when the queued send fails. Report both at the final stop.
       if (frame.queueError) t.queueError = frame.queueError;
       const ended = done && !done.continuing || frame.queueError && !frame.busy;
@@ -5099,19 +5101,23 @@ async function web() {
       // Repeated cards only carry their key. An unanswered async question doesn't block completion.
       const asyncAsk = ask && t.agent.state().ask?.async;
       const finished = ended && !done?.stopped && (!ask || asyncAsk);
-      const kind = finished ? 'done' : ask && ask !== t.ask && !(done?.stopped && asyncAsk) ? 'ask' : null;
+      // Once a question, and once more when GPT stops working to wait for its answer.
+      const tag = frame.waiting ? ask + ':waiting' : ask;
+      const kind = finished ? 'done' : ask && !told.has(tag) && !(done?.stopped && asyncAsk) ? 'ask' : null;
       if (kind) try {
         const error = kind === 'done' && (t.queueError || done && done.status !== 'completed' && (done.error?.split('\n')[0].slice(0, 200) || '本轮已停止，请查看对话'));
         if (gem) gemNote({ cwd, pid: t.pid, id: info.id, title: t.agent.title, copied: t.copied, agent: true }, kind, { err: error });
         else {
           const title = gptSessions().find((s) => s.id === info.id)?.title || t.agent.title;
-          const question = kind === 'ask' && asyncAsk;
-          const msg = question ? '有新问题，可以稍后回答' : kind === 'ask' ? '需要你确认一下' : error || '任务完成，等你下一步指示';
+          const waits = kind === 'ask' && frame.waiting, question = kind === 'ask' && asyncAsk && !waits;
+          const msg = question ? '有新问题，可以稍后回答' : waits ? '在等你回答它的问题' : kind === 'ask' ? '需要你确认一下' : error || '任务完成，等你下一步指示';
           dropNote({ kind, id: info.id, project: path.basename(cwd), msg, title, gpt: true, agent: true,
-            ...(question && { async: true }), ...(error && { failed: true }) }, t.pid);
+            ...(question && { async: true }), ...(error && { failed: true }),
+            ...(waits && Date.now() - told.get(ask) < 60000 && { mute: true }) }, t.pid); // you heard of it moments ago; its ticket did not
         }
       } catch {}
       if (ended) delete t.queueError;
+      for (const k of [ask, tag]) if (k && !told.has(k)) told.set(k, Date.now());
       t.ask = ask;
     };
     t.agent = connectAgent(proc, { gem, cwd, resume, fork: fork && { ...fork, claim }, emit,
@@ -5145,6 +5151,7 @@ async function web() {
       // Until agy records the first prompt the CLI has no copy of this text to resume after a switch or restart.
       if (fork?.rows) { t.seed = { gemCopy: id, origin: fork.id, cwd, rows: fork.rows, prefs: fork.prefs }; fork = null; saveRun(); }
       t.ask = t.agent.state().ask?.key; // an already visible question is not a new notification on resume
+      if (t.ask) told.set(t.ask, Date.now());
       saveTerms(); unDoze(resume);
       logSession(g.id, cwd, gem ? 'acp' : 'app-server');
       return t;

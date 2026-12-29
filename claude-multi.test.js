@@ -934,8 +934,10 @@ if (SESSION0) {
   h.prepare("update thread_turns set status = 'completed' where turn_id='u3'").run();
   dismissQuestion('t1', 'first');
   assert.deepEqual(questionIds(), ['second']);
+  assert.equal(gptForkTurn(home, 't1'), 'u2');
   dismissQuestion('t1', 'second');
   assert.deepEqual(questionIds(), []);
+  assert.equal(gptForkTurn(home, 't1'), 'u3'); // nothing left to answer: the reply can be copied
   questionItem(21, 'userMessage', { content: [{ type: 'text', text: 'B' }] });
   questionItem(22, 'agentMessage', { text: '正在核对', phase: 'commentary' });
   h.prepare("update thread_turns set rollout_end_ordinal = 24 where turn_id = 'u3'").run();
@@ -2018,16 +2020,29 @@ if (SESSION0) {
     assert.equal(config.mcpServers.tool.env.KEY, 'secret');
   }
 
+  // A muted note: the tickets read it; the island's inbox, the pages and the phones don't.
+  {
+    const dir = fs.mkdtempSync(path.join(TEST_HOME, 'mute-')), NOTES = path.join(dir, 'notes.jsonl'), INBOX = path.join(dir, 'inbox');
+    const own = require('./claude-multi'), ctx = { fs, path, process, Date, NOTES, INBOX, islandOff: () => false, island() {}, writeWhole: own.writeWhole,
+      slice: (fd, at, n) => { const b = Buffer.alloc(n); return b.toString('utf8', 0, fs.readSync(fd, b, 0, n, at)); } };
+    const { dropNote, readNotes } = vm.runInNewContext('let noteSeq = 0;' + fn(js, 'dropNote') + '\n' + fn(js, 'readNotes') + ';({ dropNote, readNotes })', ctx);
+    for (const n of [{ msg: 'a' }, { msg: 'b', mute: true }, { msg: 'c' }]) dropNote(n);
+    assert.equal(readNotes().map((n) => n.msg).join(), 'c,a');
+    assert.equal(readNotes(1).map((n) => n.msg).join(), 'c');
+    assert.equal(fs.readdirSync(INBOX).length, 2);
+    assert.equal(own.allNotes(NOTES).map((n) => n.msg).join(), 'a,b,c');
+  }
+
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
   for (const gem of [true, false]) {
     const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
-    let fail = false, closed = false, account = g.id, pending;
+    let clock = Date.now(), fail = false, closed = false, account = g.id, pending;
     const launches = [];
     const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: (_, args) => { launches.push(args); return proc; } }),
       terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
       gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
-      setTimeout, saveRun() {}, gptUnmark() {},
+      setTimeout, saveRun() {}, gptUnmark() {}, Date: { now: () => clock },
       dismissQuestion() {},
       connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, preferences: () => ({ model: 'chosen' }), state: () => ({ id: fail ? null : 'id', busy: true, ask: pending }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
@@ -2079,6 +2094,24 @@ if (SESSION0) {
       pending = { key: 'restored', async: true };
       finish({ stopped: true });
       assert.equal(notes.length, 4);
+      // One notice a question, however many approvals come in between. Asleep on it: its ticket learns at once, and you
+      // only if you heard of the question a while ago.
+      const show = (card, waiting) => { pending = card; t.agent.emit({ busy: true, waiting, ask: { key: card.key }, items: [] }); };
+      const since = () => notes.splice(4).map((n) => [n.msg, !!n.async, !!n.mute]);
+      const asked = { key: 'optional', async: true };
+      show(asked); show({ key: 'allow 1' }); show(asked); show({ key: 'allow 2' }); show(asked);
+      assert.deepEqual(since().map(([msg]) => msg), ['有新问题，可以稍后回答', '需要你确认一下', '需要你确认一下']);
+      show(asked, true); show(asked); show(asked, true);
+      const slept = notes.slice(4), held = { id: 13, conv: 'id', ev: [] };
+      assert.deepEqual(since(), [['在等你回答它的问题', false, true]]);
+      assert.deepEqual(notesInto([held], slept.map((n) => ({ ...n, at: 20 })), () => ''), [13]);
+      assert.deepEqual(held.ev.map((e) => e.k), ['held']);
+      const later = { key: 'later', async: true };
+      show(later); clock += 61000; show(later, true);
+      assert.deepEqual(since(), [['有新问题，可以稍后回答', true, false], ['在等你回答它的问题', false, false]]);
+      const covered = { key: 'covered', async: true }; // first seen once the approval over it is gone, GPT asleep by then
+      show(covered, true); show(covered);
+      assert.deepEqual(since(), [['在等你回答它的问题', false, false]]);
       pending = null;
     }
     const post = vm.runInNewContext(api('agent', 'input'), ctx);
@@ -2682,6 +2715,8 @@ if (SESSION0) {
   assert.equal(gptSessions()[0].title, '问我 · 副本');
     native.agent.state = () => ({ id: 'T2', busy: true, ask: { async: true } });
     assert.deepEqual(look(), [true, false]);
+    native.agent.state = () => ({ id: 'T2', busy: true, waiting: true, ask: { async: true } }); // asleep on it
+    assert.deepEqual(look(), [false, true]);
     native.agent.state = () => ({ id: 'T2', busy: false, ask: { async: true } });
     assert.deepEqual(look(), [false, false]);
     native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });

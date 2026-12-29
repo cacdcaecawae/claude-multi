@@ -1172,6 +1172,11 @@ const press = async (key, shift = false) => {
       assert.ok(await evaluate("findAgent('.live').textContent.includes('正在回复') && !!findAgent('.live [data-cancel]')"));
       assert.equal(await evaluate("findAgent('[data-submit]').disabled"), true);
       await evaluate(`findAgent('[data-choice="1"]').click()`);
+      frame({ ask: { key: 'async' }, waiting: true }); // GPT sleeps till it's answered: not at work, its turn still open
+      await until("ha.live === 'ask' && findAgent('.live').textContent.includes('在等你回答下面的问题')");
+      assert.ok(await evaluate("!findAgent('.live').textContent.includes('正在回复') && !!findAgent('.live .still') && !!findAgent('.live [data-cancel]') && findAgent('.go').dataset.m === 'send' && !!findAgent('.followUp [aria-pressed=true]')"));
+      frame({ ask: { key: 'async' }, waiting: false }); // awake again
+      await until("ha.live === 'busy' && findAgent('.live').textContent.includes('正在回复')");
       frame({ ask: { key: 'async' }, busy: false, items: [{ role: 'claude', text: '选项已发出' }, { role: 'done', text: '1000', status: 'completed' }] });
       await until("findAgent('.go').dataset.m === 'send' && !!findAgent('.followUp [aria-pressed=true]')");
       assert.ok(await evaluate("ha.live === '' && !findAgent('.live').textContent.includes('正在回复')"));
