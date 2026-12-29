@@ -443,6 +443,18 @@ if (SESSION0) {
     assert.equal(history(f).items[0].output, interrupted ? 'cancelled' : undefined);
     assert.equal(history(f, { from: before.end }).items[0].output, interrupted ? 'cancelled' : undefined);
   }
+  const big = 'line\n'.repeat(30000);
+  for (const [r, error, prefix] of [[{ stdout: 'OK\n' + big }, false, 'OK'], ['Exit code 1\n' + big, true, 'Exit code 1'],
+    [{ stderr: 'bad command\n' + big }, true, 'bad command'], [{ interrupted: true }, false, 'cancelled']]) {
+    fs.truncateSync(f, before.end);
+    const content = [{ type: 'tool_result', tool_use_id: 'x', is_error: error, content: 'cancelled\n' + big }];
+    fs.appendFileSync(f, JSON.stringify(res(r, { message: { content } })) + '\n');
+    for (const h of [history(f), history(f, { from: before.end })]) {
+      const [m] = h.items;
+      assert.equal(m.status, error || r.interrupted ? 'failed' : 'completed');
+      assert.ok(m.output.startsWith(prefix) && m.output.endsWith('（已截断）') && m.output.length < 8300);
+    }
+  }
   fs.rmSync(f);
   // Codex's: an update's diff (its lines after @@), a new file's whole text, a deleted one's
   assert.deepEqual(codexEdit({ path: 'a.py', kind: { type: 'update' }, diff: '@@ -1,3 +1,3 @@\n a\n-b\n+c\n+d\n' }), { text: 'a.py', add: 2, del: 1 });
@@ -1781,9 +1793,15 @@ if (SESSION0) {
     await move(old);
     assert.ok(!blank.gone); // no idle timeout on an unused chat
     await assert.rejects(move(next), /busy 2/);
-    assert.ok(blank.gone);
+    await assert.rejects(move(null), /在运行/); // command-line requests cannot close active sessions
+    assert.ok(!blank.gone);
+    ctx.gemForeign = async () => true;
+    await assert.rejects(move(next, true), /终端窗口/);
+    assert.ok(!blank.gone);
+    ctx.gemForeign = async () => false;
     await assert.rejects(move(next, true), (e) => e.back === old && e.moved.length === 1 && e.moved[0] === other);
     assert.equal(live.switching, false);
+    assert.ok(!blank.gone);
     assert.equal(live.busy, false);
     assert.deepEqual(frames.pop(), ['agent', snapshot]);
     const open = vm.runInNewContext(api('open', 'switch'), ctx);
@@ -1805,8 +1823,31 @@ if (SESSION0) {
       assert.ok(!blank.gone);
     }
     blank.agent.state = () => ({});
+    await move(null);
+    assert.ok(blank.gone);
+    blank.gone = false;
     assert.equal((await move(next)).length, 0); // closed, never restarted on the new account
     assert.ok(blank.gone);
+  }
+
+  {
+    let tasks = { ok: false, pids: [] }, active = false, asked = 0;
+    const running = vm.runInNewContext(fn(js, 'gemCliRunning') + ';gemCliRunning;', {
+      WEB_TERMS: 'terms', readJson: () => [7], AbortSignal,
+      agyTasks: () => tasks, agyRunning: () => active,
+      webPost: (url) => { assert.equal(url, '/api/gem/release'); asked++; if (asked === 1) throw Error('busy'); }
+    });
+    assert.ok(await running()); // an unknown process list never permits a switch
+    tasks = { ok: true, pids: [7, 8] };
+    assert.ok(await running());
+    assert.equal(asked, 0); // an external terminal precludes releasing a blank tab
+    tasks.pids.pop();
+    assert.ok(await running());
+    active = true;
+    assert.ok(await running()); // still running after the HTTP response
+    active = false;
+    assert.equal(await running(), false);
+    assert.equal(asked, 3);
   }
 
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
@@ -1830,6 +1871,11 @@ if (SESSION0) {
     done({ status: 'failed', error: '429 quota exceeded\nextra' });
     assert.equal(notes.length, 1);
     assert.equal(notes[0].title, gem ? 'Gemini 对话' : 'GPT 对话');
+    assert.equal(notes[0].agent, true);
+    t.agent.emit({ busy: false, ask: { key: 'child' }, items: [] });
+    t.agent.emit({ busy: false, ask: { key: 'child' }, items: [{ role: 'done', status: 'completed' }] });
+    assert.deepEqual(notes.map((n) => n.kind), ['done', 'ask']);
+    assert.equal(notes[1].agent, true);
     assert.match(notes[0].msg, /quota exceeded/);
     if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
     let held = false;
@@ -2024,7 +2070,9 @@ if (SESSION0) {
       runGem: (g) => g.id, process: { chdir() {}, exit() { throw Error('refused'); } },
       WEB_PORT: 9876, webKey: () => 'test-key', openBrowser: (url) => url, console: { log: (v) => { log.push(v); } }
     };
-    const resume = vm.runInNewContext(js.match(/^const gemByName = .+$/m)[0] + '\n' + fn(js, 'resume') + ';resume;', ctx);
+    const resume = vm.runInNewContext(js.match(/^const gemByName = .+$/m)[0] + '\n' + fn(js, 'openWebChat') + '\n' + fn(js, 'resume') + ';resume;', ctx);
+    assert.equal(ctx.openWebChat('thread-1'), 'http://127.0.0.1:9876/?key=test-key&open=thread-1');
+    assert.equal(ctx.openWebChat('bad&id'), undefined);
     assert.equal(resume('gem'), 'gemini-b');
     assert.equal(resume('gem', 'A1'), 'gemini-a');
     gemini.shift();
@@ -2214,6 +2262,8 @@ if (SESSION0) {
   const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };
   await assert.rejects(agentApi(null, op), /处理/);
   await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先停止/);
+  native.agent.state = () => ({ id: 'T2', busy: false, ask: { key: 'helper' } });
+  await assert.rejects(agentApi(null, { ...op, op: 'terminal' }), /先回答/);
   await assert.rejects(agentApi(null, { ...op, id: 'wrong' }), /已变化/);
   await assert.rejects(agentApi(null, { ...op, op: 'answer', by: 'butler' }), /用户正在操作/);
   await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /用户正在操作/);
@@ -2687,6 +2737,7 @@ const t = Date.now(), first = procStarts([process.pid]), quick = Date.now() - t 
   // a GPT or Gemini one (no session file): by what it last showed
   assert.deepEqual([dozable(t({ dir: undefined }), null, none, now), dozable(t({ dir: undefined, outAt: now - H / 2 }), null, none, now)], [true, false]);
   for (const busy of [false, true]) assert.equal(dozable(t({ dir: undefined, kind: 'agent', agent: { state: () => ({ busy }) } }), null, none, now), !busy);
+  assert.equal(dozable(t({ dir: undefined, kind: 'agent', agent: { state: () => ({ busy: false }), hasChildren: true } }), null, none, now), false);
   // Win32_Process's "<parent> <name>" and ps's "<ppid> <path>": the shells' parents, not MCP's cmd or node
   assert.deepEqual([...shellsIn('  4 System\r\n 54336 bash.exe\r\n 54336 cmd.exe\r\n 811 powershell.exe\r\n 812 pwsh.exe\r\n 9 node.exe\r\n 10 bashful.exe\r\n')], [54336, 811, 812]);
   assert.deepEqual([...shellsIn('  501 /bin/zsh\n  502 -zsh\n  503 /bin/sh\n  504 /usr/bin/ssh\n')], [501, 503]);

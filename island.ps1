@@ -769,9 +769,12 @@ function Open-Terminal([string]$dir, [string]$cmdArgs) { # a new Windows Termina
   if ($dir.EndsWith('\')) { $dir += '.' } # "D:\" would escape its closing quote
   Start-Process wt.exe -ArgumentList "-d `"$dir`" node `"$js`" $cmdArgs"
 }
-# A conversation running in the web service has no window here: a tab joins it (claude-multi attach), or the
-# tab that joined it already comes to the front (found by its attach process, like a Claude by its own).
-function Open-WebChat([string]$id, [string]$dir) {
+# Only a PTY can be joined with attach. A structured chat opens directly in the browser.
+function Open-WebChat([string]$id, [string]$dir, [bool]$agent = $false) {
+  if ($agent) {
+    if ($id -match '^[\w-]{1,80}$') { Run-Node "web open $id" { param($out) if ("$out".Trim()) { Say "$out".Trim() } } }
+    return
+  }
   $tab = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -like "*claude-multi.js* attach $id*" })[0]
   if ($tab) { Focus-Claude ([int]$tab.ProcessId) } else { Open-Terminal $dir "attach $id" }
 }
@@ -861,7 +864,7 @@ function New-Alert($n, [datetime]$t) {
     "<TextBlock Text='$(Esc $sub)' MaxWidth='460' HorizontalAlignment='Left' FontSize='12' Foreground='#B3FFFFFF' TextWrapping='Wrap' Margin='0,2,0,0'/></StackPanel>" +
     "<TextBlock Grid.Column='2' Text='$(if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('M/d HH:mm') })' FontSize='11' Foreground='#8CFFFFFF' Margin='12,2,0,0'/></Grid>")
   $el.Background = 'Transparent' # clickable across its whole width
-  $el.Tag = if ($n.action) { $n.action } else { $n.pid } # a notice with something to open (running: the running list)
+  $el.Tag = if ($n.action) { $n.action } elseif ($n.agent) { 'agent' } else { $n.pid }
   $el.DataContext = $n.id # the conversation: read marks are shared with the web page
   $el.Uid = if ($n.info) { 'info' } else { $seen }
   $el.Add_MouseLeftButtonUp({
@@ -874,6 +877,7 @@ function New-Alert($n, [datetime]$t) {
       if ($Alerts.Children.Count -eq 0) { $Alerts.Visibility = 'Collapsed' }
       Update-Badge
       if ("$($s.Tag)" -eq 'running') { $script:folder = '*'; $script:arranging = $false; Open-Chats; Load-Chats; return }
+      if ("$($s.Tag)" -eq 'agent') { Open-WebChat $s.DataContext $null $true; return }
       # its Claude now, found by the conversation: closed and opened again, it's another process; closed, none
       $p = if ($s.DataContext) { Live-Pid $s.DataContext } else { [int]$s.Tag }
       if ($p -and (Web-Pids) -contains $p) { Open-WebChat $s.DataContext $env:USERPROFILE } elseif ($p) { Focus-Claude $p }
@@ -2001,10 +2005,10 @@ function Add-Chat($s) {
     elseif ($s.pid) { "<Border Background='#2E30D158' CornerRadius='8' Padding='8,2'><TextBlock Text='运行中' FontSize='11' FontWeight='SemiBold' Foreground='#30D158'/></Border>" }
     else { "<TextBlock Text='$(Ago $s.at)' FontSize='12' Foreground='#66FFFFFF'/>" }
   $acctName = Chat-AccountName $s
-  $act = if ($s.sdk) { '在网页上打开' } elseif ($s.web) { '在电脑上打开' } elseif ($s.pid) { '切回窗口' } else { "继续 · $acctName" }
+  $act = if ($s.sdk -or $s.agent) { '在网页上打开' } elseif ($s.web) { '在终端中打开' } elseif ($s.pid) { '切回窗口' } else { "继续 · $acctName" }
   $a = if ($s.gem) { @($script:data.gemini)[$n - 1] } elseif ($s.gpt) { @($script:data.gpt)[$n - 1] } elseif (-not $s.mac) { @($script:data.accounts)[$n - 1] }
   $who = if ($a.label -and $s.accountId -eq $a.id) { "（$($a.label)）" } else { '' }
-  $tip = if ($s.sdk) { 'API 额度对话在网页上继续' } elseif ($s.web) { '在网页上运行：点击开一个终端标签接上它，两边同步，关掉标签不会结束对话' } elseif ($s.pid) { '还开着，点击切回它的终端标签' } else { "用$acctName$who 在 $($s.cwd) 继续" }
+  $tip = if ($s.sdk) { 'API 额度对话在网页上继续' } elseif ($s.agent) { '点击在网页上打开这个对话' } elseif ($s.web) { '在网页上运行：点击开一个终端标签接上它，两边同步，关掉标签不会结束对话' } elseif ($s.pid) { '还开着，点击切回它的终端标签' } else { "用$acctName$who 在 $($s.cwd) 继续" }
   # one folder can hold conversations of several accounts
   $sub = @(@(if ($mixed) { "<Run Text='$(Esc (Split-Path $s.cwd -Leaf))' Foreground='#99FFFFFF'/>" }) +
     $(if ($s.gpt) { "<Run Text='$(Esc $acctName)' Foreground='#19C37D'/>" } else { "<Run Text='$(Esc $acctName)'/>" }) +
@@ -2071,7 +2075,7 @@ function Add-Chat($s) {
     param($x)
     $s = $x.Tag
     if ($s.sdk) { Run-Node "resume $($s.id)" { param($out) if ("$out".Trim()) { Say "$out".Trim() } } }
-    elseif ($s.web) { Open-WebChat $s.id $(if ($s.mac) { $env:USERPROFILE } else { $s.cwd }) } # a Mac's folder isn't one here
+    elseif ($s.web) { Open-WebChat $s.id $(if ($s.mac) { $env:USERPROFILE } else { $s.cwd }) ([bool]$s.agent) }
     elseif ($s.mac) { Open-Terminal $env:USERPROFILE "resume $($s.id)" } # continued on the Mac by the web service (one in a terminal there: it says so)
     elseif ($s.pid) { Focus-Claude $s.pid }
     elseif ($s.gpt -or $s.gem) { Open-Terminal $s.cwd "resume $($s.id)" }

@@ -2946,7 +2946,7 @@ function makeConv(body, title) {
     if (view === 'hist') drawLive(); // the terminal may already have a question the debounced redraw hasn't shown
     const why = cantSend();
     if (why) { toast(why, 4000); return false; }
-    const cmd = /^\/([\w-]+)(?:\s|$)/.exec(v)?.[1];
+    const cmd = /^\/([\w-]+)$/.exec(v.trim())?.[1];
     if (kind === 'agent' && cmd && !agent.commands?.some((x) => x.name === cmd)) {
       toast(`/${cmd} 需要切到「终端」使用，输入内容已保留`, 4000);
       return false;
@@ -3234,6 +3234,7 @@ function makeConv(body, title) {
     }
     if (!$p('.hNew')) return;
     const { items, ...st } = frame;
+    if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
     agent = { before: agent?.before, commands: agent?.commands, ...st };
     if (frame.commands) slashDraw();
     if (frame.queue) {
@@ -3293,7 +3294,7 @@ function makeConv(body, title) {
     key = r.key; kind = r.kind ?? 'pty';
     if (kind !== 'agent' && !term) openTerminal();
     if (r.acct) switching = r.acct;
-    if (switching) switched(); else stopClaudeTools(); // another tab may have switched this Claude
+    if (switching) switched(); else stopTools(); // another tab may have switched this Claude
     if (kind === 'agent' || was === 'agent') {
       agent = null; cmds = asking = null; slashNote = ''; liveHtml = ''; busyNow = menuNow = false;
       resetHist();
@@ -3304,6 +3305,7 @@ function makeConv(body, title) {
   }
   function handoff() {
     if (handingOff || !agent) return;
+    if (agent.ask) return toast('请先回答当前问题，再切换到终端');
     if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
     const current = key;
     $('#sheetIn').innerHTML = `<div class="stitle">切换到终端？</div>
@@ -3313,6 +3315,7 @@ function makeConv(body, title) {
     $('#toTerminal').onclick = async () => {
       sheetOff();
       if (c.closed || c.ended || current !== key || !agent || handingOff) return;
+      if (agent.ask) return toast('请先回答当前问题，再切换到终端');
       if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
       handingOff = true;
       try { moved(await action('terminal')); } catch (e) { toast(e.message, 5000); }
@@ -3510,12 +3513,13 @@ function makeConv(body, title) {
     };
     draw(); $('#sheet').classList.add('on');
   }
-  function stopClaudeTools() {
-    if (c.gpt || c.gem) return;
+  function stopTools() {
     for (const m of activity.values()) if (m.status === 'running') m.status = 'stopped';
-    for (const row of hist.querySelectorAll('.tool[data-status="running"]')) toolRow(row, { role: 'result', status: 'stopped' });
+    for (const row of hist.querySelectorAll('.tool[data-status="running"], .tool[data-status="background"]')) {
+      if (row.dataset.status === 'running' || row.$tool.wait) toolRow(row, { role: 'result', status: 'stopped', wait: false });
+    }
   }
-  function switched() { stopClaudeTools(); c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
+  function switched() { stopTools(); c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
   // one in a window: asked for again every 2 s, its old Claude still answering included, until it runs under another key
   async function follow() { // ends with the switch, or when the tab closes (switching cleared)
     const was = key;
@@ -3656,7 +3660,7 @@ function makeConv(body, title) {
   // 15 s) or is refused (the server restarted, or a window's reader stopped after 20 min unwatched). Again means
   // opening the conversation again for a fresh key, only while it still runs: one that ended isn't started anew.
   // Each connect has a number: one overtaken by a newer connect, the tab put behind or closed, drops out.
-  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopClaudeTools(); notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
+  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopTools(); notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
   async function connect(again) {
     const me = ++gen;
     es?.close(); es = null;
@@ -3671,7 +3675,7 @@ function makeConv(body, title) {
       }
       if (me !== gen || !key) return;
       if (key !== r.key && (kind === 'agent' || r.kind === 'agent')) return moved(r);
-      if (key !== r.key) stopClaudeTools();
+      if (key !== r.key) stopTools();
       ({ key, kind } = r);
     }
     lastSeen = Date.now();
@@ -4262,12 +4266,12 @@ function navOf(pane, hist) {
 function toolRow(row, m) {
   if (m.call) row.dataset.call = m.call;
   const prev = row.$tool;
-  if (prev && m.status === 'running' && prev.status && prev.status !== 'running') return;
+  if (prev && m.status === 'running' && prev.status && prev.status !== 'running' && !m.text?.startsWith('Plan ')) return;
   const tool = row.$tool = m.role === 'result' ? { ...prev, ...m, text: prev.text } : m;
   const k = tool.text.split(/\s/)[0], detail = tool.text.slice(k.length).trim() || k;
   const label = KIND[k] ?? k, status = ['declined', 'denied'].includes(tool.status) ? 'failed' : tool.status;
-  const state = { failed: '失败', stopped: '已停止', running: tool.wait ? '等你确认' : '执行中', background: '后台运行' }[status];
-  const info = [state, tool.code != null && `退出 ${tool.code}`, tool.ms > 0 && (tool.ms < 1000 ? `${tool.ms} ms` : dur(tool.ms))].filter(Boolean).join(' · ');
+  const state = { failed: '失败', stopped: '已停止', incomplete: '未完成', running: '执行中', background: '后台运行' }[status];
+  const info = [tool.wait ? '等你确认' : state, tool.code != null && `退出 ${tool.code}`, tool.ms > 0 && (tool.ms < 1000 ? `${tool.ms} ms` : dur(tool.ms))].filter(Boolean).join(' · ');
   const output = [tool.script, tool.output].filter(Boolean).join('\n');
   const expand = output || detail.length > 35, open = row.querySelector('button')?.getAttribute('aria-expanded') === 'true';
   row.dataset.k = label; row.dataset.status = status ?? '';
@@ -4285,7 +4289,7 @@ function toolRow(row, m) {
   for (const t of tools) {
     counts.set(t.dataset.k, (counts.get(t.dataset.k) ?? 0) + 1);
     if (t.dataset.status === 'failed') failed++;
-    if (t.dataset.status === 'running') active = t;
+    if (t.dataset.status === 'running' || t.$tool.wait) active = t;
   }
   group.dataset.status = active ? 'running' : failed ? 'failed' : '';
   group.firstElementChild.textContent = active

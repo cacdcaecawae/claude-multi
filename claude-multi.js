@@ -1333,7 +1333,7 @@ function listGpt(reg = load()) {
       if (!cwd || !title || !fs.existsSync(cwd)) continue;
       const prompt = String(t.preview ?? '').split('\n')[0].trim().slice(0, 200), m = mine.find((x) => x.id === t.id);
       out.push({ id: t.id, gpt: true, acct, accountId: g.id, home: g.home, cwd, title, prompt: prompt && prompt !== title ? prompt : null, at: t.up,
-        model: t.model, effort: t.effort, pid: m?.pid ?? null, web: !!m?.web, since: m?.since ?? null, busy: false, wait: false });
+        model: t.model, effort: t.effort, pid: m?.pid ?? null, web: !!m?.web, ...(m?.agent && { agent: true }), since: m?.since ?? null, busy: false, wait: false });
     }
   });
   return out.sort((a, b) => b.at - a.at);
@@ -1517,12 +1517,25 @@ function agyCmd() { // its installer's agy.exe (on the PATH, or where it puts it
 // after 60 s), stdout }
 const execA = (file, args, o = {}) => new Promise((ok) => require('child_process').execFile(file, args, { encoding: 'utf8', windowsHide: true, timeout: 60000, ...o },
   (e, stdout, stderr) => ok({ status: !e ? 0 : Number.isInteger(e.code) && !e.killed ? e.code : -1, stdout: stdout ?? '', stderr: stderr ?? '' })));
-// the agy programs running (tasklist): { ok, pids }; CM_AGY's own name for tests (an isolated run never sees yours)
-const agyImage = () => (process.env.CM_AGY ? path.basename(process.env.CM_AGY) : 'agy.exe');
-const agyFrom = (out) => [...String(out ?? '').matchAll(/^"([^"]+)","(\d+)"/gm)].filter((m) => m[1].toLowerCase() === agyImage().toLowerCase()).map((m) => +m[2]);
-const agyTasks = async () => { const r = await execA('tasklist', ['/fi', `imagename eq ${agyImage()}`, '/fo', 'csv', '/nh']); return { ok: r.status === 0, pids: agyFrom(r.stdout) }; };
-// (tasklist failing: as if one ran, so nothing switches blind)
+// tasklist can hang with WMI. GetProcessesByName also works while WMI is unavailable.
+const agyQuery = ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+  '$ErrorActionPreference="Stop"; $name=if($env:CM_AGY){[IO.Path]::GetFileNameWithoutExtension($env:CM_AGY)}else{"agy"}; [Diagnostics.Process]::GetProcessesByName($name).Id']];
+const agyFrom = (out) => String(out ?? '').trim().split(/\s+/).map(Number).filter((p) => p > 0);
+const agyTasks = async () => {
+  const r = await execA(...agyQuery, { timeout: 5000 });
+  return { ok: r.status === 0, pids: agyFrom(r.stdout) };
+};
 const agyRunning = async () => { const r = await agyTasks(); return !r.ok || r.pids.length > 0; };
+async function gemCliRunning() {
+  const { ok, pids } = await agyTasks();
+  if (!ok || !pids.length) return !ok;
+  const web = readJson(WEB_TERMS);
+  if (!Array.isArray(web) || !pids.every((p) => web.includes(p))) return true;
+  // Only the service can tell a blank ACP session from one that has just received a prompt.
+  try { await webPost('/api/gem/release', {}, 'POST', AbortSignal.timeout(12000)); }
+  catch { return true; }
+  return agyRunning();
+}
 // The sign-in entry, read and written as agy's keyring library does (a generic credential, its user the part after the
 // colon, its bytes as they are), never through this process: save (to CM_FILE, DPAPI), load (from it), drop, has, peek
 // (its bytes, base64: only for the account's email). Exit 3: there's none.
@@ -1615,7 +1628,7 @@ function gemSettings(home = GEMINI_HOME, script = __filename.replace(/\\/g, '/')
 // (looked for every few seconds): however agy is left after, or its window closed, it's an account. Each time: a sign-in
 // agy has already is never taken unasked (the first's: kept meanwhile, back if none is made). A Google account already
 // here: its sign-in renewed. Not signed in: its folder gone, the one on before on again.
-async function newGemini(running = agyRunning) {
+async function newGemini(running = gemCliRunning) {
   const agy = agyCmd();
   if (!agy) { console.log(`没找到 agy，先装好 Antigravity 的命令行（在 PowerShell 里）：${AGY_GET}`); return null; }
   process.on('SIGINT', () => {}); // Ctrl+C is agy's (signing in given up): this goes on, and puts back what was
@@ -1737,7 +1750,7 @@ function agySlash() {
 async function runGem(g, args = []) {
   const agy = agyCmd();
   if (!agy) { console.log(`没找到 agy，先装好 Antigravity 的命令行（在 PowerShell 里）：${AGY_GET}`); process.exit(1); }
-  try { await gemOn(g); } catch (e) { console.log(e.message); process.exit(1); }
+  try { await gemOn(g, gemCliRunning); } catch (e) { console.log(e.message); process.exit(1); }
   console.log(`使用 Gemini 账号：${g.label}\n正在启动 agy……`);
   process.on('SIGINT', () => {});
   const child = require('child_process').spawn(agy, args, { stdio: 'inherit' });
@@ -2265,7 +2278,7 @@ function rename(id, name) {
 // files) is moved into N's first when another account wrote it last.
 // A Gemini one from the command line (the island, the 管家): which agy run (any: here or in a window), and the account
 // n names (A2 or 2; the one on when none: its record is every account's)
-const agyPids = () => (WIN ? new Set(agyFrom(spawnSync('tasklist', ['/fi', `imagename eq ${agyImage()}`, '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout)) : new Set());
+const agyPids = () => WIN ? new Set(agyFrom(spawnSync(...agyQuery, { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout)) : new Set();
 // Account numbers belong to one snapshot of the list. Resolve a selection by its durable ID.
 function accountById(list, id) {
   if (!id) throw new Error('缺少账号标识，请刷新网页后重新选择');
@@ -2284,7 +2297,7 @@ function resume(id, n) {
   }
   if (s?.sdk) {
     if (n != null) return console.log('API 额度对话不能换账号');
-    return openBrowser(`http://127.0.0.1:${WEB_PORT}/?key=${webKey()}&open=${encodeURIComponent(s.id)}`);
+    return openWebChat(s.id);
   }
   if (!s) { // a GPT one: on its own account (a GPT one changes none), in its folder
     const g = listGpt(reg).find((x) => x.id === id);
@@ -3628,11 +3641,12 @@ function said(j) {
   const c = j.type === 'attachment' ? j.attachment?.prompt : j.message?.content;
   return typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
 }
-// A record read in the web service: its lines told apart on its bytes, each one wanted made a string, the rest (tool
-// output, screenshots: most of a record) never are. Decoded whole, 16 MB held the service 50–80 ms and took 40–56 MB a
+// A record read in the web service: its lines told apart on its bytes, each one wanted made a string, the rest (large
+// reads, screenshots, thinking) never are. Decoded whole, 16 MB held the service 50–80 ms and took 40–56 MB a
 // look (2026-11-23, this PC's biggest records). The words a line is told by, as bytes:
 const W = Object.fromEntries(Object.entries({ user: '"type":"user"', assistant: '"type":"assistant"', queued: '"queued_command"', turn: '"turn_duration"',
-  patch: '"structuredPatch":', result: '"type":"tool_result"', anyResult: '"tool_result"', op: '"queue-operation"', thinking: '"type":"thinking"',
+  image: '"type":"image"', read: '"toolUseResult":{"type":"text","file":', error: '"is_error":true',
+  result: '"type":"tool_result"', anyResult: '"tool_result"', op: '"queue-operation"', thinking: '"type":"thinking"',
   text: '"type":"text"', toolUse: '"type":"tool_use"' }).map(([k, w]) => [k, Buffer.from(w)]));
 // A first look (no from) gets its last keep items or so, from the start of a message of yours: the page draws them at
 // once (all 16 MB of a long one froze it for a second), and asks for the ones before (end: start) as you scroll up.
@@ -3694,7 +3708,7 @@ function history(file, { from, end, keep = 120 } = {}) {
     here = pos;
     if (line.indexOf(W.user) < 0 && line.indexOf(W.assistant) < 0 && line.indexOf(W.queued) < 0 && line.indexOf(W.turn) < 0) continue;
     if (line.indexOf(W.result) >= 0) {
-      if (line.length > 128 * 1024 && line.indexOf(W.patch) < 0) continue; // don't decode screenshots or large Read results
+      if (line.length > 128 * 1024 && (line.includes(W.read) || line.includes(W.image)) && !line.includes(W.error)) continue;
       try {
         const j = JSON.parse(line.toString('utf8'));
         if (j.isSidechain || j.isMeta) continue;
@@ -4276,7 +4290,7 @@ function keepOut(t, d) {
 const DOZE_AFTER = 3600e3, DOZE_KEEP = 24 * 3600e3;
 function dozable(t, j, shells, now = Date.now()) {
   if (t.kind !== 'pty' && !t.agent || t.gone || t.mac || t.switching || t.clients.size || !(t.pid > 0) || !shells || shells.has(t.pid)) return false;
-  if (t.agent?.state().busy) return false;
+  if (t.agent && (t.agent.state().busy || t.agent.hasChildren)) return false;
   if (now - (t.typed ?? 0) < DOZE_AFTER) return false;
   if (t.dir) return j?.status === 'idle' && now - (j.statusUpdatedAt ?? now) >= DOZE_AFTER;
   return now - (t.outAt ?? now) >= DOZE_AFTER;
@@ -4451,7 +4465,7 @@ async function web() {
   // Its marker (gpt-live) as any Codex's, for the CLI and the island: written once its pid is known, its thread added when
   // bound (here, or by a notify or a listing first: taken from it then), gone when it ends.
   const gptLive = () => [...terms.values()].filter((t) => t.gpt && !t.gone);
-  const markWeb = (t) => gptMark({ pid: t.pid, home: t.gpt.home, cwd: t.cwd, since: t.gpt.since, id: t.gpt.id, web: true });
+  const markWeb = (t) => gptMark({ pid: t.pid, home: t.gpt.home, cwd: t.cwd, since: t.gpt.since, id: t.gpt.id, web: true, agent: !!t.agent });
   function bindGpt() {
     const live = gptLive(), marks = gptMarks();
     for (const t of live.filter((x) => !x.agent && !x.gpt.id)) try {
@@ -4528,7 +4542,7 @@ async function web() {
   // has none, and nobody watching it for 30 s ends it (it couldn't be found again)
   const gemLive = () => [...terms.values()].filter((t) => t.gem && !t.gone);
   // an agy not started here (a terminal window's, start An's, one that read the / menu): nothing here can move it, and
-  // it would go on as the next account (tasklist failing: as if one ran)
+  // it would go on as the next account (an unknown process list counts as running)
   let gemQuotaRead;
   const gemForeign = async () => {
     if (gemQuotaRead) await gemQuotaRead;
@@ -4544,6 +4558,14 @@ async function web() {
   const gemBusy = (g, n) => new Error(`还有 ${n} 个 Gemini 对话在运行：同一时间只能一个 Gemini 账号在线，换到 A${geminiAccounts().findIndex((x) => x.id === g.id) + 1} 要先关掉它们（在网页上换账号，确认后会一起换过去）`);
   let gemMoveQ = Promise.resolve();
   const gemBlank = (t) => t.agent && !t.resumed && !t.agent.sent && !t.switching && !t.agent.state().busy;
+  async function releaseGemBlanks() {
+    const up = gemLive();
+    if (up.some((t) => !gemBlank(t))) throw new Error('还有 Gemini 对话在运行');
+    await Promise.all(up.map((t) => {
+      t.discarded = true;
+      return t.agent.close(true);
+    }));
+  }
   function undoGemSwitch(t) {
     t.switching = false;
     if (t.gone || !t.agent) return;
@@ -4555,17 +4577,15 @@ async function web() {
   function gemMove(g, move) {
     const p = gemMoveQ.then(async () => {
       const reg = load();
-      accountById(geminiAccounts(reg), g.id); // the queued switch may outlive the selected account
-      if (reg.geminiOn === g.id) return [];
-      // Empty chats can stay open for a draft. Only release them when changing accounts.
-      await Promise.all(gemLive().filter(gemBlank).map((t) => {
-        t.discarded = true;
-        return t.agent.close(true);
-      }));
-      const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive();
+      if (g) {
+        accountById(geminiAccounts(reg), g.id); // the queued switch may outlive the selected account
+        if (reg.geminiOn === g.id) return [];
+      }
+      if (gemLive().length && await gemForeign()) throw new Error('电脑的终端窗口里还有 agy 在运行：先在那里结束它，再换 Gemini 账号（同一时间只能一个 Gemini 账号在线）');
+      if (!g) return releaseGemBlanks(); // the CLI handles sign-in after checking again for agy
+      const was = geminiAccounts(reg).find((x) => x.id === reg.geminiOn), ours = gemLive().filter((t) => !gemBlank(t));
       if (ours.length && !move) throw gemBusy(g, ours.length);
       if (ours.length) {
-        if (await gemForeign()) throw new Error('电脑的终端窗口里还有 agy 在运行：先在那里结束它，再换 Gemini 账号（同一时间只能一个 Gemini 账号在线）');
         try {
           for (const t of ours) { t.switching = true; require('child_process').execFile('taskkill', ['/pid', String(t.pid), '/t', '/f'], { windowsHide: true }, () => {}); }
           for (let k = 0; k < 50 && ours.some((t) => !t.gone); k++) await sleep(100);
@@ -4575,8 +4595,11 @@ async function web() {
           e.moved = ours.filter((t) => t.gone); e.back = was; throw e;
         }
       }
-      if (gemQuotaRead) await gemQuotaRead;
-      try { await gemOn(g); } catch (e) {
+      try {
+        await releaseGemBlanks();
+        if (gemQuotaRead) await gemQuotaRead;
+        await gemOn(g);
+      } catch (e) {
         if (ours.length && was) try { await gemOn(was); } catch {}
         e.moved = ours; e.back = was; throw e;
       }
@@ -4592,11 +4615,11 @@ async function web() {
       .then((t) => movedTo(x, { key: t.key, kind: t.kind, id: t.gem.id, terminal: t.fallback, acct: n }), (e) => { send(x, 'swapfail', { err: `没换成：${e.message}` }); send(x, 'gone', {}); })
       .finally(() => { x.switching = false; });
   };
-  // Every agy.exe running (tasklist, every 10 s) and what each one's log says (read every 2 s, only what it added):
+  // Every agy.exe running (every 10 s) and what each one's log says (read every 2 s, only what it added):
   // gemAgys id → { pid, since, cut, ask }; of those, the ones not run here (a terminal window's): gemPc. One run here that
   // moved to another conversation (/clear, /new, /resume, /fork typed in it) is followed, as a Claude one's session file
   // is: its 对话, the list and its notes go with it, and the new one isn't started a second time. (An agy of ours just
-  // ended isn't taken for a terminal window's till tasklist says it's gone)
+  // ended isn't taken for a terminal window's till the process list says it's gone)
   let gemPids = new Set(), gemAgys = new Map(), gemPc = new Map(), gemSeen = '';
   const gemRead = () => {
     const all = [...terms.values()].filter((t) => t.gem), ours = new Map(all.filter((t) => !t.gone && !t.agent).map((t) => [t.pid, t])), mine = new Set(all.map((t) => t.pid));
@@ -4657,7 +4680,7 @@ async function web() {
   const gemNote = (x, kind, s) => {
     const err = kind === 'done' && s?.err;
     dropNote({ kind, project: path.basename(x.cwd), msg: kind === 'ask' ? '需要你确认一下' : !err ? '任务完成，等你下一步指示' : GEM_QUOTA.test(err) ? `额度用完了，可以换个 Gemini 账号接着聊：${err}` : `出错停下了：${err}`,
-      title: listGemini().find((g) => g.id === x.id)?.title || x.title || null, id: x.id, gem: true }, x.pid);
+      title: listGemini().find((g) => g.id === x.id)?.title || x.title || null, id: x.id, gem: true, agent: !!x.agent }, x.pid);
   };
   const gemFrom = Date.now(), told = new Map(); // id → { done: its steps at the last end told, ask: the last question told (its time) }
   setInterval(() => {
@@ -4822,14 +4845,14 @@ async function web() {
       if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
       if (gem && done && !done.continuing && !gemQuotaRead)
         gemQuotaRead = refreshGemQuota(g, agy).catch(() => {}).finally(() => { gemQuotaRead = null; });
-      if (done && !done.continuing && !done.stopped || ask && ask !== t.ask) try {
+      if (ask ? ask !== t.ask : done && !done.continuing && !done.stopped) try {
         const kind = ask ? 'ask' : 'done';
         const error = done && done.status !== 'completed' && (done.error?.split('\n')[0].slice(0, 200) || '本轮已停止，请查看对话');
-        if (gem) gemNote({ cwd, pid: t.pid, id: info.id, title: t.agent.title }, kind, { err: error });
+        if (gem) gemNote({ cwd, pid: t.pid, id: info.id, title: t.agent.title, agent: true }, kind, { err: error });
         else {
           const title = gptSessions().find((s) => s.id === info.id)?.title || t.agent.title;
           const msg = ask ? '需要你确认一下' : error || '任务完成，等你下一步指示';
-          dropNote({ kind, id: info.id, project: path.basename(cwd), msg, title, gpt: true }, t.pid);
+          dropNote({ kind, id: info.id, project: path.basename(cwd), msg, title, gpt: true, agent: true }, t.pid);
         }
       } catch {}
       t.ask = ask;
@@ -5463,6 +5486,7 @@ async function web() {
     'GET /api/gpt': (q) => { const s = gptSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: !!s?.web, busy: !!s?.busy, wait: !!s?.wait }; },
     // a Gemini one as the 管家's chat look asks: running (here, or in a terminal window), at work, asking (its record)
     'GET /api/gem': (q) => { const s = gemSessions().find((x) => x.id === q.get('id')); return { pid: s?.pid ?? null, web: s?.web !== false, busy: !!s?.busy, wait: !!s?.wait, agent: !!s?.agent }; },
+    'POST /api/gem/release': async () => { await gemMove(null); return {}; },
     'GET /api/history': (q) => {
       const gt = terms.get(q.get('key') ?? '');
       if (gt?.agent) { // the rest comes over SSE, including after a reconnect
@@ -5805,6 +5829,7 @@ async function web() {
       else if (b.op === 'end') await a.close(true);
       else if (b.op === 'terminal') {
         if (a.state().busy) throw new Error('请等这轮结束或先停止，再切换到终端');
+        if (a.state().ask) throw new Error('请先回答当前问题，再切换到终端');
         if (doing.has(b.id)) throw new Error('对话正在切换，请稍后再试');
         const free = hold(b.id, 'swap'), resume = t.resumed || a.sent ? b.id : null;
         t.switching = true;
@@ -6611,6 +6636,10 @@ function upgrade(dir = __dirname) {
   // run by the new code (this process is the old)
   process.exitCode = spawnSync(process.execPath, [path.join(dir, 'claude-multi.js'), 'setup', '--no-open'], { stdio: 'inherit', windowsHide: true }).status ?? 1;
 }
+function openWebChat(id) {
+  if (!/^[\w-]{1,80}$/.test(id ?? '')) return console.log('无效的对话编号');
+  return openBrowser(`http://127.0.0.1:${WEB_PORT}/?key=${webKey()}&open=${encodeURIComponent(id)}`);
+}
 function openBrowser(link) {
   require('child_process').spawn(process.platform === 'darwin' ? 'open' : 'explorer.exe', [link], { detached: true, stdio: 'ignore' }).on('error', () => console.error('无法打开浏览器，请手动打开网页')).unref();
 }
@@ -6703,6 +6732,7 @@ if (require.main === module) {
   else if (cmd === 'report' || cmd === 'ask') reportTo(cmd, process.argv.slice(3));
   else if (cmd === 'delete') del(process.argv[3]);
   else if (cmd === 'remove') remove(process.argv[3]);
+  else if (cmd === 'web' && process.argv[3] === 'open') openWebChat(process.argv[4]);
   else if (cmd === 'web') process.argv[3] === 'restart' ? restartWeb() : web();
   else if (cmd === 'setup') setup();
   else if (cmd === 'update') upgrade();

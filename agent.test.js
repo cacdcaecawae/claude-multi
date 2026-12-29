@@ -581,6 +581,96 @@ test('ACP wakes after prompt completion, keeps approvals live and can cancel wit
   assert.ok(a.snapshot().items.at(-1).stopped);
 });
 
+test('progress from a known ACP daemon never starts a turn or queues the next prompt', async (t) => {
+  const { a, update, put, sent, events } = fixture(t, true);
+  await a.ready; await a.send('start');
+  const tool = { toolCallId: 'server', kind: 'execute', rawInput: { IsDaemon: true, CommandLine: 'npm start' } };
+  update('tool_call', { ...tool, status: 'in_progress' });
+  put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+  const row = a.snapshot().items.find((m) => m.role === 'tool');
+  for (const fields of [{ toolCallId: tool.toolCallId }, tool]) {
+    update('tool_call_update', { ...fields, status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'GET /' } }] });
+    assert.equal(a.state().busy, false);
+    assert.equal(row.output, 'GET /');
+    assert.equal(row.status, 'background');
+  }
+  assert.equal(events.flatMap((f) => f.items).filter((m) => m.role === 'done').length, 1);
+  await a.send('next');
+  assert.equal(sent.at(-1).params.prompt[0].text, 'next');
+  update('tool_call_update', { toolCallId: tool.toolCallId, status: 'in_progress' });
+  assert.equal(row.status, 'background');
+});
+
+test('cancelling an ACP wake discards the tail and rejects its late permission, then accepts new work', async (t) => {
+  const { a, tell, update, sent, put } = fixture(t, true);
+  await a.ready;
+  const say = (text) => update('agent_message_chunk', { content: { type: 'text', text } });
+  say('woken');
+  await a.stop(a.state().token);
+  say('tail');
+  update('agent_thought_chunk', { content: { type: 'text', text: 'late' } });
+  tell('session/request_permission', { toolCall: { toolCallId: 'late' }, options: [] }, 91);
+  assert.equal(sent.at(-1).result.outcome.outcome, 'cancelled');
+  update('usage_update', { size: 100, used: 15 });
+  await sleep(600);
+  assert.equal(a.state().busy, false);
+  assert.deepEqual(a.snapshot().items.map((m) => m.role), ['claude', 'done']);
+  assert.equal(a.snapshot().items.at(-1).stopped, true);
+  say('next wake');
+  assert.equal(a.state().busy, true);
+  await a.stop(a.state().token);
+  await a.send('next prompt');
+  const id = sent.at(-1).id;
+  say('yes'); put({ id, result: { stopReason: 'end_turn' } });
+  assert.equal(a.snapshot().items.at(-2).text, 'yes');
+});
+
+test('Gemini questions offer the actual ACP choices and send a selection instead of enqueueing text', async (t) => {
+  const { a, tell, sent } = fixture(t, true);
+  await a.ready; await a.send('ask');
+  const options = ['甲', '乙', '跳过'].map((name, i) => ({ kind: i === 2 ? 'reject_once' : 'allow_once', name, optionId: String(i) }));
+  const title = '选哪种方案？';
+  for (const fields of [{ name: 'ask_question', title: 'ask_question', args: { Question: title } }, { kind: 'other', rawInput: { Question: title } }, { kind: 'think' }, {}]) {
+    tell('session/request_permission', { toolCall: { toolCallId: 'q', title, ...fields }, options }, 51);
+    const card = a.state().ask;
+    assert.equal(card.title, title);
+    assert.ok(!card.detail);
+    assert.deepEqual(card.options.map((o) => o.label), ['甲', '乙', '跳过']);
+    await assert.rejects(a.send('乙', a.state().token));
+    a.answer(card.key, '1');
+    assert.equal(sent.at(-1).result.outcome.optionId, '1');
+    assert.equal(a.snapshot().queue.length, 0);
+  }
+  for (const fields of [{ title: 'Create a.js?' }, { title, kind: 'execute' }, { title, name: 'delete' }, { title, rawInput: { Path: 'a' } }]) {
+    tell('session/request_permission', { toolCall: { toolCallId: 'unsafe', ...fields }, options }, 52);
+    assert.throws(() => a.answer(a.state().ask.key, '1'));
+    a.answer(a.state().ask.key, '2');
+  }
+});
+
+test('an ACP edit with only args still contributes the file to the changes card', async (t) => {
+  const { a, update } = fixture(t, true);
+  await a.ready; await a.send('edit');
+  update('tool_call', { toolCallId: 'write', kind: 'edit', args: { Path: 'a.js', Content: 'hello' } });
+  update('tool_call_update', { toolCallId: 'write', status: 'completed' });
+  assert.equal(a.snapshot().items.at(-1).patch, '+hello');
+});
+
+test('unchanged approvals send only the key while reconnect snapshots retain the full patch', async (t) => {
+  const { a, tell, events } = fixture(t);
+  await a.ready; await a.send('patch');
+  const diff = 'a'.repeat(500000);
+  tell('item/started', { item: { type: 'fileChange', id: 'big', changes: [{ path: 'a', kind: { type: 'add' }, diff }] } });
+  tell('item/fileChange/requestApproval', { itemId: 'big' }, 40);
+  const card = events.at(-1).ask;
+  assert.ok(card.detail.endsWith(diff));
+  tell('turn/plan/updated', { plan: [{ step: 'waiting', status: 'inProgress' }] });
+  assert.deepEqual(events.at(-1).ask, { key: card.key });
+  assert.deepEqual(a.snapshot().ask, card);
+  a.answer(card.key, 'decline');
+  assert.equal(events.at(-1).ask, null);
+});
+
 test('late tool output cannot reopen a completed ACP tool or block a queued follow-up', async (t) => {
   const { a, sent, update } = fixture(t, true);
   await a.ready;
@@ -791,6 +881,53 @@ test('display a parsed command and child progress without mixing in child messag
   tell('item/agentMessage/delta', { threadId: 'other', delta: 'private' });
   tell('item/completed', { item: { ...sub, kind: 'completed' } });
   assert.deepEqual(a.snapshot().items.slice(1).map((m) => [m.text, m.status]), [['Agent  review', 'completed']]);
+});
+
+test('a live child can ask after its parent finishes, across another turn, until it exits', async (t) => {
+  const { a, tell, sent, events } = fixture(t);
+  await a.ready; await a.send('review');
+  const item = { type: 'subAgentActivity', agentThreadId: 'child', agentPath: 'helper' };
+  const child = { threadId: 'child', turnId: 'subturn' };
+  tell('item/completed', { item: { ...item, kind: 'started' } });
+  tell('turn/started', { ...child, turn: { id: 'subturn' } });
+  tell('item/started', { ...child, item: { type: 'fileChange', id: 'edit', changes: [{ path: 'p.js', kind: { type: 'add' }, diff: 'code' }] } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  const row = a.snapshot().items.find((m) => m.agentPath);
+  assert.ok(a.hasChildren);
+  assert.equal(row.status, 'background');
+  tell('item/fileChange/requestApproval', { ...child, itemId: 'edit' }, 31);
+  assert.equal(a.state().busy, false);
+  assert.match(events.at(-1).ask.title, /helper/);
+  assert.match(a.snapshot().ask.detail, /p\.js\n\+code/);
+  assert.equal(row.wait, true);
+  await assert.rejects(a.send('pending'), /先回答/);
+  a.answer(a.state().ask.key, 'decline');
+  assert.deepEqual(sent.at(-1), { id: 31, result: { decision: 'decline' } });
+  tell('turn/started', { turnId: 'turn-2', turn: { id: 'turn-2' } });
+  assert.ok(a.state().busy);
+  tell('item/commandExecution/requestApproval', { ...child, command: 'npm test' }, 32);
+  const key = a.state().ask.key;
+  tell('turn/completed', { turnId: 'turn-2', turn: { id: 'turn-2', status: 'completed' } });
+  assert.equal(a.state().busy, false);
+  assert.equal(a.state().ask.key, key);
+  tell('item/commandExecution/requestApproval', { ...child, turnId: 'old', command: 'stale' }, 33);
+  assert.equal(sent.at(-1).error.code, -32600);
+  tell('item/completed', { item: { ...item, kind: 'completed' } });
+  assert.equal(row.status, 'completed');
+  assert.equal(a.hasChildren, false);
+  assert.equal(a.state().ask, null);
+  assert.throws(() => a.answer(key, 'accept'));
+  tell('item/commandExecution/requestApproval', { ...child, command: 'late' }, 34);
+  assert.equal(sent.at(-1).error.code, -32600);
+});
+
+test('finishing normally leaves live commands in the background and unfinished plans incomplete', async (t) => {
+  const { a, tell } = fixture(t);
+  await a.ready; await a.send('work');
+  tell('item/started', { item: { type: 'commandExecution', id: 'cmd', command: 'npm start', processId: '22' } });
+  tell('turn/plan/updated', { plan: [{ step: 'check', status: 'inProgress' }] });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.deepEqual(a.snapshot().items.filter((m) => m.role === 'tool').map((m) => m.status), ['background', 'incomplete']);
 });
 
 test('only a known live child can request approval, and its questions expire when it ends', async (t) => {

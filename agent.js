@@ -64,7 +64,7 @@ function acpTool(prev, update) {
 }
 function acpDiffs(t) {
   const diffs = t.content?.filter((c) => c?.type === 'diff') ?? [];
-  const raw = t.rawInput;
+  const { rawInput: raw = t.args } = t;
   if (t.content == null && typeof raw?.Path === 'string' && typeof raw.Content === 'string') {
     diffs.push({ path: raw.Path, newText: raw.Content });
   }
@@ -91,17 +91,24 @@ function codexCommand(raw, actions) {
   return { text: `${name}  ${label}`, ...(raw && label !== raw && { script: limit(raw) }) };
 }
 
-function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, wakeStatus }) {
+function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
   // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
   let followUp, sleeping, steering;
-  let lastTurn, saved = 0, pushed, quiet;
-  const processes = new Map(), acpTools = new Map(), childEdits = new Map();
+  let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
+  const processes = new Map(), acpTools = new Map(), children = new Map();
   let draining;
   const current = () => questions.size ? questions.values().next().value.card ?? null : sleeping && followUp || null;
   const state = () => ({ id, token, busy: !!started, stopping, ask: current() });
+  function emit(frame) {
+    // Cards are immutable per key. A new connection always gets the full card in snapshot().
+    const key = frame.ask?.key;
+    if (key && key === sentAsk) frame.ask = { key };
+    sentAsk = key;
+    sendFrame(frame);
+  }
   const publish = (...items) => emit({ ...state(), items });
   function write(message) {
     if (closed || !proc.stdin.writable) throw new Error('对话进程已退出');
@@ -183,6 +190,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     } catch {} // a temporarily locked history database must not drop the tail or block a send
     token = randomUUID();
     started = Date.now();
+    cancelledWake = false;
     pushed = automatic && gem;
     if (automatic) publish();
   }
@@ -192,8 +200,16 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     if (stopping && status === 'completed') status = 'interrupted'; // cancellation can race the last token
     reply();
     for (const [key, m] of calls) {
+      if (m?.agentPath && !closed) {
+        if (m.status === 'running') { m.status = 'background'; publish(m); }
+        continue;
+      }
       if (m?.status === 'running') {
-        m.status = status === 'completed' && (m.text.startsWith('Agent ') || acpTools.has(key)) ? 'background' : 'stopped';
+        m.status = 'stopped';
+        if (status === 'completed') {
+          if (key === '$plan') m.status = 'incomplete';
+          else if (processes.has(key) || m.text.startsWith('Agent ') || acpTools.has(key)) m.status = 'background';
+        }
         m.wait = false; publish(m);
       }
       // agy reports daemon results with the original tool ID, sometimes several turns later.
@@ -203,8 +219,10 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     lastTurn = status === 'completed' && (gem ? !pushed : turn);
     pushed = false;
     const stopped = stopping;
-    followUp = sleeping = steering = null; processes.clear(); acpTools.clear(); childEdits.clear();
-    token = started = turn = null; stopping = false; questions.clear(); changes.clear();
+    followUp = sleeping = steering = null; processes.clear(); acpTools.clear();
+    if (closed) children.clear();
+    for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
+    token = started = turn = null; stopping = false; changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
     record({ role: 'done', text: String(ms), status, continuing: status === 'completed' && queue.length > 0,
       ...(stopped && { stopped }), ...(error && { error: limit(error, 1000) }) });
@@ -231,6 +249,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       const command = raw?.CommandLine ?? raw?.command ?? raw?.Command;
       const hasCommand = typeof command === 'string' && command.trim();
       const unknown = !t.kind || t.kind === 'other';
+      const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
       // agy 1.6.4 calls MCP tools "execute" too. Their scope is the server, tool and arguments.
       const mcp = t.name === 'call_mcp_tool' || !t.name && (t.title === 'call_mcp_tool' || raw?.ServerName != null && raw?.ToolName != null);
       const namedTool = unknown && /^[\w-]+\.[\w.-]+(?:\s|$)/.test(t.title) && !t.name
@@ -250,8 +269,17 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
         incomplete ||= !patch || edits.some((e) => !e.text.trim() || !e.patch || e.clipped)
           || locations?.some((l) => !targets.has(acpPath(cwd, l?.path))) || raw?.Path != null && !targets.has(acpPath(cwd, raw.Path))
           || typeof raw?.Content === 'string' && !body;
-      } else if (unknown && !hasCommand && !mcp && !namedTool) incomplete = true;
-      const options = p.options.filter((o) => ['allow_once', 'reject_once'].includes(o.kind));
+      } else if (unknown && !hasCommand && !mcp && !namedTool) {
+        // Some ACP questions omit the tool name. Only accept bare questions with explicit choices.
+        const question = raw?.Question || t.title;
+        const choices = !t.name && /[?？]\s*$/.test(question) && options.filter((o) => o.kind === 'allow_once').length > 1
+          && !t.content?.length && (!raw || Object.keys(raw).every((k) => k === 'Question'));
+        incomplete ||= t.name !== 'ask_question' && !choices;
+        if (!incomplete && typeof question === 'string' && question.trim()) {
+          card.title = question;
+          if (raw?.Question === question && Object.keys(raw).length === 1) card.detail = '';
+        }
+      }
       card.options = options.map((o) => ({ value: o.optionId, label: o.name, allow: o.kind === 'allow_once' }));
       decide = (v) => {
         if (patch && options.some((o) => o.optionId === v && o.kind === 'allow_once')) changes.set(t.toolCallId, diffs);
@@ -341,6 +369,13 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     write({ id: rpc, result: q.decide(value) });
     resolved(rpc);
   }
+  function endChild(threadId, status) {
+    if (!children.delete(threadId)) return;
+    for (const [rpc, q] of questions) if (q.thread === threadId) resolved(rpc);
+    const key = '$agent:' + threadId;
+    tool(key, { status, wait: false });
+    calls.delete(key);
+  }
   function codexEvent(method, p) {
     if (method === 'turn/completed') {
       if (draining) { draining.done = p.turn; return; }
@@ -394,15 +429,10 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       case 'mcpToolCall': text = `MCP  ${i.server}.${i.tool}`; output = i.error?.message; break;
       case 'dynamicToolCall': text = 'Tool  ' + i.tool; break;
       case 'subAgentActivity':
-        if (!i.agentThreadId) return;
-        const key = '$agent:' + i.agentThreadId;
-        if (i.kind === 'completed' || i.kind === 'interrupted') {
-          childEdits.delete(calls.get(key));
-          for (const [rpc, q] of questions) if (q.thread === i.agentThreadId) resolved(rpc);
-        } else if (calls.get(key) === null && ['started', 'interacted'].includes(i.kind)) calls.delete(key);
+        if (!i.agentThreadId || !['started', 'interacted'].includes(i.kind)) return;
+        if (!children.has(i.agentThreadId)) children.set(i.agentThreadId, { parent: turn, edits: new Map() });
         const agentPath = limit(i.agentPath || i.agentThreadId, 200);
-        return tool(key, { text: 'Agent  ' + agentPath, agentPath,
-          status: i.kind === 'completed' ? 'completed' : i.kind === 'interrupted' ? 'stopped' : 'running' });
+        return tool('$agent:' + i.agentThreadId, { text: 'Agent  ' + agentPath, agentPath, status: 'running' });
       case 'collabAgentToolCall':
         text = 'Agent  ' + [i.tool, i.prompt].filter(Boolean).join(' · ');
         output = Object.entries(i.agentsStates ?? {}).map(([k, s]) => `${k} · ${s.status} ${s.message ?? ''}`).join('\n'); break;
@@ -426,7 +456,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       }
     }
   }
-  function acpEvent(u) {
+  function acpEvent(u, background = false) {
     const event = u.sessionUpdate;
     if (event === 'agent_message_chunk' && u.content.type === 'text') return chunk(u.content.text);
     if (event === 'plan') return codexEvent('turn/plan/updated', { plan: u.entries.map((e) => ({ step: e.content, status: e.status === 'in_progress' ? 'inProgress' : e.status })) });
@@ -438,7 +468,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     const output = name === 'Bash' || name === 'MCP' || u.status === 'failed' || prev?.status === 'failed'
       ? content.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text).join('\n') : '';
     // A final content-only update adds output, without restarting the tool or replaying its edits.
-    if (prev?.status === 'completed' || prev?.status === 'failed') return output && tool(key, { output: limit(output) });
+    if (background || prev?.status === 'completed' || prev?.status === 'failed') return output && tool(key, { output: limit(output) });
     const edits = acpDiffs(u);
     const done = ['completed', 'failed'].includes(u.status);
     checkAcpApprovals(u, done);
@@ -471,7 +501,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
   async function childApproval(rpc, p, method, child) {
     const { threadId, turnId, itemId } = p;
     if (method !== 'item/fileChange/requestApproval' || !turnId || !itemId) return ask(rpc, p, method, child);
-    const edits = childEdits.get(child)?.get(turnId + ':' + itemId);
+    const edits = children.get(threadId).edits.get(turnId + ':' + itemId);
     if (edits?.length) return ask(rpc, p, method, child, edits);
     // Only resume includes pending changes in 0.177.4. It may replay the same approval RPC.
     const loading = { thread: threadId };
@@ -521,7 +551,14 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       }
       if (u.sessionUpdate === 'config_option_update') model = u.configOptions.find((o) => o.category === 'model')?.currentValue ?? model;
       if (u.sessionUpdate === 'session_info_update' && u.title) title = limit(u.title, 100);
-      if (u.sessionUpdate === 'usage_update' && u.size > 0) ctx = Math.round(100 * u.used / u.size);
+      if (u.sessionUpdate === 'usage_update') {
+        if (u.size > 0) ctx = Math.round(100 * u.used / u.size);
+        cancelledWake = false;
+      }
+      if (u.sessionUpdate === 'tool_call_update' && calls.get(u.toolCallId)?.status === 'background') {
+        if (!['completed', 'failed'].includes(u.status)) return acpEvent(u, true);
+        cancelledWake = false;
+      }
     }
     if (!gem && id && p?.threadId === id && method === 'turn/started' && p.turn?.id && rpc == null && (!p.turnId || p.turnId === p.turn.id)) {
       if (draining?.done && p.turn.id !== turn) {
@@ -533,25 +570,42 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
       else if (started && !turn) turn = p.turn.id;
     }
     if (gem && !started && id && p?.sessionId === id) {
+      if (cancelledWake) {
+        if (method === 'session/request_permission' && rpc != null) return write({ id: rpc, result: { outcome: { outcome: 'cancelled' } } });
+        if (method === 'session/update') return;
+      }
       const u = method === 'session/update' && p.update;
       if (method === 'session/request_permission' && rpc != null || u && (
         u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text ||
-        ['agent_thought_chunk', 'plan', 'tool_call'].includes(u.sessionUpdate) ||
+        ['plan', 'tool_call'].includes(u.sessionUpdate) ||
         u.sessionUpdate === 'tool_call_update' && (calls.has(u.toolCallId) || ['pending', 'in_progress'].includes(u.status)))) begin(true);
     }
-    // Only a child explicitly announced in this turn may ask. Its messages never join the parent transcript.
-    if (!gem && started && p?.threadId && p.threadId !== id) {
-      const child = calls.get('$agent:' + p.threadId);
-      if (child?.agentPath && child.status === 'running') {
-        if (rpc != null) return childApproval(rpc, p, method, child).catch(close);
+    // The parent's turn may have ended before its child asks, or before Codex reports its exit.
+    if (!gem && p?.threadId === id && rpc == null && p?.item?.type === 'subAgentActivity' &&
+        (method === 'item/started' || method === 'item/completed')) {
+      const i = p.item, child = children.get(i.agentThreadId);
+      if (child && (!p.turnId || child.parent === p.turnId) && ['completed', 'interrupted'].includes(i.kind))
+        return endChild(i.agentThreadId, i.kind === 'completed' ? 'completed' : 'stopped');
+    }
+    if (!gem && p?.threadId && p.threadId !== id) {
+      const child = children.get(p.threadId);
+      if (child) {
+        if (method === 'turn/started' && rpc == null) child.turn = p.turn?.id;
+        const childTurn = p.turnId ?? p.turn?.id;
+        if (child.turn && childTurn && childTurn !== child.turn) {
+          if (rpc != null) write({ id: rpc, error: { code: -32600, message: 'Inactive session' } });
+          return;
+        }
+        if (rpc != null) return childApproval(rpc, p, method, calls.get('$agent:' + p.threadId)).catch(close);
+        if (method === 'turn/completed' || method === 'thread/closed')
+          return endChild(p.threadId, p.turn?.status === 'completed' ? 'completed' : p.turn?.status === 'failed' ? 'failed' : 'stopped');
         if (p.item?.type === 'fileChange' && p.item.id) {
           const k = p.turnId + ':' + p.item.id;
-          if (method === 'item/started' && Array.isArray(p.item.changes)) {
-            if (!childEdits.has(child)) childEdits.set(child, new Map());
-            childEdits.get(child).set(k, p.item.changes);
-          } else if (method === 'item/completed') childEdits.get(child)?.delete(k);
+          if (method === 'item/started' && Array.isArray(p.item.changes)) child.edits.set(k, p.item.changes);
+          else if (method === 'item/completed') child.edits.delete(k);
         }
         if (method === 'serverRequest/resolved' && questions.get(p.requestId)?.thread === p.threadId) return resolved(p.requestId);
+        return;
       }
     }
     if (!started || !id || (gem ? p?.sessionId : p?.threadId) !== id ||
@@ -643,8 +697,9 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     if (closed || !id || !proc.stdin.writable) throw new Error('对话还没连接好');
     if (typeof text !== 'string' || !text.trim() || text.length > 1 << 20) throw new Error('消息为空或过长');
     if (active && token !== active) throw new Error('对话轮次已变化，请确认后再发');
+    if (questions.size) throw new Error('请先回答当前问题');
     if (started) {
-      if (!active || stopping || questions.size) throw new Error('上条消息还在处理中，等完成后再发送');
+      if (!active || stopping) throw new Error('上条消息还在处理中，等完成后再发送');
       if (gem) {
         if (queue.length >= 20 || queue.reduce((n, q) => n + q.text.length, text.length) > 1 << 20) throw new Error('排队的消息太多，请稍后再试');
         queue.push({ text, at: Date.now() });
@@ -713,7 +768,11 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
         write({ method: 'session/cancel', params: { sessionId: id } });
         for (const rpc of questions.keys()) write({ id: rpc, result: { outcome: { outcome: 'cancelled' } } });
         questions.clear();
-        if (pushed) finish('interrupted'); else publish();
+        if (pushed) {
+          // shortcut: ACP has no cancel acknowledgement for a wake. Drain until usage, another daemon's result or a new prompt.
+          cancelledWake = true;
+          finish('interrupted');
+        } else publish();
       } else {
         const running = new Map(processes);
         draining = {}; // turn/completed may arrive before the interrupt response
@@ -737,6 +796,7 @@ function connectAgent(proc, { gem, cwd, resume, emit, historyEnd, savedThrough, 
     return { ...state(), before, queue, commands, items: tail, reset: true };
   }
   return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, state, snapshot,
+    get hasChildren() { return children.size > 0; },
     get before() { return before; }, get title() { return title; }, get sent() { return sent; }, get line() { return { model, ctx }; } };
 }
 

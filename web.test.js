@@ -800,6 +800,9 @@ const press = async (key, shift = false) => {
     assert.equal(openBodies.at(-1).chat, true);
     assert.equal(openBodies.at(-1).gem, gem);
     assert.equal(await evaluate("!!findAgent('.xterm')"), false);
+    await evaluate("ha.say('/tmp 目录满了')");
+    assert.equal(chatPosts.at(-1)?.text, '/tmp 目录满了');
+    assert.equal(await evaluate("ha.say('/unsupported')"), false);
     if (gem) {
       const searched = cmdAsks.length;
       await evaluate("(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '/'; t.dispatchEvent(new Event('input')); })()");
@@ -829,11 +832,26 @@ const press = async (key, shift = false) => {
     }
     frame({ ask, items: [{ role: 'chunk', text: '测试' }] });
     await until("ha.live === 'ask' && !!findAgent('[data-decision]')");
+    frame({ ask: { key: ask.key }, items: [{ role: 'chunk', text: '中' }] });
+    await until("findAgent('.chunk').textContent.endsWith('中')");
     assert.equal(await evaluate("findAgent('.ask pre').textContent"), ask.detail);
-    assert.deepEqual(await evaluate("[findAgent('.chunk').textContent, !!findAgent('.ask img'), findAgent('.patch').open, findAgent('.msgs').scrollWidth <= findAgent('.msgs').clientWidth + 1]"), ['在检查测试', false, true, true]);
+    assert.deepEqual(await evaluate("[findAgent('.chunk').textContent, !!findAgent('.ask img'), findAgent('.patch').open, findAgent('.msgs').scrollWidth <= findAgent('.msgs').clientWidth + 1]"), ['在检查测试中', false, true, true]);
     await evaluate("findAgent('[data-decision]').click()");
     for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'q1'; i++) await new Promise((r) => setTimeout(r, 50));
     assert.deepEqual(chatPosts.at(-1), { op: 'answer', id: 'thread', key: 'native', question: 'q1', value: 'ok' });
+    if (gem) {
+      frame({ ask: { title: '选哪种方案？', key: 'acp', options: [{ label: '甲', value: '0' }, { label: '乙', value: '1' }] } });
+      await until("findAgent('.ask')?.textContent.includes('选哪种方案？')");
+      await evaluate(`findAgent('[data-decision="1"]').click()`);
+      for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'acp'; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(chatPosts.at(-1), { op: 'answer', id: 'thread', key: 'native', question: 'acp', value: '1' });
+    } else {
+      frame({ busy: false, ask: { ...ask, key: 'child', title: '子任务 helper · 允许执行命令？' } });
+      await until("ha.live === 'ask' && findAgent('.ask')?.textContent.includes('helper')");
+      await evaluate("findAgent('[data-decision]').click()");
+      for (let i = 0; i < 40 && chatPosts.at(-1)?.question !== 'child'; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(chatPosts.at(-1).question, 'child');
+    }
     const more = { key: 'q2', title: '需要补充', questions: [{ text: '顺序', options: [{ label: '从新到旧' }] }, { text: '说明' }] };
     frame({ ask: more });
     await until("!!findAgent('.ask input')");
@@ -896,12 +914,24 @@ const press = async (key, shift = false) => {
     assert.equal(await evaluate("!!findAgent('.xterm')"), true);
     assert.equal(chatPosts.at(-1).op, 'terminal');
     await evaluate('closeConv(ha)');
-    if (gem) {
-      chat = { busy: false, before: 0, items: [user, { role: 'note', text: '保留这条报错' }] };
-      await evaluate("ha = makeConv({ acct: 1, gem: true, dir: 'C:/test' }, '已退出'); addConv(focusG, ha)");
+    {
+      const plan = { role: 'tool', call: 'plan', text: 'Plan  执行计划', status: 'completed', output: '✓ 甲' };
+      const bg = { ...run, call: 'bg', status: 'background' };
+      const child = { ...bg, call: 'child', text: 'Agent  helper', wait: true };
+      chat = { before: 0, items: [user, run, bg, plan, child, { role: 'note', text: '保留这条报错' }] };
+      await evaluate(`ha = makeConv({ acct: 1, gem: ${gem}, gpt: ${!gem}, dir: 'C:/test' }, '已退出'); addConv(focusG, ha)`);
       await until("findAgent('.hNew')?.textContent.includes('保留这条报错')");
+      frame({ items: [{ ...plan, status: 'running', output: '✓ 甲\n▶ 乙' }] });
+      await until("findAgent('.tool[data-call=plan]').dataset.status === 'running' && findAgent('.tool[data-call=plan] pre').textContent.includes('乙')");
+      frame({ items: [{ ...plan, status: 'incomplete' }] });
+      await until("findAgent('.tool[data-call=plan]').textContent.includes('未完成')");
+      assert.match(await evaluate("findAgent('.tool[data-call=child]').textContent"), /等你确认/);
       chatStream.write('event: gone\ndata: {}\n\n');
       await until('ha.ended');
+      assert.equal(await evaluate("findAgent('.tool[data-call=c]').dataset.status"), 'stopped');
+      assert.equal(await evaluate("findAgent('.tool[data-call=child]').dataset.status"), 'stopped');
+      assert.equal(await evaluate("findAgent('.tool[data-call=bg]').dataset.status"), 'background');
+      assert.equal(await evaluate("!!findAgent('.tools[data-status=running]')"), false);
       const before = opens;
       await evaluate("findAgent('[data-v=term]').click()");
       assert.equal(await evaluate("ha.ended && findAgent('.hNew')?.textContent.includes('保留这条报错')"), true);
