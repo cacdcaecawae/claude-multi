@@ -455,6 +455,14 @@ if (SESSION0) {
       assert.ok(m.output.startsWith(prefix) && m.output.endsWith('（已截断）') && m.output.length < 8300);
     }
   }
+  fs.truncateSync(f, before.end);
+  const failed = res('Exit code 1', { message: { content: [{ type: 'tool_result', tool_use_id: 'x', is_error: true }] } });
+  fs.appendFileSync(f, JSON.stringify(failed));
+  fs.appendFileSync(f, Buffer.alloc(16 << 20, 32)); // force the command and its result onto separate pages
+  fs.appendFileSync(f, '\n');
+  const page = history(f);
+  assert.equal(history(f, { end: page.start }).items[0].call, 'x');
+  assert.deepEqual(page.items.map((m) => [m.role, m.call, m.status, m.output]), [['result', 'x', 'failed', 'Exit code 1']]);
   fs.rmSync(f);
   // Codex's: an update's diff (its lines after @@), a new file's whole text, a deleted one's
   assert.deepEqual(codexEdit({ path: 'a.py', kind: { type: 'update' }, diff: '@@ -1,3 +1,3 @@\n a\n-b\n+c\n+d\n' }), { text: 'a.py', add: 2, del: 1 });

@@ -3138,6 +3138,7 @@ function makeConv(body, title) {
         if (!first) { resetHist(); liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
       }
       if (first) { histOldest = r.start; hist.innerHTML = histBody; }
+      if (first && r.start) $p('.hNew').$results = new Map();
       histEnd = r.end;
       if (!c.gem) queued = (r.queue ?? []).map((x) => ({ ...x, text: shownText(x.text) })).filter((x) => x.text); // (none: not running, or a GPT one; a Gemini one's: off its screen)
       if (r.items.length) {
@@ -3179,7 +3180,8 @@ function makeConv(body, title) {
       const r = await histGet(`&end=${histOldest}`);
       if (g !== histGen || !$p('.hOld')) return;
       const h = hist.scrollHeight, tmp = document.createElement('div');
-      addItems(tmp, r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac })); $p('.hOld').prepend(...tmp.childNodes);
+      addItems(tmp, r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac }), $p('.hNew')); $p('.hOld').prepend(...tmp.childNodes);
+      if (!r.start) delete $p('.hNew').$results;
       histOldest = r.start; topNote();
       hist.scrollTop += hist.scrollHeight - h; // what you were reading stays where it was
     } catch {
@@ -3989,6 +3991,7 @@ function makeSdk(body, title) {
       const r = await histGet(end == null ? '' : `&from=${end}`), first = end == null;
       const atEnd = first || hist.scrollHeight - hist.scrollTop - hist.clientHeight < 80;
       if (first) oldest = r.start;
+      if (first && r.start) $p('.hNew').$results = new Map();
       if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [c.id] }).catch(() => {}); c.joins = null; } // ⋯'s 新对话: in its origin's 项目, once it has a record
       end = r.end; queued = r.queue ?? [];
       if (r.items.length) { addItems($p('.hNew'), r.items); if (r.items.some((m) => m.role === 'user')) sent = ''; }
@@ -4003,7 +4006,8 @@ function makeSdk(body, title) {
     older = true;
     try {
       const r = await histGet(`&end=${oldest}`), h = hist.scrollHeight, tmp = document.createElement('div');
-      addItems(tmp, r.items); $p('.hOld').prepend(...tmp.childNodes);
+      addItems(tmp, r.items, false, $p('.hNew')); $p('.hOld').prepend(...tmp.childNodes);
+      if (!r.start) delete $p('.hNew').$results;
       oldest = r.start; topNote();
       hist.scrollTop += hist.scrollHeight - h; // what you were reading stays where it was
     } catch {} finally { older = false; }
@@ -4296,7 +4300,7 @@ function toolRow(row, m) {
     ? `${active.$tool.wait ? '等你确认' : '正在执行'} · ${active.dataset.k}  ${active.querySelector('.step span').textContent.slice(0, 56)}`
     : `${tools.length} 个操作 · ${[...counts].map(([k, v]) => `${k} ${v}`).join('、')}${failed ? ` · ${failed} 个失败` : ''}`;
 }
-function addItems(box, items, gpt = false) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
+function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
   if (items.length === 1 && items[0].role === 'chunk' && box.$partial) return box.$partial.firstChild.appendData(items[0].text);
   // the turn's 改动 card sits last: out while the turn's new items go in, back at its end after them (a box emptied
   // meanwhile, a GPT 聊天's drawn again: none)
@@ -4304,9 +4308,14 @@ function addItems(box, items, gpt = false) { // gpt: a GPT one's, its replies he
   box.$chg?.el.remove();
   for (const m of items) {
     if (m.role === 'result' || m.role === 'tool' && m.call) {
-      const row = box.querySelector(`.tool[data-call="${CSS.escape(m.call)}"]`);
+      const scope = m.role === 'result' ? live.parentElement ?? live : box;
+      const row = scope.querySelector(`.tool[data-call="${CSS.escape(m.call)}"]`);
       if (row) toolRow(row, m);
+      // A large result can occupy a page on its own, before we fetch the command on the preceding page.
+      else if (m.role === 'result') live.$results?.set(m.call, m);
       if (row || m.role === 'result') continue;
+      const result = live.$results?.get(m.call);
+      if (result) { m.status = result.status; m.output = result.output; live.$results.delete(m.call); }
     }
     if (m.role === 'edit') { // a file Claude changed: on this turn's card, once however many times
       const c = box.$chg ??= { el: Object.assign(document.createElement('div'), { className: 'hm chg' }), files: new Map() };

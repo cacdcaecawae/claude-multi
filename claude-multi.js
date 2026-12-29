@@ -3720,7 +3720,7 @@ function history(file, { from, end, keep = 120 } = {}) {
             || failed && (typeof r === 'string' && r || (Array.isArray(p.content) ? p.content.filter((c) => c?.type === 'text').map((c) => c.text).join('\n') : p.content)));
           const result = { status: failed ? 'failed' : 'completed', ...(output && { output }) };
           if (m) Object.assign(m, result, at && m.at && { ms: Math.max(0, at - m.at) });
-          else if (from != null) out.push({ role: 'result', text: '', call, ...result, at, pos: here });
+          else if (from != null || a + skip > 0) out.push({ role: 'result', text: '', call, ...result, at, pos: here });
         }
         const e = editOf(r);
         if (e) out.push({ role: 'edit', ...e, at, pos: here });

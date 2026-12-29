@@ -683,7 +683,8 @@ const press = async (key, shift = false) => {
     window.fetch = async (u, o) => {
       if (!String(u).startsWith('/api/history?')) return real(u, o);
       const q = new URL(u, location.href).searchParams;
-      const page = (id, start, text) => Response.json({ id, start, end: 20, items: [{ role: 'claude', text }] });
+      const page = (id, start, text) => Response.json({ id, start, end: 20, items: [{ role: 'claude', text },
+        start ? { role: 'result', call: 'split', status: 'failed', output: id + ' failed' } : { role: 'tool', call: 'split', text: 'Bash  test' }] });
       if (q.has('end')) {
         if (q.get('id') === 'A') return new Promise(ok => { window.oldPage = () => ok(page('A', 0, 'stale-page')); });
         return page('B', 0, 'previous-B');
@@ -693,6 +694,7 @@ const press = async (key, shift = false) => {
     window.hp = makeConv({ id: 'A' }, 'page switch'); addConv(focusG, hp);
   })()`);
   await until("!!window.oldPage && hp.el.querySelector('.hOld')?.textContent.includes('previous-B')");
+  assert.deepEqual(await evaluate("Array.from(hp.el.querySelectorAll('.tool[data-call=split]'), t => [t.dataset.status, t.querySelector('pre')?.textContent])"), [['failed', 'test\nB failed']]);
   await evaluate('oldPage(); restoreHistory()');
   assert.equal(await evaluate("hp.el.querySelector('.msgs').textContent.includes('stale-page')"), false);
   await evaluate('closeConv(hp)');
