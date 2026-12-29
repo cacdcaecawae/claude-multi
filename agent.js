@@ -419,7 +419,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     switch (i.type) {
       case 'commandExecution':
         if (done) processes.delete(i.id);
-        else if (i.processId && i.id && i.source !== 'unifiedExecInteraction') processes.set(i.id, i.processId);
+        else if (i.processId && i.id && i.source !== 'unifiedExecInteraction') {
+          processes.set(i.id, i.processId);
+          draining?.running.set(i.id, i.processId); // the command can start while turn/interrupt is pending
+        }
         ({ text, script } = codexCommand(i.command, i.commandActions)); output = i.aggregatedOutput; break;
       case 'fileChange':
         edits = Array.isArray(i.changes) ? i.changes : [];
@@ -775,7 +778,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         } else publish();
       } else {
         const running = new Map(processes);
-        draining = {}; // turn/completed may arrive before the interrupt response
+        draining = { running }; // a new goal can start before this interrupt is acknowledged
         await request('turn/interrupt', { threadId: id, turnId: turn });
         if (running.size) try { await stopCommands(running); }
         catch { if (!closed) record({ role: 'note', text: '无法确认命令是否已退出，请检查后台进程。' }); }

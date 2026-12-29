@@ -208,6 +208,33 @@ test('stop terminates only the still-running command from this turn, before anno
   assert.equal(a.state().busy, false);
 });
 
+test('stop collects late foreground starts until interrupt acknowledgement without touching the next goal', async (t) => {
+  for (const next of [false, true]) {
+    const { a, tell, sent, put } = fixture(t);
+    await a.ready; await a.send('work');
+    const cmd = { type: 'commandExecution', command: 'test', id: 'late', processId: '2', source: 'unifiedExecStartup' };
+    const stopping = a.stop(a.state().token);
+    tell('item/started', { item: cmd });
+    tell('item/started', { item: { ...cmd, id: 'old', processId: '1', source: 'unifiedExecInteraction' } });
+    if (next) {
+      tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+      tell('turn/started', { turnId: 'goal', turn: { id: 'goal' } });
+      tell('item/started', { turnId: 'goal', item: { ...cmd, id: 'new', processId: '3' } });
+    }
+    await sleep(0);
+    assert.equal(sent.at(-1).method, 'thread/backgroundTerminals/list');
+    put({ id: sent.at(-1).id, result: { data: [{ itemId: 'old', processId: '1' }, { itemId: 'new', processId: '3' }, { itemId: 'late', processId: '2' }] } });
+    await sleep(0);
+    assert.equal(sent.at(-1).method, 'thread/backgroundTerminals/terminate');
+    assert.equal(sent.at(-1).params.processId, '2');
+    put({ id: sent.at(-1).id, result: { terminated: true } });
+    await stopping;
+    if (!next) tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+    assert.equal(a.state().busy, next);
+    assert.equal(a.state().stopping, false);
+  }
+});
+
 test('approval requires the actual command or complete file changes, not a reason or a clipped preview', async (t) => {
   const { a, tell } = fixture(t);
   await a.ready; await a.send('go');
