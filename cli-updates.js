@@ -14,6 +14,13 @@ function createCliUpdates({ programs, run, settings, request = fetch, platform =
   // agy uses the platform manifest from https://antigravity.google/cli/install.ps1 and install.sh.
   const system = platform === 'win32' ? 'windows' : platform;
   const build = system + '_' + (arch === 'x64' ? 'amd64' : arch);
+  const npm = 'https://registry.npmjs.org/';
+  async function read(url, pick) {
+    const r = await request(url, { signal: AbortSignal.timeout(8000), redirect: 'error' });
+    const latest = r.ok && pick(await r.text());
+    if (typeof latest !== 'string' || !release.test(latest)) throw new Error('no release');
+    return latest;
+  }
   async function checkOne([id, cmd]) {
     if (!cmd?.file) return { id, status: 'missing' };
     const item = { id, status: 'unreadable' };
@@ -27,15 +34,13 @@ function createCliUpdates({ programs, run, settings, request = fetch, platform =
       item.version = version;
       item.status = 'offline';
       if (id === 'claude') item.channel = settings()?.autoUpdatesChannel === 'stable' ? 'stable' : 'latest';
-      const url = id === 'claude' ? `https://downloads.claude.ai/claude-code-releases/${item.channel}`
-        : id === 'codex' ? 'https://registry.npmjs.org/@openai%2fcodex/latest'
-        : `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${build}.json`;
-      const r = await request(url, { signal: AbortSignal.timeout(8000), redirect: 'error' });
-      if (!r.ok) return item;
-      const latest = id === 'claude' ? (await r.text()).trim() : (await r.json()).version;
-      if (typeof latest !== 'string' || !release.test(latest)) return item;
-      item.latest = latest;
-      item.status = compare(version, latest);
+      item.latest = id === 'claude'
+        ? await read(`https://downloads.claude.ai/claude-code-releases/${item.channel}`, (s) => s.trim())
+          // Some networks can't reach downloads.claude.ai. Anthropic publishes the same channels on npm.
+          .catch(() => read(npm + '-/package/@anthropic-ai%2fclaude-code/dist-tags', (s) => JSON.parse(s)[item.channel]))
+        : await read(id === 'codex' ? npm + '@openai%2fcodex/latest'
+          : `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${build}.json`, (s) => JSON.parse(s).version);
+      item.status = compare(version, item.latest);
     } catch {} // One unavailable tool or network must not hide the others.
     return item;
   }

@@ -528,6 +528,9 @@ const press = async (key, shift = false) => {
   await evaluate("$('#sCli').click()");
   await until("$('#cliList')?.children.length === 3");
   assert.equal(cliChecks, 0);
+  const cliNote = "[$('#sCli').hidden, $('#sCli').textContent, $('#gear').classList.contains('hasUpdates')]";
+  await until("$('#sCli').hidden"); // seen: no longer pointed out, still listed
+  assert.deepEqual(await evaluate(cliNote), [true, '', false]);
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#cliList .m')].map(x=>x.textContent)"), ['0.177.4 → 0.180.0', '1.6.4 · 已是最新', '2.1.354 → 2.1.358']);
   assert.equal(await evaluate("!!$('[data-cli=agy] button')"), false);
   await evaluate("$('[data-cli-copy=codex]').click()");
@@ -559,7 +562,23 @@ const press = async (key, shift = false) => {
   assert.equal(cliChecks, 2);
   await evaluate("$('[data-cli-copy=agy]').click()");
   await until("window.copied === 'agy update'");
-  await evaluate("sheetOff()"); delete state.cliUpdates; await evaluate('load()');
+  // Seen only once it's on the screen, then until a newer version, on every page of this browser.
+  await evaluate("$('#sheetIn').scrollTop = 0; sheetOff()"); // (reopened, it's where it was scrolled to)
+  state.cliUpdates.items = [{ id: 'agy', version: '1.6.4', latest: '1.8.0', status: 'available' }, { id: 'codex', version: '0.177.4', latest: '0.180.0', status: 'available' }];
+  await evaluate('load()');
+  assert.deepEqual(await evaluate(cliNote), [false, '1 个工具可更新', true]); // (codex 0.180.0 was seen above)
+  await evaluate("$('#gear').click()"); await evaluate('load()');
+  assert.equal(await evaluate("$('#cliList').getBoundingClientRect().top >= $('#sheetIn').getBoundingClientRect().bottom"), true);
+  assert.deepEqual(await evaluate(cliNote), [false, '1 个工具可更新', true]); // open, its list still below the edge
+  await evaluate("$('#cliTools').scrollIntoView({block:'center'})");
+  await until("$('#sCli').hidden && !$('#gear').classList.contains('hasUpdates')");
+  assert.equal(await evaluate("$('#cliList').querySelectorAll('button').length"), 2);
+  await evaluate("sheetOff(); cliSeen = {}; load()"); // as a page just opened: kept in the browser
+  assert.deepEqual(await evaluate(cliNote), [true, '', false]);
+  state.cliUpdates.items[0].latest = '1.8.1';
+  await evaluate('load()');
+  assert.deepEqual(await evaluate(cliNote), [false, '1 个工具可更新', true]);
+  delete state.cliUpdates; await evaluate('load()');
   console.log('browser CLI versions, refresh, update indicator and 320px settings ok');
 
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });

@@ -238,11 +238,11 @@ Codex 支持的审批范围随请求而定。「允许一次」只批准眼前�
 
 **检查工具更新**
 
-「设置 → 工具更新」显示网页服务所在电脑的 Codex、Gemini（`agy`）和 Claude Code 版本。服务启动一分钟后自动检查，之后每小时检查一次，也可以点「检查更新」。有新版时，设置图标会出现提示点，电脑底部的状态栏会显示可更新的工具数量。
+「设置 → 工具更新」显示网页服务所在电脑的 Codex、Gemini（`agy`）和 Claude Code 版本。服务启动一分钟后自动检查，之后每小时检查一次，也可以点「检查更新」。有新版时，设置图标会出现提示点，电脑底部的状态栏会显示可更新的工具数量。在设置里看过后提示消失，出了更新的版本再出现，每个浏览器各记各的。
 
 <img src="docs/cli-updates.png" width="376" alt="工具更新示例，Codex 和 Claude Code 有新版，Gemini 已是最新">
 
-检查只读取本机的 `--version` 和公开的发布信息，不发送对话、不调用模型，也不会自动安装。Claude Code 按 `~/.claude/settings.json` 中的 [`autoUpdatesChannel`](https://code.claude.com/docs/en/setup) 选择发布通道。某个工具检查失败时，可以稍后重试，其余工具仍会显示结果。
+检查只读取本机的 `--version` 和公开的发布信息，不发送对话、不调用模型，也不会自动安装。Claude Code 按 `~/.claude/settings.json` 中的 [`autoUpdatesChannel`](https://code.claude.com/docs/en/setup) 选择发布通道，连不上它的下载站时改查 npm 上的同一通道。某个工具检查失败时，可以稍后重试，其余工具仍会显示结果。
 
 点「复制命令」，等相关任务结束后，在运行网页服务的电脑上执行 [`codex update`](https://developers.openai.com/codex/cli/reference/)、[`agy update`](https://antigravity.google/docs/cli/reference/) 或 [`claude update`](https://code.claude.com/docs/en/setup#update-manually)，再点「检查更新」核对。旧版 Codex 没有 `update` 命令时，按原安装方式升级。新装工具或更改 PATH 后，如果网页还没识别到，请重启网页服务。
 

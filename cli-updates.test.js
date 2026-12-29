@@ -54,7 +54,16 @@ test('missing, broken and unreachable tools stay distinct without disclosing pat
   const { items } = await versions.check();
   assert.deepEqual(items, [{ id: 'codex', status: 'unreadable' }, { id: 'agy', status: 'missing' },
     { id: 'claude', status: 'offline', version: '2.1.354', channel: 'latest' }]);
-  assert.deepEqual(urls, ['https://downloads.claude.ai/claude-code-releases/latest']);
+  assert.deepEqual(urls, ['https://downloads.claude.ai/claude-code-releases/latest', 'https://registry.npmjs.org/-/package/@anthropic-ai%2fclaude-code/dist-tags']);
+});
+
+test('Claude Code falls back to the same channel on npm when its download site is blocked or answers with a page', async () => {
+  for (const blocked of [() => { throw Error('ECONNRESET'); }, () => new Response('', { status: 403 }), () => new Response('<html>')])
+    for (const [channel, latest, status] of [['stable', '2.1.352', 'ahead'], ['latest', '2.1.358', 'available']]) {
+      const v = createCliUpdates({ programs: { claude: programs.claude }, settings: () => ({ autoUpdatesChannel: channel }), run: async () => out('2.1.354 (Claude Code)'),
+        request: async (url) => url.includes('claude.ai') ? blocked() : Response.json({ stable: '2.1.352', latest: '2.1.358', next: '2.1.400' }) });
+      assert.deepEqual((await v.check()).items, [{ id: 'claude', version: '2.1.354', channel, latest, status }]);
+    }
 });
 
 test('release metadata is data only, newer previews cannot trigger a downgrade', async () => {
