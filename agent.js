@@ -417,8 +417,26 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   function setGemOption(configId, value) {
     return request('session/set_config_option', { sessionId: id, configId, value }, 30000, (r) => acpSettings(r?.configOptions));
   }
+  // A derived Gemini effort is already in its raw model ID. Never copy a permission mode.
+  function preferences() {
+    return Object.fromEntries(available.filter((c) => !c.variant && ['model', 'thought_level', 'speed', 'plan'].includes(c.field))
+      .map((c) => [c.field, c.value]));
+  }
+  async function restoreGem(prefs, value) {
+    const full = value === 'full', target = Object.entries({ model: prefs?.model, thought_level: prefs?.thought_level, mode: full ? 'default' : value });
+    const current = (field) => field === 'mode' ? nativeMode : available.find((c) => c.field === field)?.value;
+    for (const [field, wanted] of target) {
+      const control = available.find((c) => c.field === field);
+      if (field === 'mode' && (!offered(control, wanted) || full && !offered(control, 'full')))
+        throw new Error('Gemini 未返回所需的权限选项');
+      if (!wanted || current(field) === wanted) continue;
+      if (!control?.variant && offered(control, wanted)) await setGemOption(control.id, wanted);
+    }
+    // Each ACP update replaces all controls and can reset a previous choice.
+    if (target.some(([field, wanted]) => wanted && current(field) !== wanted)) throw new Error('Gemini 未能恢复模型或权限设置');
+  }
   async function reopenGem(value) {
-    const full = value === 'full', old = available;
+    const full = value === 'full', old = preferences();
     updating = replacing = true;
     try {
       await terminate(); // never let two processes write the same session
@@ -430,17 +448,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
       gemFull = full;
       terminate = watch(proc);
       await init(id);
-      for (const field of ['model', 'thought_level', 'mode']) {
-        const control = available.find((c) => c.field === field);
-        // A derived effort is already part of the raw model ID restored above.
-        const wanted = field === 'mode' ? (full ? 'default' : value) : old.find((c) => c.field === field && !c.variant)?.value;
-        const current = () => field === 'mode' ? nativeMode : available.find((c) => c.field === field)?.value;
-        if (field === 'mode' && (!offered(control, wanted) || full && !offered(control, 'full')))
-          throw new Error('Gemini 未返回所需的权限选项');
-        if (!wanted || current() === wanted) continue;
-        if (!control?.variant && offered(control, wanted)) await setGemOption(control.id, wanted);
-        if (current() !== wanted) throw new Error('Gemini 未能恢复模型或权限设置');
-      }
+      await restoreGem(old, value);
     } catch (e) {
       close(); // never send under an unconfirmed launch or fall back to a terminal
       throw new Error('Gemini 权限切换失败，消息未发送：' + e.message);
@@ -1258,9 +1266,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
       await request(method, { cwd, mcpServers: [], ...(nativeCopy || session ? { sessionId: nativeCopy ? fork.id : session } : {}) }, 30000, attached);
       if (copying) {
         if (!nativeCopy && before && wakeStatus?.(id)?.first) throw new Error('Gemini 副本已有消息，已停止打开');
-        const mode = available.find((o) => o.field === 'mode');
-        if (nativeMode !== 'default' && offered(mode, 'default')) await setGemOption(mode.id, 'default');
-        if (nativeMode !== 'default') throw new Error('无法确认 Gemini 副本的请求批准权限，已停止打开');
+        await restoreGem(fork.prefs, 'default');
         if (!nativeCopy) {
           inherited = fork.context(id);
           for (const m of fork.messages) { items.push(m); bytes += size(m); } // replay only, no completion notifications
@@ -1276,13 +1282,23 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
       if (fork) {
         if (!fork.lastTurnId) throw new Error('请等 GPT 完成一次回复后再复制');
         // Codex copies the goal too. Defer it, then clear it only on the verified child before any prompt.
-        await request('thread/fork', { ...params, threadId: fork.id, lastTurnId: fork.lastTurnId, model: fork.model, threadSource: 'user',
+        const prefs = fork.prefs ?? {};
+        await request('thread/fork', { ...params, threadId: fork.id, lastTurnId: fork.lastTurnId, model: prefs.model, threadSource: 'user',
+          ...(prefs.thought_level && { config: { model_reasoning_effort: prefs.thought_level } }),
+          ...(prefs.speed && { serviceTier: prefs.speed === 'priority' ? 'priority' : null }),
           excludeTurns: true, deferGoalContinuation: true }, 30000, attached);
         await request('thread/goal/clear', { threadId: id, origin: 'user' });
+        if (prefs.plan === 'plan') {
+          await loadCatalog();
+          await applySetting({ field: 'plan' }, 'plan');
+        }
+        if (prefs.model && model !== prefs.model || prefs.thought_level && (threadSettings?.effort ?? threadSettings?.reasoningEffort) !== prefs.thought_level ||
+            prefs.speed && (threadSettings?.serviceTier ?? 'default') !== prefs.speed)
+          throw new Error('GPT 未确认副本的模型、思考深度或速度，已停止打开');
         attaching = false;
       } else await request(resume ? 'thread/resume' : 'thread/start', { ...params,
         ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
-      if (model) loadCatalog().catch(() => {});
+      if (model && fork?.prefs?.plan !== 'plan') loadCatalog().catch(() => {});
       if (model && resume) readGoal().catch(() => {});
     }
     return id;
@@ -1452,7 +1468,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     return { ...state(), before, queue, commands, settings, goal, compactQueued, items: tail, reset: true, ...(clipped && { clipped }) };
   }
   return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, configure, command, state, snapshot,
-    skills, mcp, get updating() { return updating || !!fork && attaching; }, get canFork() { return canFork; },
+    skills, mcp, preferences, get updating() { return updating || !!fork && attaching; }, get canFork() { return canFork; },
     get hasChildren() { return children.size > 0; },
     get before() { return before; }, get title() { return title; }, get sent() { return sent; }, get line() { return { model, ctx }; } };
 }

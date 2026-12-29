@@ -947,7 +947,7 @@ test('Gemini forks reserve a new session, restore approvals and only ever resume
 });
 
 test('Gemini never writes to the parent or an unverified copy', async (t) => {
-  for (const [load, sid, error] of [[true, 'new', /未提供/], [false, 'source', /独立/], [false, 'new', /请求批准/]]) {
+  for (const [load, sid, error] of [[true, 'new', /未提供/], [false, 'source', /独立/], [false, 'new', /权限/]]) {
     const { a, sent, replies } = fixture(t, true, null, load, null, null, { fork: { id: 'source' } });
     replies['session/fork'] = { sessionId: sid };
     await assert.rejects(a.ready, error);
@@ -991,8 +991,44 @@ test('Gemini retains context only for unrecorded failures and does not run quote
   }
 });
 
+test('Gemini copies preserve the selected model and effort even when the new session has different defaults', async (t) => {
+  for (const variant of [true, false]) {
+    const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] };
+    const setting = (high) => ({ id: variant ? 'model' : 'thought_level', type: 'select',
+      currentValue: (variant ? 'demo:' : '') + (high ? 'high' : 'low'), options: ['low', 'high'].map((s) => ({ value: (variant ? 'demo:' : '') + s })) });
+    const prefs = variant ? { model: 'demo:high' } : { thought_level: 'high' };
+    const { a, replies, id, sent } = fixture(t, true, null, false, null, null, { fork: { id: 'source', prefs } });
+    replies['session/fork'] = { sessionId: id, configOptions: [mode, setting(false)] };
+    replies['session/set_config_option'] = { configOptions: [mode, setting(true)] };
+    await a.ready;
+    assert.deepEqual(a.preferences(), prefs);
+    assert.deepEqual(sent.at(-1).params, { sessionId: id, configId: setting(true).id, value: setting(true).currentValue });
+    const reset = fixture(t, true, null, false, null, null, { fork: { id: 'source', prefs } });
+    reset.replies['session/fork'] = { sessionId: reset.id, configOptions: [{ ...mode, currentValue: 'accept-edits' }, setting(true)] };
+    reset.replies['session/set_config_option'] = { configOptions: [mode, setting(false)] };
+    await assert.rejects(reset.a.ready, /恢复模型/);
+  }
+});
+
+test('GPT forks pass the selected model, effort and Fast tier, failing closed on a silent downgrade', async (t) => {
+  const prefs = { model: 'chosen', thought_level: 'high', speed: 'priority' };
+  for (const reasoningEffort of ['low', 'high']) {
+    const fork = { id: 'parent', lastTurnId: 'finished', prefs };
+    const { a, replies, id, sent } = fixture(t, false, null, false, null, null, { fork });
+    replies['thread/fork'] = { thread: { id, forkedFromId: fork.id }, approvalPolicy: 'on-request', approvalsReviewer: 'user',
+      sandbox: { type: 'readOnly' }, model: prefs.model, reasoningEffort, serviceTier: 'priority' };
+    replies['thread/goal/clear'] = { cleared: true };
+    if (reasoningEffort === 'low') await assert.rejects(a.ready, /思考深度/);
+    else await a.ready;
+    const params = sent.find((m) => m.method === 'thread/fork').params;
+    assert.equal(params.model, 'chosen');
+    assert.equal(params.serviceTier, 'priority');
+    assert.deepEqual(params.config, { model_reasoning_effort: 'high' });
+  }
+});
+
 test('Web forks load the saved prefix in a new, read-only thread and clear only its copied goal', async (t) => {
-  const claims = [], fork = { id: 'parent', lastTurnId: 'finished', model: 'chosen', claim: (id) => claims.push(id) };
+  const claims = [], fork = { id: 'parent', lastTurnId: 'finished', claim: (id) => claims.push(id) };
   const early = fixture(t, false, null, false, null, null, { fork: { id: 'parent' } });
   await assert.rejects(early.a.ready, /回复/);
   assert.ok(!early.sent.some((m) => m.method === 'thread/fork'));
@@ -1014,7 +1050,7 @@ test('Web forks load the saved prefix in a new, read-only thread and clear only 
   assert.equal(await a.ready, id);
   assert.equal(a.snapshot().before, 23);
   assert.deepEqual(sent.map((m) => m.method), ['initialize', 'initialized', 'thread/fork', 'thread/goal/clear']);
-  assert.deepEqual(sent[2].params, { cwd: process.cwd(), threadId: fork.id, lastTurnId: 'finished', model: fork.model, threadSource: 'user',
+  assert.deepEqual(sent[2].params, { cwd: process.cwd(), threadId: fork.id, lastTurnId: 'finished', threadSource: 'user',
     permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user', excludeTurns: true, deferGoalContinuation: true });
   assert.deepEqual(sent[3].params, { threadId: id, origin: 'user' });
   await a.send('另问一句');

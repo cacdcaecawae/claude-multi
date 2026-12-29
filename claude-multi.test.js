@@ -1983,7 +1983,7 @@ if (SESSION0) {
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
       setTimeout, saveRun() {}, gptUnmark() {},
       dismissQuestion() {},
-      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, state: () => ({ id: fail ? null : 'id', busy: true }),
+      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, preferences: () => ({ model: 'chosen' }), state: () => ({ id: fail ? null : 'id', busy: true }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
     };
@@ -2012,6 +2012,7 @@ if (SESSION0) {
         assert.equal(owner, g); assert.equal(cwd, t.cwd); assert.equal(resume, null); assert.equal(!!cli, gem);
         assert.equal(fallback, null); assert.equal(branchKey, t.key);
         if (fork) assert.equal(fork.lastTurnId, gem ? undefined : 'finished');
+        if (fork) assert.equal(fork.prefs.model, 'chosen');
         return { key: 'new', kind: 'agent', pid: 43, agent: { state: () => ({ id: fork ? 'copy' : 'blank' }) } };
       },
       sqliteReady: () => true, gptNotifyArgs: () => [], pty: { spawn(_, args, o) {
@@ -2072,7 +2073,7 @@ if (SESSION0) {
     const proc = Object.assign(new (require('events').EventEmitter)(), { pid: 83, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] };
     const notes = [], requests = [], owner = { id: 'acct' };
-    const source = { gem: { id: 'root' }, agent: { sent: 1, canFork: true, snapshot: () => ({ queue: [], items: [
+    const source = { gem: { id: 'root' }, agent: { sent: 1, canFork: true, preferences: () => ({}), snapshot: () => ({ queue: [], items: [
       { role: 'user', text: '继承记录' }, { role: 'claude', text: '答复' }, { role: 'done', status: 'completed', text: '900' }] }) }, accountId: owner.id, cwd: TEST_HOME };
     const terms = new Map([['parent', source]]);
     let approve;
@@ -2131,7 +2132,10 @@ if (SESSION0) {
           if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
           else if (method === 'session/new' || method === 'session/resume') {
             assert.equal(params.sessionId, method === 'session/new' ? undefined : 'text');
-            reply({ sessionId: 'text', configOptions: [mode] });
+            reply({ sessionId: 'text', configOptions: [mode, { id: 'model', type: 'select', currentValue: 'base', options: [{ value: 'base' }, { value: 'picked' }] }] });
+          } else if (method === 'session/set_config_option') {
+            assert.equal(params.configId, 'model'); assert.equal(params.value, 'picked');
+            reply({ configOptions: [mode, { id: 'model', type: 'select', currentValue: params.value, options: [{ value: 'picked' }] }] });
           } else { assert.equal(method, 'session/prompt'); prompt = params.prompt[0].text; reply({ stopReason: 'end_turn' }); }
         });
         return p;
@@ -2141,8 +2145,11 @@ if (SESSION0) {
     source.agent.canFork = false;
     const added = await open(null, { chat: true, gem: true, fork: { key: 'parent', id: 'root' } });
     assert.equal(added.id, 'text'); assert.equal(prompt, undefined);
+    const fresh = terms.get(added.key).agent;
+    await fresh.configure({ field: 'model', value: 'picked', rev: fresh.snapshot().settings.rev });
     const seed = saved.find((s) => s.gemCopy === added.id);
     assert.equal(seed.rows[0][1], '继承记录');
+    assert.equal(seed.prefs.model, 'picked');
     await terms.get(added.key).agent.close();
     terms.clear();
     ctx.reg = ctx.load(); ctx.ranBefore = [seed]; ctx.log = () => {};
@@ -2150,6 +2157,7 @@ if (SESSION0) {
     await wake();
     const restored = [...terms.values()][0];
     assert.ok(restored.copied && restored.resumed);
+    assert.equal(restored.agent.preferences().model, 'picked');
     assert.equal(restored.agent.snapshot().items[1].text, '继承记录');
     assert.equal(prompt, undefined);
     await restored.agent.send('再问');

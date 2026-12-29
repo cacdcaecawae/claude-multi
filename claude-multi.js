@@ -4869,7 +4869,7 @@ async function web() {
     try { gemTrust(cwd); } catch {} // its folder trusted first, as a GPT one's (agy's question there isn't one 对话 can show)
     if (seed && !gemSum(resume)?.first) {
       if (resume !== seed.gemCopy || !sameDir(seed.cwd, cwd)) throw new Error('Gemini 副本的编号或文件夹已变化');
-      return startAgent(g, cwd, resume, agy, null, gemTextFork(seed.origin, seed.rows));
+      return startAgent(g, cwd, resume, agy, null, { ...gemTextFork(seed.origin, seed.rows), prefs: seed.prefs });
     }
     if (chat) return startAgent(g, cwd, resume, agy, () => startGem(g.id, cwd, resume, cols, rows));
     const key = `p${Date.now().toString(36)}${(++ptys).toString(36)}`;
@@ -5073,6 +5073,7 @@ async function web() {
       t.outAt = Date.now();
       send(t, 'agent', frame);
       const done = frame.items.find((m) => m.role === 'done'), ask = frame.ask?.key;
+      if (t.seed && frame.settings) { t.seed.prefs = t.agent.preferences(); saveRun(); }
       if (t.seed && done && t.agent.sent && (done.status === 'completed' || gemSum(info.id)?.first)) { delete t.seed; saveRun(); }
       if (frame.settings) invalidate();
       if (t.busy !== frame.busy || ask !== t.ask) { t.busy = frame.busy; invalidate(); if (gem) saveTerms(); }
@@ -5119,7 +5120,7 @@ async function web() {
       if (t.gone || t.switching || gem && load().geminiOn !== g.id) throw new Error('对话已切换或结束，请重新打开');
       if (!fork) claim(id);
       // Until agy records the first prompt the CLI has no copy of this text to resume after a switch or restart.
-      if (fork?.rows) { t.seed = { gemCopy: id, origin: fork.id, cwd, rows: fork.rows }; fork = null; saveRun(); }
+      if (fork?.rows) { t.seed = { gemCopy: id, origin: fork.id, cwd, rows: fork.rows, prefs: fork.prefs }; fork = null; saveRun(); }
       t.ask = t.agent.state().ask?.key; // an already visible question is not a new notification on resume
       saveTerms(); unDoze(resume);
       logSession(g.id, cwd, gem ? 'acp' : 'app-server');
@@ -5909,7 +5910,8 @@ async function web() {
         if (b.gem && (!agy || reg.geminiOn !== g.id)) throw new Error('Gemini 账号或程序已变化，请重新打开');
         // Reuse only the live session's owner and directory. Never fall back to a terminal for an in-chat command.
         const fork = b.fork && (b.gem ? gemFork(from.id, src.agent)
-          : { id: from.id, model: src.agent.line?.model, lastTurnId: gptForkTurn(g.home, from.id) });
+          : { id: from.id, lastTurnId: gptForkTurn(g.home, from.id) });
+        if (fork) fork.prefs = src.agent.preferences();
         return opened(await startAgent(g, src.cwd, null, agy, null, fork, from.key), true);
       }
       if (b.gpt) { // a GPT conversation always stays on its own account

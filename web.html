@@ -4117,8 +4117,8 @@ function makeConv(body, title, opened) {
     const ok = await new Promise((done) => {
       $('#sheetIn').innerHTML = `<div class="stitle">${label}？</div>
         <p>${fresh ? '在当前标签页用同一个账号和文件夹开始新对话，旧记录保留在列表中。'
-          : '复制到最近一次完整回复。两边使用同一个文件夹，副本从「请求批准」开始。' +
-            (c.gpt ? '原目标不会延续到副本。' : '原对话忙碌或 agy 不支持直接复制时，首次发送会附带已完成的对话文字，可能增加用量。')}
+          : '复制到最近一次完整回复。副本沿用模型和思考深度，权限从「请求批准」开始。两边共用文件夹。' +
+            (c.gpt ? '保留 Fast 和规划模式的设置，不延续原目标。' : '原对话忙碌或 agy 不支持直接复制时，首次发送会附带已完成的对话文字，可能增加用量。')}
         原对话里正在进行的任务会继续。${text ? '这条消息将发到副本。' : ''}</p>
         <div class="btns"><button class="btn" id="branchCancel">取消</button><button class="btn primary" id="branchGo">${label}</button></div>`;
       const finish = (go) => { sheetOff(); done(go); };
