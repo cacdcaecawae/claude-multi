@@ -1339,6 +1339,32 @@ function listGpt(reg = load()) {
   });
   return out.sort((a, b) => b.at - a.at);
 }
+function gptRollout(home, id) {
+  const d = codexDb(home, 'state_5.sqlite');
+  try { return longPath(d.prepare('select rollout_path p from threads where id = ?').get(id)?.p); } finally { d.close(); }
+}
+// A paginated Codex fork keeps its parent's prefix by reference. The first record is immutable.
+const gptBases = new Map();
+function gptBase(home, id) {
+  const key = home + '\0' + id;
+  if (gptBases.has(key)) return gptBases.get(key);
+  try {
+    const fd = fs.openSync(gptRollout(home, id), 'r');
+    let head;
+    try {
+      head = slice(fd, 0, 65536);
+      if (!head.includes('\n') && fs.fstatSync(fd).size > 65536) head = slice(fd, 0, 1 << 20);
+    } finally { fs.closeSync(fd); }
+    const { type, payload } = JSON.parse(head.split('\n', 1)[0]);
+    if (type !== 'session_meta' || payload?.id !== id) return;
+    const b = payload.history_base;
+    const base = typeof b?.thread_id === 'string' && /^[\w-]{1,128}$/.test(b.thread_id) && Number.isSafeInteger(b.end_ordinal_exclusive) && b.end_ordinal_exclusive > 0
+      ? { id: b.thread_id, end: b.end_ordinal_exclusive } : null;
+    if (gptBases.size >= 1024) gptBases.clear();
+    gptBases.set(key, base);
+    return base;
+  } catch {} // older or unavailable rollout: its own SQLite rows still work
+}
 // A GPT conversation's record as the page's messages (as history() makes Claude's): Codex's items in the order it wrote
 // them, by their place in its rollout (rollout_ordinal, as history's byte offsets): what you said, its replies (including
 // progress messages), a line per tool call named as Claude's are (the page counts them by
@@ -1348,6 +1374,17 @@ function listGpt(reg = load()) {
 // left items unfinished for good, shown as they are. start 0: nothing before it.
 const GPT_TOOL = { commandExecution: 'Bash', fileChange: 'Edit', webSearch: 'WebSearch', imageView: 'Read', mcpToolCall: 'MCP', dynamicToolCall: 'Tool', collabAgentToolCall: 'Agent' };
 function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
+  const args = [id];
+  let cap = Infinity, parents = 0;
+  // Bound both file reads and SQL size for a corrupt or deeply chained fork.
+  for (let base = gptBase(home, id); base && !args.includes(base.id) && parents < 32; base = gptBase(home, base.id)) {
+    cap = Math.min(cap, base.end);
+    if (from != null && Number(from) >= cap) break;
+    args.push(base.id, cap);
+    parents++;
+  }
+  const scope = (column) => '(thread_id = ?' + ` or (thread_id = ? and ${column} < ?)`.repeat(parents) + ')';
+  const threads = scope('rollout_ordinal');
   const d = codexDb(home, 'thread_history_1.sqlite');
   let rows, turns, first, going;
   try {
@@ -1362,17 +1399,17 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
       case when item_type = 'commandExecution' then substr(json_extract(item_json, '$.aggregatedOutput'), 1, 8193) end output,
       case when item_type = 'commandExecution' and json_type(item_json, '$.commandActions') = 'array' then json_extract(item_json, '$.commandActions') end actions,
       case when item_type = 'commandExecution' then json_extract(item_json, '$.exitCode') end code, json_extract(item_json, '$.status') status
-      from thread_items where thread_id = ? and ${shown}`;
-    rows = from != null ? d.prepare(`${pick} and rollout_ordinal >= ? order by rollout_ordinal`).all(id, Number(from))
-      : end != null ? d.prepare(`${pick} and rollout_ordinal < ? order by rollout_ordinal desc limit 1000`).all(id, Number(end)).reverse()
-      : d.prepare(`${pick} order by rollout_ordinal desc limit 1000`).all(id).reverse();
-    first = d.prepare(`select min(rollout_ordinal) o from thread_items where thread_id = ? and ${shown}`).get(id)?.o ?? 0;
-    turns = d.prepare("select rollout_end_ordinal e, duration_ms ms, status from thread_turns where thread_id = ? and status != 'inProgress' and rollout_end_ordinal is not null and duration_ms > 0").all(id);
+      from thread_items where ${threads} and ${shown}`;
+    rows = from != null ? d.prepare(`${pick} and rollout_ordinal >= ? order by rollout_ordinal`).all(...args, Number(from))
+      : end != null ? d.prepare(`${pick} and rollout_ordinal < ? order by rollout_ordinal desc limit 1000`).all(...args, Number(end)).reverse()
+      : d.prepare(`${pick} order by rollout_ordinal desc limit 1000`).all(...args).reverse();
+    first = d.prepare(`select min(rollout_ordinal) o from thread_items where ${threads} and ${shown}`).get(...args)?.o ?? 0;
+    turns = d.prepare(`select rollout_end_ordinal e, duration_ms ms, status from thread_turns where ${scope('rollout_end_ordinal')} and status != 'inProgress' and rollout_end_ordinal is not null and duration_ms > 0`).all(...args);
     const last = live ? d.prepare('select turn_id, status from thread_turns where thread_id = ? order by rollout_ordinal desc limit 1').get(id) : null;
     going = last?.status === 'inProgress' ? last.turn_id : null;
   } finally { d.close(); }
   const stop = going ? rows.findIndex((r) => r.done == null && r.tu === going) : -1, got = stop < 0 ? rows : rows.slice(0, stop);
-  const hi = stop < 0 ? Infinity : rows[stop].o, lo = got[0]?.o ?? (from != null ? Number(from) : 0);
+  const hi = stop < 0 ? Infinity : rows[stop].o, lo = from != null ? Number(from) : got[0]?.o ?? 0;
   const items = [];
   for (const r of got) {
     if (r.k === 'userMessage') {
@@ -1395,7 +1432,7 @@ function gptHistory(home, id, { from, end, keep = 120, live = false } = {}) {
         status: r.status, ...(r.done && r.at && { ms: r.done - r.at }), ...(r.code != null && { code: r.code }), ...(r.output && { output: limit(r.output) }) });
     }
   }
-  for (const t of turns) if (t.e >= lo && t.e < hi && (from == null || t.e >= Number(from)) && (end == null || t.e < Number(end))) items.push({ role: 'done', text: String(t.ms), status: t.status, o: t.e });
+  for (const t of turns) if (t.e >= lo && t.e < hi && (end == null || t.e < Number(end))) items.push({ role: 'done', text: String(t.ms), status: t.status, o: t.e });
   items.sort((a, b) => a.o - b.o);
   let start = 0;
   if (from == null) { // the newest messages, back to one of yours; more before them: where they begin
@@ -1459,10 +1496,7 @@ function gptTurn(home, id) {
 // the last call in its record (the rollout file's end) its clock's sleep, its end not in yet. False when unread
 function gptSleeping(home, id) {
   try {
-    const d = codexDb(home, 'state_5.sqlite');
-    let f;
-    try { f = longPath(d.prepare('select rollout_path p from threads where id = ?').get(id)?.p); } finally { d.close(); }
-    const fd = fs.openSync(f, 'r');
+    const fd = fs.openSync(gptRollout(home, id), 'r');
     try {
       const size = fs.fstatSync(fd).size, n = Math.min(size, 65536), b = Buffer.alloc(n);
       fs.readSync(fd, b, 0, n, size - n);

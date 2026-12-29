@@ -974,10 +974,33 @@ if (SESSION0) {
   assert.deepEqual([listing(), ...[pa, pb].map((p) => JSON.parse(fs.readFileSync(path.join(marks, `${p}.json`), 'utf8')).id)], [[['t5', pb], ['t1', keep.pid]], null, 't5']);
   two.forEach((p) => p.kill()); fs.rmSync(locks, { recursive: true });
   keep.kill();
+  // Codex forks share the history before a fixed ordinal. Neither table contains copies of those rows.
   const forkDb = new DatabaseSync(path.join(home, 'state_5.sqlite'));
-  forkDb.exec("insert into threads select 'fork', rollout_path, cwd, '', null, preview, '', updated_at_ms+1, created_at_ms, model, reasoning_effort, 0, 0, 'cli' from threads where id='t1'");
-  forkDb.close();
+  const forkRow = forkDb.prepare("insert into threads select ?, ?, cwd, '', null, preview, '', updated_at_ms+1, created_at_ms, model, reasoning_effort, 0, 0, 'cli' from threads where id='t1'");
+  const makeFork = (id, parent, end) => {
+    const file = path.join(home, id + '.jsonl');
+    fs.writeFileSync(file, j({ type: 'session_meta', payload: { id, history_base: { thread_id: parent, end_ordinal_exclusive: end } } }) + '\n');
+    forkRow.run(id, long(file));
+  };
+  makeFork('fork', 't1', 8);
   assert.deepEqual(listing().map(([id]) => id), ['t5', 'fork', 't1']);
+  const inherited = gptHistory(home, 't1', { end: 8 });
+  assert.deepEqual(gptHistory(home, 'fork'), inherited);
+  const copied = new DatabaseSync(path.join(home, 'thread_history_1.sqlite'));
+  const addForkItem = copied.prepare("insert into thread_items values ('fork', 'f1', ?, 'userMessage', ?, 4000, 4000)");
+  addForkItem.run(14, j({ content: [{ type: 'text', text: '只在副本中' }] }));
+  const page = gptHistory(home, 'fork', { keep: 1 });
+  assert.deepEqual([page.start, page.end, roles(page)], [14, 15, ['user:只在副本中']]);
+  assert.deepEqual(gptHistory(home, 'fork', { end: page.start }), inherited);
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 7 })), ['done:61000', 'user:只在副本中']);
+  makeFork('nested', 'fork', 15);
+  addForkItem.run(15, j({ content: [{ type: 'text', text: '下一条不继承' }] }));
+  assert.deepEqual(roles(gptHistory(home, 'nested')), [...roles(inherited), 'user:只在副本中']);
+  assert.deepEqual(roles(gptHistory(home, 'fork', { from: 15 })), ['user:下一条不继承']);
+  makeFork('loop', 'loop', 8);
+  assert.deepEqual(gptHistory(home, 'loop').items, []);
+  copied.close();
+  forkDb.close();
   fs.rmSync(root2, { recursive: true, force: true });
   // Codex on a question of its own (a new account's first start: its plugins' hooks to trust), not at its input box: the
   // 管家 is told its first line instead of typing into it; at the input box, or still starting, nothing to tell
