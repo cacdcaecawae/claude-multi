@@ -18,6 +18,8 @@
 !quota-panel.browser.test.js
 !sdk.js
 !sdk.test.js
+!agent.js
+!agent.test.js
 !THIRD_PARTY_NOTICES.txt
 !package.json
 !package-lock.json

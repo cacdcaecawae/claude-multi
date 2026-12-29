@@ -527,7 +527,7 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .navT.nr::before { opacity: .85; }
   .navT.on::before, .navT:hover::before { background: var(--fg); opacity: 1; }
   .col { max-width: 1200px; margin: 0 auto; /* wide: your messages out to the right, Claude's to the left; capped near 80 Chinese characters a line (1600 px ran past 100, hard to read), room enough for code and tables */ display: flex; flex-direction: column; gap: 10px; }
-  .hOld, .hNew, .live { display: contents; } /* their messages sit in the column's flow */
+  .hOld, .hNew, .hQueue, .live { display: contents; } /* their messages sit in the column's flow */
   .hm { white-space: pre-wrap; word-break: break-word; font-size: 15px; line-height: 1.65; color: var(--msg); } /* the conversation a size up from the frame (13px), for reading */
   .hm .katex { font-size: 1.05em; white-space: normal; } /* a formula's own spacing, not the message's pre-wrap */
   .hm .katex-display { margin: 4px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; } /* a wide one scrolls, on a phone too */
@@ -558,8 +558,22 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .hm.long:not(.open) .clip { max-height: 16.5em; overflow: hidden; -webkit-mask: linear-gradient(#000 55%, transparent); mask: linear-gradient(#000 55%, transparent); } /* 10 lines: a long message of yours, a huge answer */
   .hm .more { display: block; margin-top: 4px; font-size: 12.5px; color: var(--link); }
   .hm .more::after { content: '展开全部'; } .hm.open .more::after { content: '收起'; }
-  .hm.tool { font: 12.5px/1.5 var(--mono); color: var(--fg3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .hm.tool::before { content: '● '; color: var(--green); }
+  .hm.tool { font: 12.5px/1.55 var(--mono); color: var(--fg2); white-space: normal; min-width: 0; }
+  .hm.tool .step { display: flex; align-items: baseline; gap: 8px; }
+  .step b { font: 500 12px var(--sans, sans-serif); color: var(--fg3); flex: none; }
+  .step span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .step small { font-size: 11px; color: var(--fg3); flex: none; }
+  .step b::before { content: '·'; display: inline-block; width: 15px; font: bold 12px var(--mono); }
+  .tool[data-status=completed] b::before { content: '✓'; color: var(--green); }
+  .tool[data-status=running] b::before { content: '●'; color: var(--orange); animation: pulse 1.2s infinite; }
+  .tool[data-status=failed] b::before { content: '×'; color: var(--red); }
+  .tool[data-status=failed] small, .tools[data-status=failed] > summary, .who .took.failed, .hm.done.failed { color: var(--red); }
+  .tools[data-status=running] > summary { color: var(--orange); }
+  .hm.tool button.step { text-align: left; width: 100%; font: inherit; color: inherit; padding: 3px 0; }
+  .tool button.step::after { content: '›'; font-size: 16px; line-height: 1; color: var(--fg3); }
+  .tool button[aria-expanded=true]::after { transform: rotate(90deg); }
+  .hm.tool pre, .ask pre, .chg pre { margin: 5px 0; padding: 9px 11px; max-height: 310px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); border: 1px solid var(--border); background: var(--tint); border-radius: 8px; }
+  .hm.chunk::after { content: ''; display: inline-block; width: 6px; height: 1em; vertical-align: middle; margin-left: 3px; background: var(--fg2); animation: pulse 1s infinite; }
   .hm.note { align-self: center; font-size: 12px; color: var(--fg3); }
   .hm.tm { margin-top: 12px; font-size: 11.5px; } /* the time over a message of yours, after a pause */
   .hm.tm + .hm.user, .hm.tm + .hm.img { margin-top: 0; }
@@ -587,11 +601,12 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .hm.done::after { content: ''; flex: 1; height: 1px; background: var(--border); } /* the turn ends here */
   .who { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--fg2); margin-top: 2px; padding-bottom: 7px; border-bottom: 1px solid var(--border); }
   .who .took { font-weight: 400; color: var(--green); margin-left: 6px; }
+  .who .took.stopped, .hm.done.stopped { color: var(--fg2); }
   .who .spark { width: 16px; height: 16px; color: #d97757; }
   .who .gm { width: 15px; height: 15px; color: var(--gpt); } .who .gm svg { display: block; width: 100%; height: 100%; } /* a GPT one's replies: OpenAI's mark */
   .who .am { width: 15px; height: 15px; color: var(--apple); } .who .am svg { display: block; width: 100%; height: 100%; } /* a Mac mini one's: Apple's */
   /* a turn: Claude's tool calls in a row folded into one line (tap to see each); the end of the answer marked */
-  details.tools summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 2px; font-size: 13px; color: var(--fg2);
+  details.tools summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 2px; font-size: 13px; color: var(--fg2); max-width: 100%; overflow-wrap: anywhere;
     padding: 3px 10px 3px 4px; border-radius: 6px; background: var(--tint); }
   @media (hover: hover) { details.tools summary:hover { color: var(--fg); } }
   details.tools > div { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 4px 7px; padding-left: 11px; border-left: 2px solid var(--border); }
@@ -606,6 +621,16 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .chg .cn { flex: none; display: inline-flex; gap: 6px; margin-left: auto; font: 12px var(--mono); }
   .chg ins { color: var(--green); text-decoration: none; } .chg del { color: var(--red); text-decoration: none; }
   .chg summary { cursor: pointer; font-size: 12px; color: var(--fg3); }
+  .chg .patch { border-top: 1px solid var(--border); margin-top: 5px; padding-top: 5px; }
+  .chg .patch summary { display: flex; align-items: baseline; gap: 6px; }
+  .chg .patch summary::before { content: '›'; font-size: 16px; }
+  .chg .patch[open] summary::before { transform: rotate(90deg); }
+  .chg .patch .cf { flex: 1; min-width: 0; }
+  .chg pre { padding: 4px 0; white-space: pre; }
+  .chg pre span { display: block; width: max-content; min-width: 100%; min-height: 1.6em; padding: 0 10px; }
+  .chg pre .plus { background: color-mix(in srgb, var(--green) 13%, transparent); color: var(--green); }
+  .chg pre .minus { background: color-mix(in srgb, var(--red) 13%, transparent); color: var(--red); }
+  .chg pre .hunk { background: var(--tint); color: var(--fg3); }
   /* under the messages, live: what you sent (faded until the record has it), Claude at work, a menu to pick from */
   .busy { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--orange); }
   .busy i { width: 7px; height: 7px; border-radius: 4px; background: var(--orange); animation: pulse 1.2s infinite; }
@@ -628,6 +653,12 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .ask .pick .box.on { background: var(--ink); border-color: var(--ink); }
   .ask .pick .box.on::after { content: '✓'; color: var(--onInk); font-size: 10px; line-height: 1; }
   .ask .hint2 { font-size: 12px; color: var(--accent); padding: 2px; }
+  .ask .choices { display: grid; gap: 6px; min-width: 0; }
+  .ask .choices input { border: 1px solid var(--border); background: var(--bg); color: var(--fg); padding: 9px; border-radius: 7px; width: 100%; }
+  .ask .choices .pick[aria-pressed=true] { background: var(--tint); border-color: var(--accent); }
+  .ask .btns { flex-wrap: wrap; }
+  .ask [data-decision] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .busy button { color: var(--fg2); text-decoration: underline; }
   .ask pre.sdkWhat { margin: 0; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px var(--mono); padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); } /* API 额度's: what a tool would do */
   .row.doze { opacity: .5; } /* 休眠: still in 运行中, its Claude ended for now */
   .apiTag { display: inline-block; margin-right: 5px; padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 14px; vertical-align: 1px; color: var(--fg2); background: var(--tint); } /* an API 额度 one's row */
@@ -1045,7 +1076,7 @@ const ACCT = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', '
 const post = async (url, body) => {
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const j = await r.json().catch(() => null);
-  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403 });
+  if (!r.ok || !j) throw Object.assign(new Error(j?.err || `连不上（${r.status}）`), { away: !j?.err && r.status !== 403, retry: j?.retry === true, uncertain: j?.uncertain === true });
   return j;
 };
 // el.html = markup: innerHTML, but only when it changed, and not while the mouse is held on something in it. The tabs
@@ -1890,9 +1921,9 @@ async function drawAsks() {
   if (!Array.isArray(list)) return;
   list = list.filter((a) => !(Date.now() - (pickedAt.get(a.id) ?? 0) < 8000));
   askOf = new Map(list.map((a) => [a.id, a.menu?.ask]));
-  $('#asks').html = list.map(({ id, title, acct, gem, menu }) => { // (a Gemini one's: its mark, its A number)
+  $('#asks').html = list.map(({ id, title, acct, gem, gpt, menu }) => {
     const simple = menu && !menu.tabs && !menu.opts.some((o) => o.check != null);
-    return `<div class="ask" data-id="${esc(id)}"><div class="from">${gem ? mark('gem', acct) : `<i style="background:${ACCT[(acct - 1) % ACCT.length]}"></i>`}<b>${esc(title)}</b><span>${gem ? `Gemini A${acct}` : `账号 ${acct}`}</span><button class="open" data-open="1">打开对话 ›</button></div>${menu
+    return `<div class="ask" data-id="${esc(id)}"><div class="from">${gem || gpt ? mark(gem ? 'gem' : true, acct) : `<i style="background:${ACCT[(acct - 1) % ACCT.length]}"></i>`}<b>${esc(title)}</b><span>${gem ? `Gemini A${acct}` : gpt ? `GPT G${acct}` : `账号 ${acct}`}</span><button class="open" data-open="1">打开对话 ›</button></div>${menu
       ? askHead(menu) + (simple ? askOpts(menu, (o) => `data-n="${o.n}"${OWN_TYPE.test(o.label) ? ' data-open="1"' : ''}`) : '<div class="note">多选，或者一次问了好几题，打开对话回答</div>')
       : '<div class="note">它在等你处理，打开看看</div>'}</div>`;
   }).join('');
@@ -2717,6 +2748,9 @@ function makeConv(body, title) {
   if (!body.id && !body.mac) body.accountId ??= chosenId(body.gpt ? 'gpt' : body.gem ? 'gem' : 'claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, gpt: !!body.gpt, gem: !!body.gem, mac: body.mac === true ? 'mac' : body.mac || null, g: null, started: false, ended: false, closed: false, live: '' }; // gpt: a GPT one (Codex); mac: on the Mac mini
   let term = null, fit = null, es = null, key = null, kind = null, mine = null, ptySize = null, q = Promise.resolve(), shown = false;
+  let agent = null, handingOff = false;
+  const activity = new Map(); // an async hook may arrive before its JSONL entry
+  const action = (op, data) => post('/api/agent', { key, id: agent?.id ?? c.id, op, ...data });
   let view = 'hist', histTimer = null, histEnd = null, histOldest = null, histBusy = false, histNow = false, histGen = 0;
   let gotAt = 0, waitAns = 0, waitT = 0; // when the record last brought messages; since when an answer the screen finished is waited for
   let sent = [], liveHtml = '', liveT = 0, fitT = 0, busyNow = false, busyFrom = 0, workAt = 0, stopAt = 0, menuNow = false, typeNow = false, typeTick = false, writeNow = false, typing = null, typeOpt = new Map(), txt = null, txtT = 0, lastSeen = 0, gen = 0, fails = 0;
@@ -2737,12 +2771,12 @@ function makeConv(body, title) {
   if (FINE) navOf(el, hist);
   const notice = (cls, text) => { el.classList.remove('gone', 'idle'); if (cls) { el.classList.add(cls); $p('.notice span').textContent = text; } };
   const redraw = () => { c.sync(); if (c.g) drawTabs(c.g); drawHere(); };
-  const stale = (ms) => shown && term && key && !c.ended && Date.now() - lastSeen > ms;
+  const stale = (ms) => shown && key && !c.ended && Date.now() - lastSeen > ms;
 
   // in order; when another screen had the size, this one takes it first (you type here, so it decides). Resolves to
   // whether Claude got it: a message's steps stop at one that didn't (its Enter would send whatever is in Claude's box)
   const input = (data) => {
-    if (!key) return Promise.resolve(false);
+    if (!key || kind === 'agent') return Promise.resolve(false);
     const k = key, g = conversationGen, takeBack = kind === 'pty' && ptySize && mine && (ptySize.w !== mine.cols || ptySize.h !== mine.rows);
     return (q = q.then(async () => {
       if (k !== key || g !== conversationGen) return false;
@@ -2790,7 +2824,10 @@ function makeConv(body, title) {
   function slashDraw() {
     const m = /^\/(\S*)$/.exec(line.value);
     if (!m || document.activeElement !== line) return void (slash.hidden = true); // (a draft put back: not while it's not typed in)
-    if (c.gpt) { cmds = []; slashNote = 'GPT（Codex）对话的命令这里列不出，可以直接打完整的命令'; }
+    if (kind === 'agent') {
+      cmds = agent?.commands ?? [];
+      slashNote = c.gpt ? 'Codex 终端命令请切到「终端」使用' : '未列出的命令请切到「终端」使用';
+    } else if (c.gpt) { cmds = []; slashNote = 'GPT（Codex）对话的命令这里列不出，可以直接打完整的命令'; }
     if (!cmds) { // asked for (a Mac's: from that Mac, the first time a few seconds; a Gemini one's: off agy's own menu, ten or so: said meanwhile)
       askCmds();
       if (c.mac || c.gem) { slash.innerHTML = `<div class="slashNote">${c.gem ? '正在读 agy 的命令…（第一次要十几秒）' : '正在从 Mac 读命令和技能…（第一次要几秒）'}</div>`; slash.hidden = false; } else slash.hidden = true;
@@ -2861,6 +2898,7 @@ function makeConv(body, title) {
     return new RegExp(`^${re}$`).test(flat(lastSent.text));
   };
   async function stop() {
+    if (kind === 'agent') return action('stop', { token: agent?.token }).catch((e) => toast(e.message));
     const me = ++stops;
     input('\x1b'); workAt = 0; stopAt = Date.now();
     // (agy, Codex: Esc interrupts it, nothing of Claude's box to take back; the service sees it in agy's log, in Codex's
@@ -2893,6 +2931,8 @@ function makeConv(body, title) {
   // connected, or a menu waiting (the message would be typed into it, and its Enter pick what's highlighted: "No, exit")
   const cantSend = () => (sending ? '上一条还在发，稍等一下'
     : !key || c.ended ? (c.started && !c.ended ? '还在连接，稍等一下再发' : '这个对话没有在运行，先点上面的「接着聊」')
+    : kind === 'agent' && (!agent || handingOff) ? '还在连接，稍等一下再发'
+    : kind === 'agent' && agent?.stopping ? '正在停止，消息已保留在输入框'
     : menuNow && !typeNow ? `${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（你写的还在输入框里）` : '');
   // One message, whole and in order: its pictures (uploaded, each path pasted, Claude attaching it), its text as a paste
   // (its new lines stay in it), then Enter on its own; the next waits till this one is through. Typed in one piece with
@@ -2906,7 +2946,13 @@ function makeConv(body, title) {
     if (view === 'hist') drawLive(); // the terminal may already have a question the debounced redraw hasn't shown
     const why = cantSend();
     if (why) { toast(why, 4000); return false; }
-    const g = conversationGen, origin = session, k0 = key;
+    const [, cmd, args] = /^\/([\w-]+)(\s+\S)?/.exec(v) ?? [];
+    // with words after it, only a name that's surely a command: "/tmp 目录满了" is a message
+    if (kind === 'agent' && cmd && (!args ? /^\/[\w-]+\s*$/.test(v) : TERMINAL_CMDS.has(cmd)) && !agent.commands?.some((x) => x.name === cmd)) {
+      toast(`/${cmd} 需要切到「终端」使用，输入内容已保留`, 4000);
+      return false;
+    }
+    const g = conversationGen, origin = session, k0 = key, token = agent?.token;
     const current = () => g === conversationGen && key === k0;
     let delivered = false;
     // what you write for Claude's 「Type something」 (agy's Write-in box open: the same): pasted into it, then Enter (a
@@ -2915,7 +2961,7 @@ function makeConv(body, title) {
     // out of the box at once: what you type while its pictures upload is the next message, not wiped when this one goes
     sending = true; stops++; // a 停止 still watching Claude's input box: this message isn't the one to take back
     going = v; if (quick === null) { line.value = ''; atts = []; } grow(); drawAtts();
-    const wait = view === 'hist' && !answer && { text: v, imgs: imgs.filter((a) => !a.file).map((a) => a.url), at: Date.now() };
+    const wait = kind !== 'agent' && view === 'hist' && !answer && { text: v, imgs: imgs.filter((a) => !a.file).map((a) => a.url), at: Date.now() };
     if (wait) { sent.push(wait); drawLive(true); }
     const back = (why) => { // not sent after all: back in the box, before what you typed since, with its pictures
       const id = origin.id;
@@ -2944,6 +2990,12 @@ function makeConv(body, title) {
       }
       // asked again after the wait: the conversation ended, or a menu came up (Enter would pick what's highlighted)
       if (!current() || c.ended) return back('这个对话换了会话、终端或已结束，消息已放回草稿');
+      if (kind === 'agent') {
+        const text = [v.trim(), ...paths.map((f) => `附件：${f}`)].filter(Boolean).join('\n');
+        await action('send', { text, ...(token && { token }) });
+        delivered = true;
+        return true;
+      }
       if (menuNow && !(answer && typeNow)) return back(`${c.gem ? 'Gemini' : c.gpt ? 'GPT' : 'Claude'} 在等你先在上面选一项，选完再发（消息放回了输入框）`);
       const lost = '没发出去，消息放回了输入框'; // a step that didn't reach Claude: no Enter after it
       // each step to the terminal the message began on: switched to another account meanwhile, the rest isn't sent
@@ -2970,7 +3022,10 @@ function makeConv(body, title) {
         else lastSent = { text, v, imgs, wait };
       }
       return true;
-    } catch (e) { return back(`没发出去：${e.message}`); }
+    } catch (e) {
+      if (kind === 'agent' && (e.uncertain || e.away || e instanceof TypeError)) return back('无法确认消息是否送达，已放回草稿，请核实后再发');
+      return back(`没发出去：${e.message}`);
+    }
     finally {
       sending = false;
       if (g === conversationGen) going = '';
@@ -3000,7 +3055,9 @@ function makeConv(body, title) {
     const b = e.target.closest('[data-v], [data-kb], [data-act], [data-pick], [data-key]');
     if (!b) return;
     const d = b.dataset;
-    if (d.v) setView(d.v);
+    if (d.v === 'term' && c.ended && !term) toast('对话已结束。点「接着聊」重新打开。');
+    else if (d.v === 'term' && kind === 'agent') handoff();
+    else if (d.v) setView(d.v);
     else if (d.kb) input(KEYS[+d.kb][1]);
     else if (d.act === 'more') paneMenu(c, b);
     else if (d.act === 'bset') bset(b);
@@ -3033,6 +3090,7 @@ function makeConv(body, title) {
     el.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
     clearInterval(histTimer); goMode(); fitLine(); endBtn();
     if (!shown) return;
+    if (v === 'hist' && kind === 'agent') { if (agent && !$p('.hOld')?.childElementCount) loadOlder(); return; }
     if (v === 'hist') { loadHist(); histTimer = setInterval(() => { if (document.visibilityState === 'visible') loadHist(); }, 1000); }
     else if (term) { if (kind === 'pc') sizeFont(); else claim(); if (FINE) term.focus(); } // shown: measure again
     drawTxt();
@@ -3049,8 +3107,13 @@ function makeConv(body, title) {
     for (const m of r.items ?? []) if (m.role === 'user') { m.files = filesOf(m.text); m.text = shownText(m.text); }
     return r;
   }
+  const histBody = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="hQueue"></div><div class="live"></div></div>';
+  function resetHist(oldest = null) {
+    histGen++; histNow = histBusy = false; histEnd = null; histOldest = oldest;
+    olderAfter = 0; clearTimeout(olderRetry);
+  }
   async function loadHist() {
-    if (histNow || (!key && !c.id)) return;
+    if (kind === 'agent' || histNow || (!key && !c.id)) return;
     histNow = true;
     const g = histGen, first = histEnd == null;
     try {
@@ -3073,14 +3136,19 @@ function makeConv(body, title) {
         } else { session.id = r.id; drafts.delete(null); }
         if (r.id && c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [r.id] }).catch(() => {}); c.joins = null; } // ⋯'s 新对话: in its origin's 项目
         c.id = r.id; grow(); drawAtts(); redraw(); markRows(); save();
-        if (!first) { histEnd = histOldest = null; histGen++; histNow = false; liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
+        if (!first) { resetHist(); liveHtml = ''; hist.innerHTML = ''; return loadHist(); }
       }
-      if (first) { histOldest = r.start; hist.innerHTML = '<div class="col"><div class="hTop hm note"></div><div class="hOld"></div><div class="hNew"></div><div class="live"></div></div>'; }
+      if (first) { histOldest = r.start; hist.innerHTML = histBody; }
+      if (first && r.start) $p('.hNew').$results = new Map();
       histEnd = r.end;
       if (!c.gem) queued = (r.queue ?? []).map((x) => ({ ...x, text: shownText(x.text) })).filter((x) => x.text); // (none: not running, or a GPT one; a Gemini one's: off its screen)
       if (r.items.length) {
         gotAt = Date.now(); waitAns = 0; // (an answer waited for: in)
         const atEnd = first || hist.scrollHeight - hist.scrollTop - hist.clientHeight < 80;
+        for (const m of r.items) if (m.call && activity.get(m.call)?.id === c.id) {
+          m.status ??= activity.get(m.call).status;
+          activity.delete(m.call);
+        }
         addItems($p('.hNew'), r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac }));
         if (!first) for (const m of r.items) if (m.role === 'claude') peekWarm(m.text); // an Office file it names: its PDF made before it's opened
         // a paste's new lines may come back as \r\n. agy drops some characters pasted into it (×, –, ⚠ reach it as NUL,
@@ -3101,10 +3169,10 @@ function makeConv(body, title) {
   }
   function topNote() {
     const t = $p('.hTop');
-    if (t) t.textContent = histOldest > 0 ? '往上划，加载更早的记录' : $p('.hOld').innerHTML || $p('.hNew').innerHTML ? '对话开头' : '还没有消息，在下面发一条开始';
+    if (t) t.textContent = histOldest > 0 ? '往上划，加载更早的记录' : $p('.hOld').childElementCount || $p('.hNew').childElementCount ? '对话开头' : '还没有消息，在下面发一条开始';
   }
   // on again by itself only once it got further back; a failed read waits 5 s (it was asked again at once, without end)
-  let olderAfter = 0;
+  let olderAfter = 0, olderRetry;
   async function loadOlder() {
     if (histBusy || !histOldest || view !== 'hist' || !shown || Date.now() < olderAfter) return;
     histBusy = true;
@@ -3113,10 +3181,19 @@ function makeConv(body, title) {
       const r = await histGet(`&end=${histOldest}`);
       if (g !== histGen || !$p('.hOld')) return;
       const h = hist.scrollHeight, tmp = document.createElement('div');
-      addItems(tmp, r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac })); $p('.hOld').prepend(...tmp.childNodes);
+      addItems(tmp, r.items, c.gem ? { gem: true } : c.gpt || (c.mac && { mac: c.mac }), $p('.hNew')); $p('.hOld').prepend(...tmp.childNodes);
+      if (!r.start) delete $p('.hNew').$results;
       histOldest = r.start; topNote();
       hist.scrollTop += hist.scrollHeight - h; // what you were reading stays where it was
-    } catch { olderAfter = Date.now() + 5000; } finally { histBusy = false; }
+    } catch {
+      if (g !== histGen) return;
+      olderAfter = Date.now() + 5000;
+      if (kind === 'agent' && !$p('.hOld')?.childElementCount) {
+        $p('.hTop').textContent = '暂时读不到历史记录，正在重试…';
+        clearTimeout(olderRetry);
+        olderRetry = setTimeout(() => { if (g === histGen) { olderAfter = 0; loadOlder(); } }, 5000);
+      }
+    } finally { if (g === histGen) histBusy = false; }
     if (g === histGen && histOldest < from && hist.scrollTop < 300 && histOldest > 0) loadOlder();
   }
   let pinned = true; // at the last message: kept there when the text rewraps (a split, a sash) or the tab comes back
@@ -3139,9 +3216,120 @@ function makeConv(body, title) {
     for (let i = 0; i < term.rows; i++) rows.push(b.getLine(b.baseY + i)?.translateToString(true) ?? '');
     return c.gem ? parseAgyScreen(rows) : c.gpt ? parseCodexScreen(rows) : parseScreen(rows);
   }
+  function agentFrame(frame) {
+    if (kind !== 'agent' || c.ended || c.id && frame.id !== c.id) return;
+    const first = !agent, atEnd = pinned || first && histEnd !== frame.before;
+    if (!c.id && frame.items.some((m) => m.role === 'user')) {
+      c.id = session.id = frame.id; grow(); markRows(); save();
+      if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [c.id] }).catch(() => {}); c.joins = null; }
+    }
+    if (frame.reset) {
+      if (first && histEnd === frame.before && $p('.hOld')) {
+        // Reuse the preloaded prefix and any older page still in flight.
+        $p('.hOld').append(...$p('.hNew').childNodes);
+      } else if (first || agent.before !== frame.before) {
+        resetHist(frame.before);
+        if (first) hist.innerHTML = histBody;
+        else $p('.hOld').replaceChildren(); // keep the live form when reconnecting to the same question
+        loadOlder();
+      }
+      $p('.hNew').replaceWith(Object.assign(document.createElement('div'), { className: 'hNew' }));
+    }
+    if (!$p('.hNew')) return;
+    const { items, ...st } = frame;
+    if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
+    agent = { before: agent?.before, commands: agent?.commands, ...st };
+    if (frame.commands) slashDraw();
+    if (frame.queue) {
+      const pending = $p('.hQueue');
+      pending.innerHTML = frame.queue.map((m) => `<div class="hm user pending"><span class="lab">排队中</span>${userBody(shownText(m.text), filesOf(m.text), true)}</div>`).join('');
+    }
+    for (const m of items) if (m.role === 'user') { m.files = filesOf(m.text); m.text = shownText(m.text); }
+    if (items.length) addItems($p('.hNew'), items, c.gem ? { gem: true } : true);
+    if (frame.reset || items.some((m) => m.role === 'user')) topNote();
+    drawLive();
+    if (atEnd) hist.scrollTop = hist.scrollHeight;
+    else if (!frame.reset) { unseen = true; endBtn(); }
+  }
+  function showAgent(live) {
+    const a = !c.ended && agent?.ask;
+    busyNow = !!agent?.busy && !c.ended; menuNow = !!a; typeNow = writeNow = false;
+    goMode();
+    const st = menuNow ? 'ask' : busyNow ? 'busy' : '';
+    if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
+    const status = agent?.stopping && busyNow ? 'stopping' : a?.key ?? (busyNow ? 'busy' : '');
+    if (live.$status === status) return; // no redraw of a partially answered question during streaming
+    live.$status = status;
+    const cancel = '<button type="button" data-cancel>停止本轮</button>';
+    if (!a || agent.stopping) {
+      live.innerHTML = !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复 ' + cancel}</div>`;
+    } else {
+      const questions = a.questions?.map((q, i) => `<div class="choices">${askHead({ ask: q.text })}
+        ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
+        ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="填写回答" maxlength="8192">` : ''}</div>`).join('');
+      live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questions ?? ''}
+        <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow && i === 0 ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')
+          : '<button class="btn primary" data-submit>提交回答</button>'}</div>${a.options ? '' : `<div class="row2">${cancel}</div>`}</div>`;
+      for (const field of live.querySelectorAll('.choices')) {
+        const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
+        const select = (b) => { for (const o of choices) o.setAttribute('aria-pressed', String(o === b)); };
+        if (input) input.oninput = () => select();
+        for (const b of choices) b.onclick = () => { select(b); if (input) input.value = ''; };
+      }
+      const buttons = live.querySelectorAll('[data-decision], [data-submit]');
+      for (const b of buttons) b.onclick = async () => {
+        const value = a.options ? a.options[+b.dataset.decision].value : [...live.querySelectorAll('.choices')].map((field, i) => {
+          const pick = field.querySelector('[aria-pressed=true]');
+          return pick ? a.questions[i].options[+pick.dataset.choice].label : field.querySelector('input')?.value ?? '';
+        });
+        if (Array.isArray(value) && !value.every((v) => v.trim())) return toast('请完整回答问题');
+        buttons.forEach((b) => b.disabled = true);
+        try { await action('answer', { question: a.key, value }); }
+        catch (e) { buttons.forEach((b) => b.disabled = false); toast(e.message); }
+      };
+    }
+    const btn = live.querySelector('[data-cancel]');
+    if (btn) btn.onclick = stop;
+  }
+  function moved(r) {
+    if (c.closed || r.key === key && !switching && !r.acct) return;
+    const was = kind;
+    key = r.key; kind = r.kind ?? 'pty';
+    if (kind !== 'agent' && !term) openTerminal();
+    if (r.acct) switching = r.acct;
+    if (switching) switched(); else stopTools(); // another tab may have switched this Claude
+    if (kind === 'agent' || was === 'agent') {
+      agent = null; cmds = asking = null; slashNote = ''; liveHtml = ''; busyNow = menuNow = false;
+      resetHist();
+      if (r.terminal && !r.id) { c.id = session.id = null; save(); }
+      setView(r.terminal ? 'term' : 'hist');
+    }
+    connect();
+  }
+  function handoff() {
+    if (handingOff || !agent) return;
+    if (agent.ask) return toast('请先回答当前问题，再切换到终端');
+    if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
+    const current = key;
+    $('#sheetIn').innerHTML = `<div class="stitle">切换到终端？</div>
+      <p>这个对话将在终端里继续。你仍可以用「对话」查看和发送消息。</p>
+      <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">切换到终端</button></div>`;
+    $('#stayChat').onclick = sheetOff;
+    $('#toTerminal').onclick = async () => {
+      sheetOff();
+      if (c.closed || c.ended || current !== key || !agent || handingOff) return;
+      if (agent.ask) return toast('请先回答当前问题，再切换到终端');
+      if (agent.busy || sending) return toast('请等这轮结束或先停止，再切换到终端');
+      handingOff = true;
+      try { moved(await action('terminal')); } catch (e) { toast(e.message, 5000); }
+      finally { handingOff = false; }
+    };
+    $('#sheet').classList.add('on');
+  }
   function drawLive(toEnd) {
     const live = $p('.live');
     if (!live) return;
+    if (kind === 'agent') return showAgent(live);
     sent = sent.filter((s) => Date.now() - s.at < 600000); // ponytail: one the record never shows (some slash commands) goes after 10 min
     // a Gemini one's: its screen, or the service's (its record: at a tool, say). A GPT one's: Codex's status row at once
     // (the service's word comes 5–8 s later, its record read every few seconds), else the service's; the row is gone
@@ -3251,6 +3439,12 @@ function makeConv(body, title) {
     draw(); pop.place();
   }
   async function endIt() {
+    if (kind === 'agent') {
+      if (!c.ended && confirm('结束这次对话进程？已保存的记录可以从列表里重新打开。')) {
+        try { await action('end'); end(); } catch (e) { toast(e.message); }
+      }
+      return;
+    }
     // (agy: its first Ctrl+C only says 「press again to exit」, the second ends it, as a real agy 1.5 does)
     if (!key || c.ended || !confirm(`结束这个对话？\n和在终端里按 Ctrl+C 一样，${c.gem ? 'Gemini（agy）' : 'Claude'} 会退出，电脑上它的窗口也会关掉。对话记录会保留，之后可以从列表里接着聊。`)) return;
     for (let k = 0; k < 4 && !c.ended; k++) { input('\x03'); await new Promise((ok) => setTimeout(ok, 600)); }
@@ -3316,13 +3510,19 @@ function makeConv(body, title) {
         gen++; es?.close(); es = null; // (its old agy's end isn't this tab's)
         try {
           const r = await post('/api/open', { id: c.id, gem: true, swap: true, acct, accountId: gm[acct - 1].id, move: go.move, cols: term?.cols, rows: term?.rows });
-          switching = acct; ({ key, kind } = r); switched(); connect();
+          switching = acct; moved(r);
         } catch (e) { switching = 0; toast(e.message, 6000); body = { id: c.id, gem: true }; start(); } // (on as it was, or again where the service put it)
       };
     };
     draw(); $('#sheet').classList.add('on');
   }
-  function switched() { c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
+  function stopTools() {
+    for (const m of activity.values()) if (m.status === 'running') m.status = 'stopped';
+    for (const row of hist.querySelectorAll('.tool[data-status="running"], .tool[data-status="background"]')) {
+      if (row.dataset.status === 'running' || row.$tool.wait) toolRow(row, { role: 'result', status: 'stopped', wait: false });
+    }
+  }
+  function switched() { stopTools(); c.acct = switching; toast(c.gem ? `已换到 Gemini 账号 A${switching}` : `已换到账号 ${switching}`); switching = 0; redraw(); }
   // one in a window: asked for again every 2 s, its old Claude still answering included, until it runs under another key
   async function follow() { // ends with the switch, or when the tab closes (switching cleared)
     const was = key;
@@ -3402,11 +3602,7 @@ function makeConv(body, title) {
     while (!fits() && term.options.fontSize > 5) term.options.fontSize--;
     while (term.options.fontSize < FONT) { term.options.fontSize++; if (!fits()) { term.options.fontSize--; break; } }
   }
-  async function start() {
-    c.started = true; c.ended = false; notice();
-    gen++; es?.close(); es = null; term?.dispose(); scr.innerHTML = '';
-    mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
-    histEnd = histOldest = null; histNow = false; histGen++; sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
+  function openTerminal() {
     term = new Terminal({ fontSize: FONT, lineHeight: 1.12, theme: THEME, cursorBlink: true, scrollback: 5000, allowProposedApi: true,
       fontFamily: '"SF Mono", Menlo, "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace' });
     fit = new FitAddon.FitAddon(); term.loadAddon(fit);
@@ -3425,10 +3621,32 @@ function makeConv(body, title) {
     term.onWriteParsed(() => { if (shown && view === 'hist' && !liveT) liveT = setTimeout(() => { liveT = 0; drawLive(); }, 200); }); // its screen changed
     // on the next frame, not after a wait: a key typed shows as soon as the window echoes it (a draw costs ~1 ms)
     term.onWriteParsed(() => { if (shown && view === 'term' && !txtT) txtT = requestAnimationFrame(() => { txtT = 0; drawTxt(); }); });
-    setView(view); redraw();
-    try { ({ key, kind } = await post('/api/open', { ...body, cols: term.cols, rows: term.rows })); }
-    catch (e) { if (!c.closed) { c.ended = true; notice('gone', e.message); redraw(); } return; }
+  }
+  async function start() {
+    c.started = true; c.ended = false; notice();
+    agent = null; activity.clear(); busyNow = menuNow = false; cmds = asking = null; slashNote = '';
+    gen++; es?.close(); es = null; term?.dispose(); term = txt = null; scr.innerHTML = '';
+    mine = ptySize = key = kind = null; switching = 0; fails = 0; past = false; quiet = 0;
+    resetHist(); sent = []; queued = []; liveHtml = ''; hist.innerHTML = '';
+    const chat = (c.gem || c.gpt) && view === 'hist';
+    clearInterval(histTimer);
+    if (!chat) { openTerminal(); setView(view); }
+    else if (c.id) loadHist();
+    redraw();
+    let terminal;
+    try { ({ key, kind, terminal } = await post('/api/open', { ...body, ...(chat && { chat }), cols: term?.cols ?? 100, rows: term?.rows ?? 40 })); }
+    catch (e) {
+      if (c.closed) return;
+      if (e.retry) {
+        c.started = false;
+        setTimeout(() => { if (shown && !c.started && !c.closed) start(); }, 2000);
+        return;
+      }
+      c.ended = true; notice('gone', e.message); if (chat) setView(view); redraw(); return;
+    }
     if (c.closed) return;
+    if (kind === 'agent') setView('hist');
+    else if (!term) { openTerminal(); setView(terminal ? 'term' : view); }
     redraw(); connect();
     if (FINE && shown) line.focus(); // a phone would pop its keyboard over the screen
   }
@@ -3445,20 +3663,22 @@ function makeConv(body, title) {
   // 15 s) or is refused (the server restarted, or a window's reader stopped after 20 min unwatched). Again means
   // opening the conversation again for a fresh key, only while it still runs: one that ended isn't started anew.
   // Each connect has a number: one overtaken by a newer connect, the tab put behind or closed, drops out.
-  const end = () => { c.ended = true; gen++; es?.close(); es = null; notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
+  const end = () => { c.ended = true; gen++; es?.close(); es = null; stopTools(); notice('gone', '这个对话已经结束'); drawLive(); redraw(); };
   async function connect(again) {
     const me = ++gen;
     es?.close(); es = null;
-    if (!term || c.ended || !shown) return;
+    if (!key || c.ended || !shown) return;
     if (again && c.id) {
       let r;
-      try { r = await post('/api/open', { id: c.id, live: true, gpt: c.gpt, gem: c.gem, cols: term.cols, rows: term.rows }); }
+      try { r = await post('/api/open', { id: c.id, live: true, gpt: c.gpt, gem: c.gem, cols: term?.cols, rows: term?.rows }); }
       catch (e) { // the service saying it no longer runs ends it; no network, or the PC away (a phone just woken): again soon
         if (me !== gen) return;
-        if (e instanceof TypeError || e.away) setTimeout(() => { if (me === gen) connect(true); }, 5000); else end();
+        if (e instanceof TypeError || e.away || e.retry) setTimeout(() => { if (me === gen) connect(true); }, e.retry ? 2000 : 5000); else end();
         return;
       }
-      if (me !== gen || !term) return;
+      if (me !== gen || !key) return;
+      if (key !== r.key && (kind === 'agent' || r.kind === 'agent')) return moved(r);
+      if (key !== r.key) stopTools();
       ({ key, kind } = r);
     }
     lastSeen = Date.now();
@@ -3466,8 +3686,22 @@ function makeConv(body, title) {
     const on = (ev, fn) => s.addEventListener(ev, (e) => { if (es !== s) return; lastSeen = Date.now(); fn(e); });
     // every (re)connection, the browser's own retries too, starts with everything sent again: a conversation's
     // output so far, or a window's kept lines and screen, so the screen is cleared first
-    s.onopen = () => { if (es === s) { term.reset(); fails = 0; past = true; } };
+    s.onopen = () => { if (es === s) { term?.reset(); fails = 0; past = true; } };
     on('ping', () => {});
+    on('agent', (e) => agentFrame(JSON.parse(e.data)));
+    on('activity', async (e) => {
+      const m = JSON.parse(e.data);
+      if (c.id && c.id !== m.id || view !== 'hist') return;
+      if (!activity.has(m.call) || m.status !== 'running') activity.set(m.call, m);
+      if (activity.size > 128) activity.delete(activity.keys().next().value);
+      await loadHist();
+      if (es !== s || c.id !== m.id) return;
+      const row = $p(`.hNew .tool[data-call="${CSS.escape(m.call)}"]`);
+      if (row && activity.has(m.call)) {
+        toolRow(row, { role: 'result', call: m.call, status: activity.get(m.call).status });
+        activity.delete(m.call);
+      }
+    });
     on('data', (e) => {
       if (!past) return term.write(JSON.parse(e.data));
       past = false; quiet++; term.write(JSON.parse(e.data), () => quiet--); // parsed in order: what comes after is live
@@ -3482,7 +3716,7 @@ function makeConv(body, title) {
     });
     on('gone', () => { if (!switching || kind === 'pty') end(); }); // a window's old Claude gone while switching: follow() goes on
     // (acct: a Gemini one moved along with another's switch, which this page didn't ask for)
-    on('switched', (e) => { const d = JSON.parse(e.data); key = d.key; kind = 'pty'; if (d.acct) switching = d.acct; switched(); connect(); });
+    on('switched', (e) => moved(JSON.parse(e.data)));
     on('swapfail', (e) => { switching = 0; toast(JSON.parse(e.data).err, 5000); redraw(); }); // it stays on this account (follow() stops)
     s.onerror = () => { // CLOSED: refused (the browser retries the rest itself)
       if (es !== s || s.readyState !== EventSource.CLOSED || c.ended) return;
@@ -3509,7 +3743,7 @@ function makeConv(body, title) {
     if ($p('.path').$h !== h) { $p('.path').$h = h; $p('.path').innerHTML = h; } // (drawn anew only when it changes: the mouse may be on it)
     // its screen says it's answering, the service has had it idle 20 s: this page's stream fell behind (a phone's, the
     // end of an answer never came) and is opened again, the screen rebuilt from the service's (once a minute at most)
-    if (busyNow && s && !s.busy && shown && key && !c.ended && !c.gpt) { // (a Gemini one's busy: its record and its log, as the service reads them)
+    if (busyNow && s && !s.busy && shown && key && !c.ended && !c.gpt && kind !== 'agent') {
       busyIdle ||= Date.now();
       if (Date.now() - busyIdle > 20000 && Date.now() - healAt > 60000) { busyIdle = 0; healAt = Date.now(); connect(true); }
     } else busyIdle = 0;
@@ -3529,7 +3763,7 @@ function makeConv(body, title) {
   // works). false, and why in a bubble, when it can't go now: the words stay where they were written. Taken, a step that
   // fails later puts them back in this box, as for one typed here
   c.say = (text) => send(text);
-  c.close = () => { c.closed = true; c.releasePreviews(); c.sleep(); ro.disconnect(); clearTimeout(liveT); clearTimeout(fitT); term?.dispose(); term = null; key = null; switching = 0; el.remove(); };
+  c.close = () => { c.closed = true; c.releasePreviews(); c.sleep(); ro.disconnect(); clearTimeout(olderRetry); clearTimeout(liveT); clearTimeout(fitT); term?.dispose(); term = null; key = null; switching = 0; el.remove(); };
   c.claim = claim; c.swap = swap; c.end = endIt;
   // ⋯'s 新对话: another one beside it, in its folder: which of them first, then on its account if it's the same kind, else
   // that kind's first (a Mac's: that Mac, its folder here if it has one, Claude only)
@@ -3758,6 +3992,7 @@ function makeSdk(body, title) {
       const r = await histGet(end == null ? '' : `&from=${end}`), first = end == null;
       const atEnd = first || hist.scrollHeight - hist.scrollTop - hist.clientHeight < 80;
       if (first) oldest = r.start;
+      if (first && r.start) $p('.hNew').$results = new Map();
       if (c.joins) { for (const p of c.joins) post('/api/project', { op: 'add', id: p, conv: [c.id] }).catch(() => {}); c.joins = null; } // ⋯'s 新对话: in its origin's 项目, once it has a record
       end = r.end; queued = r.queue ?? [];
       if (r.items.length) { addItems($p('.hNew'), r.items); if (r.items.some((m) => m.role === 'user')) sent = ''; }
@@ -3772,7 +4007,8 @@ function makeSdk(body, title) {
     older = true;
     try {
       const r = await histGet(`&end=${oldest}`), h = hist.scrollHeight, tmp = document.createElement('div');
-      addItems(tmp, r.items); $p('.hOld').prepend(...tmp.childNodes);
+      addItems(tmp, r.items, false, $p('.hNew')); $p('.hOld').prepend(...tmp.childNodes);
+      if (!r.start) delete $p('.hNew').$results;
       oldest = r.start; topNote();
       hist.scrollTop += hist.scrollHeight - h; // what you were reading stays where it was
     } catch {} finally { older = false; }
@@ -3935,7 +4171,7 @@ window.addEventListener('focus', () => shownConvs().forEach((c) => c.claim())); 
 // (paragraphs, or over 280 characters): an answer, given before going on with something else. A turn over ends with
 // how long it took. Added to piece by piece as the record grows: the box's end says where the turn is.
 const KIND = { Bash: '命令', PowerShell: '命令', Read: '读文件', Edit: '改文件', Write: '改文件', NotebookEdit: '改文件', Grep: '搜索', Glob: '搜索',
-  WebSearch: '查网页', WebFetch: '查网页', Agent: '子任务' };
+  WebSearch: '查网页', WebFetch: '查网页', Agent: '子任务', Task: '子任务', Plan: '计划', MCP: 'MCP', MultiEdit: '改文件' };
 // a message's time as a chat app writes it: 14:32 today, 昨天 14:32, 11月3日 14:32 this year, 2025年11月3日 14:32 before
 function stamp(ms, now = Date.now()) {
   const d = new Date(ms), n = new Date(now), hm = d.toTimeString().slice(0, 5), md = `${d.getMonth() + 1}月${d.getDate()}日`;
@@ -4032,25 +4268,81 @@ function navOf(pane, hist) {
     if (u) hist.scrollTo({ top: hist.scrollTop + u.getBoundingClientRect().top - hist.getBoundingClientRect().top - 12, behavior: 'smooth' });
   });
 }
-function addItems(box, items, gpt = false) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
+function toolRow(row, m) {
+  if (m.call) row.dataset.call = m.call;
+  const prev = row.$tool;
+  if (prev && m.status === 'running' && prev.status && prev.status !== 'running' && !m.text?.startsWith('Plan ')) return;
+  const tool = row.$tool = m.role === 'result' ? { ...prev, ...m, text: prev.text } : m;
+  const k = tool.text.split(/\s/)[0], detail = tool.text.slice(k.length).trim() || k;
+  const label = KIND[k] ?? k, status = ['declined', 'denied'].includes(tool.status) ? 'failed' : tool.status;
+  const state = { failed: '失败', stopped: '已停止', incomplete: '未完成', running: '执行中', background: '后台运行' }[status];
+  const info = [tool.wait ? '等你确认' : state, tool.code != null && `退出 ${tool.code}`, tool.ms > 0 && (tool.ms < 1000 ? `${tool.ms} ms` : dur(tool.ms))].filter(Boolean).join(' · ');
+  const output = [tool.script, tool.output].filter(Boolean).join('\n');
+  const expand = output || detail.length > 35, open = row.querySelector('button')?.getAttribute('aria-expanded') === 'true';
+  row.dataset.k = label; row.dataset.status = status ?? '';
+  const head = `<b>${esc(label)}</b><span title="${esc(detail)}">${esc(detail)}</span><small>${esc(info)}</small>`;
+  if (expand) {
+    if (!row.firstElementChild?.matches('button')) row.innerHTML = '<button class="step" type="button" aria-expanded="false"></button><pre hidden></pre>';
+    const b = row.firstElementChild, pre = row.lastElementChild;
+    b.innerHTML = head;
+    pre.textContent = [!tool.script && (label === '命令' || detail.length > 35) && detail, output].filter(Boolean).join('\n');
+    b.onclick = () => { pre.hidden = !pre.hidden; b.setAttribute('aria-expanded', String(!pre.hidden)); };
+    if (open) pre.scrollTop = pre.scrollHeight;
+  } else row.innerHTML = `<div class="step">${head}</div>`;
+  const group = row.closest('.tools'), tools = group.querySelectorAll('.hm.tool'), counts = new Map();
+  let failed = 0, active;
+  for (const t of tools) {
+    counts.set(t.dataset.k, (counts.get(t.dataset.k) ?? 0) + 1);
+    if (t.dataset.status === 'failed') failed++;
+    if (t.dataset.status === 'running' || t.$tool.wait) active = t;
+  }
+  group.dataset.status = active ? 'running' : failed ? 'failed' : '';
+  group.firstElementChild.textContent = active
+    ? `${active.$tool.wait ? '等你确认' : '正在执行'} · ${active.dataset.k}  ${active.querySelector('.step span').textContent.slice(0, 56)}`
+    : `${tools.length} 个操作 · ${[...counts].map(([k, v]) => `${k} ${v}`).join('、')}${failed ? ` · ${failed} 个失败` : ''}`;
+}
+// Codex's and agy's own commands that take words after them
+const TERMINAL_CMDS = new Set(['model', 'review', 'plan', 'goal', 'rename', 'resume', 'fork', 'compact', 'fast', 'permissions', 'side', 'btw', 'mcp', 'usage', 'rewind']);
+function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
+  if (items.length === 1 && items[0].role === 'chunk' && box.$partial) return box.$partial.firstChild.appendData(items[0].text);
   // the turn's 改动 card sits last: out while the turn's new items go in, back at its end after them (a box emptied
   // meanwhile, a GPT 聊天's drawn again: none)
   if (box.$chg && !box.contains(box.$chg.el)) box.$chg = null;
   box.$chg?.el.remove();
   for (const m of items) {
+    if (m.role === 'result' || m.role === 'tool' && m.call) {
+      const scope = m.role === 'result' ? live.parentElement ?? live : box;
+      const row = scope.querySelector(`.tool[data-call="${CSS.escape(m.call)}"]`);
+      if (row) toolRow(row, m);
+      // A large result can occupy a page on its own, before we fetch the command on the preceding page.
+      else if (m.role === 'result') live.$results?.set(m.call, m);
+      if (row || m.role === 'result') continue;
+      const result = live.$results?.get(m.call);
+      if (result) { m.status = result.status; m.output = result.output; live.$results.delete(m.call); }
+    }
     if (m.role === 'edit') { // a file Claude changed: on this turn's card, once however many times
       const c = box.$chg ??= { el: Object.assign(document.createElement('div'), { className: 'hm chg' }), files: new Map() };
-      const f = c.files.get(m.text) ?? { add: 0, del: 0 };
-      c.files.set(m.text, { add: f.add + (m.add ?? 0), del: f.del + (m.del ?? 0) });
-      drawChg(c);
+      const f = c.files.get(m.text) ?? { add: 0, del: 0, patch: '' };
+      f.add += m.add ?? 0; f.del += m.del ?? 0;
+      if (m.patch && f.patch.length < 32768) f.patch += (f.patch ? '\n' : '') + m.patch;
+      c.files.set(m.text, f); c.dirty = true;
       continue;
     }
-    if ((m.role === 'user' && m.text) || m.role === 'img') { if (box.$chg) box.append(box.$chg.el); box.$chg = null; } // your next message: that turn's card closed at its end
+    if ((m.role === 'user' && m.text) || m.role === 'img') { if (box.$chg) { drawChg(box.$chg); box.append(box.$chg.el); } box.$chg = null; }
     // Claude's answer begins (its words or its first tool call right after your message): marked as Claude's
-    if ((m.role === 'claude' || m.role === 'tool') && box.lastElementChild?.matches('.hm.user, .hm.img'))
+    if (['claude', 'tool', 'chunk'].includes(m.role) && box.lastElementChild?.matches('.hm.user, .hm.img'))
       box.insertAdjacentHTML('beforeend', gpt?.mac ? `<div class="who"><i class="am">${macMark(gpt.mac)}</i>Claude</div>`
         : gpt?.gem ? `<div class="who"><i class="gm">${AGY_LOGO}</i>Gemini</div>`
         : gpt ? `<div class="who"><i class="gm">${OPENAI}</i>GPT</div>` : `<div class="who">${SPARK}Claude</div>`);
+    if (m.role === 'chunk') {
+      if (!box.$partial) {
+        box.$partial = document.createElement('div'); box.$partial.className = 'hm chunk';
+        box.$partial.append(document.createTextNode('')); box.append(box.$partial);
+      }
+      box.$partial.firstChild.appendData(m.text);
+      continue;
+    }
+    if (m.role === 'claude' && box.$partial) { box.$partial.remove(); box.$partial = null; }
     // a message of yours on the line an earlier one hung on, nothing answering that one: it was stopped and taken back
     // (the record keeps it, Claude doesn't), so it goes (the service leaves such out of what it reads at once)
     const mark = m.u ? ` data-p="${esc(m.p)}" data-u="${esc(m.u)}"` : '';
@@ -4067,10 +4359,11 @@ function addItems(box, items, gpt = false) { // gpt: a GPT one's, its replies he
     if (m.role === 'done') { // the turn over: how long it took, up front on the line that begins the answer
       let e = box.lastElementChild;
       while (e && !e.matches('.who, .hm.user, .hm.img')) e = e.previousElementSibling;
-      const took = `✓ 回复完成 · 用时 ${dur(+m.text)}`;
+      const failed = m.status === 'failed', cls = failed ? ' failed' : m.status === 'interrupted' ? ' stopped' : '';
+      const took = `${failed ? '回复失败' : m.status === 'interrupted' ? '已停止' : '✓ 回复完成'} · 用时 ${dur(+m.text)}`;
       // ponytail: Claude going on by itself (a background task's news) and ending again: the line shows the last time
-      if (e?.matches('.who')) { e.querySelector('.took')?.remove(); e.insertAdjacentHTML('beforeend', `<span class="took">${took}</span>`); }
-      else box.insertAdjacentHTML('beforeend', `<div class="hm done">${took}</div>`); // its start not loaded (or no answer): at the end
+      if (e?.matches('.who')) { e.querySelector('.took')?.remove(); e.insertAdjacentHTML('beforeend', `<span class="took${cls}">${took}</span>`); }
+      else box.insertAdjacentHTML('beforeend', `<div class="hm done${cls}">${took}</div>`); // its start not loaded (or no answer): at the end
       continue;
     }
     if (m.role !== 'tool') {
@@ -4087,27 +4380,36 @@ function addItems(box, items, gpt = false) { // gpt: a GPT one's, its replies he
     while (e?.matches('.hm.claude') && !/\n\s*\n/.test(e.textContent) && e.textContent.length <= 280) { words.unshift(e); e = e.previousElementSibling; }
     let g = e?.matches('details.tools') ? e : null;
     if (!g) { g = document.createElement('details'); g.className = 'tools'; g.innerHTML = '<summary></summary><div></div>'; if (words[0]) words[0].before(g); else box.append(g); }
-    const list = g.lastElementChild, n = {};
+    const list = g.lastElementChild;
     for (const w of words) { w.classList.add('sub'); list.append(w); }
-    list.insertAdjacentHTML('beforeend', `<div class="hm tool" data-k="${KIND[m.text.split(/\s/)[0]] ?? '其他'}">${esc(m.text)}</div>`);
-    const tools = list.querySelectorAll('.hm.tool');
-    for (const t of tools) n[t.dataset.k] = (n[t.dataset.k] ?? 0) + 1;
-    g.firstElementChild.textContent = `过程：${tools.length} 个操作（${Object.entries(n).map(([k, v]) => `${k} ${v}`).join('、')}）`;
+    const row = document.createElement('div'); row.className = 'hm tool'; list.append(row); toolRow(row, m);
   }
-  if (box.$chg) box.append(box.$chg.el);
+  if (box.$chg) { drawChg(box.$chg); box.append(box.$chg.el); }
 }
 // A turn's 改动: 改了 N 个文件 and the lines added (+, green) and taken out (−, red) in all; a row a file, named from where
 // they all are (one alone: its name), the whole path on hover, a click opening it in 预览 (one of this PC's); past 5, the
 // rest folded. No spaces between tags: .hm keeps them (pre-wrap)
 function drawChg(c) {
+  if (!c.dirty) return;
+  c.dirty = false;
+  const opened = new Set([...c.el.querySelectorAll('details[open]')].map((e) => e.dataset.path));
   const fs = [...c.files], n = (a, d) => `<span class="cn">${a ? `<ins>+${a}</ins>` : ''}${d ? `<del>−${d}</del>` : ''}</span>`;
   const parts = fs.map(([p]) => p.split(/[\\/]/)), dir = parts.length < 2 ? parts[0].length - 1
     : parts.reduce((k, s) => { let i = 0; while (i < k && i < s.length - 1 && s[i] === parts[0][i]) i++; return i; }, parts[0].length - 1);
   const row = ([p, f], i) => { const e = esc(p), name = esc(parts[i].slice(dir).join(p.includes('\\') ? '\\' : '/'));
-    return `<div class="cf">${peekable(e) ? `<a class="peek" data-peek="${e}" title="${e}">${name}</a>` : `<span title="${e}">${name}</span>`}${n(f.add, f.del)}</div>`; };
+    const head = `<div class="cf">${peekable(e) ? `<a class="peek" data-peek="${e}" title="${e}">${name}</a>` : `<span title="${e}">${name}</span>`}${n(f.add, f.del)}</div>`;
+    return !f.patch ? head : `<details class="patch" data-path="${e}"${opened.has(p) ? ' open' : ''}><summary>${head}</summary><pre></pre></details>`; };
   const rows = fs.map(row);
   c.el.innerHTML = `<div class="ch">改了 ${fs.length} 个文件${n(fs.reduce((s, [, f]) => s + f.add, 0), fs.reduce((s, [, f]) => s + f.del, 0))}</div>${rows.slice(0, 5).join('')}`
-    + (rows.length > 5 ? `<details><summary>还有 ${rows.length - 5} 个</summary>${rows.slice(5).join('')}</details>` : '');
+    + (rows.length > 5 ? `<details${opened.has(undefined) ? ' open' : ''}><summary>还有 ${rows.length - 5} 个</summary>${rows.slice(5).join('')}</details>` : '');
+  for (const d of c.el.querySelectorAll('.patch')) {
+    const show = () => {
+      if (!d.open || d.lastElementChild.childElementCount) return;
+      d.lastElementChild.innerHTML = c.files.get(d.dataset.path).patch.split('\n').map((l) =>
+        `<span class="${l.startsWith('@@') ? 'hunk' : l[0] === '+' ? 'plus' : l[0] === '-' ? 'minus' : ''}">${esc(l)}</span>`).join('');
+    };
+    d.ontoggle = show; show();
+  }
 }
 // A picture made ready to send: a big one (a phone's photo) to 2000 px on its long side as JPEG, on white (Claude
 // scales larger ones down anyway, and it goes up faster over a phone's network); a small PNG/JPEG/GIF/WebP as it is.

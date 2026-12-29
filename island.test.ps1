@@ -76,7 +76,7 @@ try {
   }
 
   # Render the saved conversation rows and click them without opening a terminal, browser or modal dialog.
-  foreach ($name in 'Esc', 'Ago', 'Chat-AccountName', 'Pick-Account', 'Start-AccountId', 'Add-Chat', 'Chip-Xaml', 'Paint-Chips', 'Pick-Switch', 'Switch-Chat') {
+  foreach ($name in 'Esc', 'Bare', 'Ago', 'Chat-AccountName', 'Pick-Account', 'Start-AccountId', 'Add-Chat', 'Chip-Xaml', 'Paint-Chips', 'Pick-Switch', 'Switch-Chat', 'Open-WebChat', 'New-Alert') {
     $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     . ([scriptblock]::Create($node.Extent.Text.Replace('[void]$d.ShowDialog()', '$d.Tag.ok = $true')))
   }
@@ -118,6 +118,28 @@ try {
   if ($called -ne 'node swap x acct-2') { throw 'swap lost account ID' }
   $s.gem = $true; $cList.Children.Clear(); Add-Chat $s
   if ($cList.Children[0].Content.FindName('Sw')) { throw 'Running agy offers a switch' }
+  function Mark-Read($id) {}
+  function Update-Badge {}
+  function Log-Error($msg) { throw $msg }
+  function Live-Pid($id) { throw 'Web alerts do not require a terminal PID' }
+  function Get-CimInstance { throw 'A web agent has no attach process' }
+  foreach ($kind in 'gpt','gem') {
+    $s = @{ id="web-$kind"; web=$true; agent=$true; pid=55; cwd='C:\test'; title='web'; acct=0; at=1000 }
+    $s[$kind] = $true
+    $cList.Children.Clear(); Add-Chat $s
+    $button = $cList.Children[0]
+    if ($button.ToolTip -match '\u7ec8\u7aef' -or $button.ToolTip -notmatch '\u7f51\u9875') { throw "Wrong tooltip for $kind" }
+    $script:called = $null; Invoke-TestClick $button
+    if ($called -ne "node web open web-$kind") { throw "Web list clicked: $called" }
+    $script:called = $null
+    $alert = New-Alert @{id=$s.id; agent=$true; title='Web'; kind='ask'; msg='Confirm'} (Get-Date)
+    [void]$Alerts.Children.Add($alert)
+    $click = [Windows.Input.MouseButtonEventArgs]::new([Windows.Input.Mouse]::PrimaryDevice, 0, [Windows.Input.MouseButton]::Left)
+    $click.RoutedEvent = [Windows.UIElement]::MouseLeftButtonUpEvent
+    $alert.RaiseEvent($click)
+    if ($called -ne "node web open web-$kind") { throw "Web alert clicked: $called" }
+  }
+  Write-Output 'island opens web agents from both list and notifications ok'
   Write-Output 'island conversation types and account IDs ok'
 } finally { if ($cw) { $cw.Close() }; $win.Close() }
 # A Mac card's mark: the MacBook's in Apple's old six colors (12 stops, hard bands), the others white; both parse as the card has them
