@@ -865,6 +865,12 @@ if (SESSION0) {
   h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?)').run('t1', 'u2', 8, null, 'inProgress', null);
   const { agentSavedThrough, gptForkTurn } = require('./claude-multi');
   assert.throws(() => gptForkTurn(home, 'empty'), /第一轮/);
+  // In Plan mode the entire answer may be a plan, with no agentMessage.
+  h.exec("insert into thread_turns values ('planned','p1',1,3,'completed',500)");
+  h.prepare("insert into thread_items values ('planned','p1',2,'plan',?,1000,null)").run(j({ type: 'plan', text: '# 计划' }));
+  assert.throws(() => gptForkTurn(home, 'planned'), /第一轮/);
+  h.exec("update thread_items set completed_at_ms=1500 where thread_id='planned'");
+  assert.equal(gptForkTurn(home, 'planned'), 'p1');
   assert.equal(gptForkTurn(home, 't1'), 'u1'); // the latest user message and partial reply stay in the original
   assert.equal(agentSavedThrough(home, 't1', 0, 'u1', 1), 8);
   assert.equal(agentSavedThrough(home, 't1', 0, 'u2', 2), 0); // u1 saved, u2 not fully written
@@ -936,6 +942,46 @@ if (SESSION0) {
   assert.equal(gptForkTurn(home, 't1'), 'u2');
   questionItem(23, 'agentMessage', { text: '完成' });
   assert.equal(gptForkTurn(home, 't1'), 'u3');
+  {
+    const id = 'stack', get = () => gptQuestions(home, id).map((q) => q.id);
+    const restart = () => JSON.parse(require('child_process').execFileSync(process.execPath, ['-e',
+      `const { gptQuestions } = require(${j(path.join(__dirname, 'claude-multi.js'))});
+       console.log(JSON.stringify(gptQuestions(${j(home)}, ${j(id)}).map(q => q.id)))`], { encoding: 'utf8' }));
+    const begin = (t, o, status = 'completed') => h.prepare('insert into thread_turns values (?, ?, ?, ?, ?, ?, ?)').run(id, t, o, o + 9, status, 100, o);
+    const push = (t, o, q) => h.prepare('insert into thread_items values (?, ?, ?, ?, ?, ?, ?)').run(
+      id, t, o, q ? 'agentMessage' : 'userMessage', j(q || { content: [{ type: 'text', text: 'A' }] }), o, o);
+    begin('ask', 0); push('ask', 1);
+    push('ask', 2, { ...ask('bad'), questions: [{ title: '' }] });
+    push('ask', 3, ask('one')); push('ask', 4, ask('two')); push('ask', 5, ask('three'));
+    push('ask', 6, ask('two')); // a duplicate event is still one card
+    assert.deepEqual(get(), ['one', 'two', 'three']);
+    push('ask', 7); // turn/steer answers one, leaving two and three
+    assert.deepEqual(get(), ['two', 'three']);
+    dismissQuestion(id, 'two');
+    assert.deepEqual(restart(), ['three']);
+    push('ask', 8, ask('four')); push('ask', 9, ask('five'));
+    begin('reply', 10); push('reply', 11); // a normal turn/start answers three
+    assert.deepEqual(restart(), ['four', 'five']);
+    dismissQuestion(id, 'four');
+    assert.deepEqual(get(), ['five']);
+    begin('stopped', 20, 'interrupted'); push('stopped', 21); push('stopped', 22, ask('cancelled'));
+    assert.deepEqual(restart(), []); // every group handled, no revival from the cancelled answer turn
+    begin('next', 30); push('next', 31); push('next', 32, ask('old')); push('next', 33, ask('waiting'));
+    push('next', 34, ask('queued'));
+    begin('failed', 40, 'failed'); push('failed', 41);
+    assert.deepEqual(get(), ['waiting', 'queued']); // accepted prompt, then a model failure
+    begin('auto', 50); push('auto', 51, { text: '自主继续' });
+    assert.deepEqual(get(), []);
+    push('auto', 52); // steering an autonomous turn must not revive the old queue
+    assert.deepEqual(get(), []);
+    begin('legacy', 60); push('legacy', 61);
+    for (let i = 0; i < 4; i++) push('legacy', 62 + i, ask('legacy' + i));
+    const skips = path.join(TEST_HOME, '.claude-multi', 'web-question-skips.json');
+    fs.writeFileSync(skips, j({ ...JSON.parse(fs.readFileSync(skips, 'utf8')), [id]: 'legacy1' }));
+    assert.deepEqual(get(), ['legacy2', 'legacy3']);
+    dismissQuestion(id, 'legacy2');
+    assert.deepEqual(get(), ['legacy3']);
+  }
   h.prepare('delete from thread_items where rollout_ordinal >= 12').run(); h.prepare('delete from thread_turns where rollout_ordinal = 12').run();
   assert.equal(gistText('好的。\n\n已经改好了 `a.js`，测试都过了。\n\n```js\nx\n```'), '好的。 已经改好了 a.js，测试都过了。');
   h.close();
@@ -1975,7 +2021,7 @@ if (SESSION0) {
   // A manual stop isn't a worker completion. Use the saved title and Gemini's reason on real failures.
   for (const gem of [true, false]) {
     const notes = [], g = { id: 'acct' }, agy = gem ? 'agy' : null, proc = new (require('events').EventEmitter)();
-    let fail = false, closed = false, account = g.id;
+    let fail = false, closed = false, account = g.id, pending;
     const launches = [];
     const ctx = { ptys: 0, process: { env: {} }, path, codex: { file: 'codex', pre: [] }, codexEnv() {}, require: () => ({ spawn: (_, args) => { launches.push(args); return proc; } }),
       terms: new Map(), load: () => ({ geminiOn: account }), saveTerms() {}, unDoze() {}, markWeb() {}, logSession() {}, send() {},
@@ -1983,7 +2029,7 @@ if (SESSION0) {
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
       setTimeout, saveRun() {}, gptUnmark() {},
       dismissQuestion() {},
-      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, preferences: () => ({ model: 'chosen' }), state: () => ({ id: fail ? null : 'id', busy: true }),
+      connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, preferences: () => ({ model: 'chosen' }), state: () => ({ id: fail ? null : 'id', busy: true, ask: pending }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
     };
@@ -2001,7 +2047,40 @@ if (SESSION0) {
     assert.deepEqual(notes.map((n) => n.kind), ['done', 'ask']);
     assert.equal(notes[1].agent, true);
     assert.match(notes[0].msg, /quota exceeded/);
-    if (gem) assert.match(notes[0].msg, /换个 Gemini 账号/);
+    if (gem) {
+      assert.match(notes[0].msg, /换个 Gemini 账号/);
+      done({ continuing: true, status: 'completed' });
+      t.agent.emit({ busy: false, items: [], queue: [], queueError: '2 条排队消息未发送：权限切换失败' });
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['done']);
+      assert.match(notes[2].msg, /2 条排队消息未发送：权限切换失败/);
+      assert.ok(notes[2].failed);
+      assert.match(require('./claude-multi').pushText(notes[2]).body, /排队消息未发送/);
+      t.agent.emit({ busy: true, items: [], queueError: '1 条排队消息未发送：权限切换失败' });
+      assert.equal(notes.length, 3);
+      done({ status: 'completed' });
+      assert.equal(notes.length, 4);
+      assert.match(notes.at(-1).msg, /1 条排队消息未发送/);
+    } else {
+      pending = { key: 'question', async: true };
+      t.agent.emit({ busy: true, ask: pending, items: [] });
+      const finish = (patch) => t.agent.emit({ busy: false, ask: { key: pending.key }, items: [{ role: 'done', status: 'completed', ...patch }] });
+      finish({ continuing: true });
+      finish({ stopped: true });
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['ask']);
+      finish();
+      assert.deepEqual(notes.slice(2).map((n) => n.kind), ['ask', 'done']);
+      assert.match(notes[3].msg, /任务完成/);
+      assert.equal(notes[3].id, 'id');
+      const { notesInto, pushText } = require('./claude-multi');
+      assert.match(pushText(notes[2]).title, /新问题/);
+      const ticket = { id: 12, conv: 'id', ev: [] };
+      assert.deepEqual(notesInto([ticket], notes.slice(2).map((n) => ({ ...n, at: 19 })), () => 'ok'), [12]);
+      assert.deepEqual(ticket.ev.map((e) => e.k), ['stop']);
+      pending = { key: 'restored', async: true };
+      finish({ stopped: true });
+      assert.equal(notes.length, 4);
+      pending = null;
+    }
     const post = vm.runInNewContext(api('agent', 'input'), ctx);
     await assert.rejects(post(null, { op: 'terminal', key: t.key, id: 'id' }), /刷新/);
     const open = vm.runInNewContext(api('open', 'switch'), Object.assign(ctx, {
@@ -2020,7 +2099,7 @@ if (SESSION0) {
       } },
       startGpt: vm.runInNewContext(fn(js, 'startGpt', '  ') + ';startGpt;', ctx)
     }));
-    const fork = (id) => open(null, { gpt: true, fork: { key: t.key, id }, accountId: 'wrong', dir: 'wrong' });
+    const fork = (id, mode) => open(null, { gpt: true, fork: { key: t.key, id, mode, args: ['--ignored'] }, accountId: 'wrong', dir: 'wrong' });
     const origin = { key: t.key, id: 'id' };
     const cmd = (opts) => open(null, { ...opts, chat: true, gem, gpt: !gem, accountId: 'wrong', dir: 'wrong' });
     assert.equal((await cmd({ branch: origin })).id, 'blank');
@@ -2049,11 +2128,16 @@ if (SESSION0) {
       assert.deepEqual(launches.map((args) => args.join(' ')), ['acp', 'acp --dangerously-skip-permissions', 'acp']);
       t.switching = true; assert.throws(() => t.agent.restartGem(true), /切换/); t.switching = false;
     } else {
-      const opened = await fork('id'), copy = ctx.terms.get(opened.key);
+      t.agent.terminalFork = (mode) => {
+        if (mode !== 'ask') throw new Error('权限已变化');
+        return { id: 'id', args: ['fork', 'id', '-a', 'on-request', '-c', 'default_permissions=":read-only"'] };
+      };
+      await assert.rejects(fork('id', 'full'), /权限/);
+      const opened = await fork('id', 'ask'), copy = ctx.terms.get(opened.key);
       assert.equal(opened.terminal, true);
       assert.equal(copy.gpt.fork, 'id');
       assert.equal(copy.gpt.id, null);
-      assert.equal(launches.at(-1).join(' '), 'fork id');
+      assert.equal(launches.at(-1).join(' '), 'fork id -a on-request -c default_permissions=":read-only"');
       assert.equal(t.gpt.id, 'id');
     }
     assert.ok(!closed && !t.gone);
@@ -2448,6 +2532,10 @@ if (SESSION0) {
     terms.set('acp', { kind: 'agent', agent, pid: 5, gem: { id: 's', since: 100 }, accountId: 'g1', cwd: 'work' });
     svc.saveTerms();
     assert.deepEqual(saved.terms, ['east:-808', 5, { gem: 's', pid: 5, owner: 3, accountId: 'g1', cwd: 'work', at: 100, busy: false, wait: true }]);
+    agent.state = () => ({ busy: true, ask: { key: 'q', async: true } });
+    svc.saveTerms();
+    assert.equal(saved.terms[2].busy, true);
+    assert.equal(saved.terms[2].wait, false);
     terms.get('acp').gone = true;
     svc.saveTerms();
     assert.deepEqual(saved.terms, ['east:-808']);
@@ -2592,7 +2680,11 @@ if (SESSION0) {
   sctx.gptLive = () => [native];
   assert.deepEqual(look(), [true, false]);
   assert.equal(gptSessions()[0].title, '问我 · 副本');
-  native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
+    native.agent.state = () => ({ id: 'T2', busy: true, ask: { async: true } });
+    assert.deepEqual(look(), [true, false]);
+    native.agent.state = () => ({ id: 'T2', busy: false, ask: { async: true } });
+    assert.deepEqual(look(), [false, false]);
+    native.agent.state = () => ({ id: 'T2', busy: true, ask: {} });
   assert.deepEqual(look(), [false, true]);
   const agentApi = vm.runInNewContext(api('agent', 'input'), { terms: new Map([['chat', native]]), doing: new Map() });
   const op = { key: 'chat', id: 'T2', op: 'send', text: 'hi' };

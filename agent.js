@@ -165,24 +165,29 @@ const GEM_MODES = new Map([
 const catalogReads = ['model/list', 'permissionProfile/list', 'configRequirements/read', 'collaborationMode/list'];
 const keepSession = new Set([...catalogReads, 'skills/list', 'thread/goal/get', 'mcpServerStatus/list', 'mcpServer/oauth/login',
   'config/mcpServer/reload', 'config/read', 'config/value/write']);
+function validQuestionGroup(qs) {
+  return Array.isArray(qs) && qs.length > 0 && qs.every((q) => typeof q?.title === 'string' && q.title.trim() &&
+    (q.options == null || Array.isArray(q.options) && q.options.every((v) => typeof v === 'string')));
+}
 function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem, resumeQuestions, dismissQuestion, codexHome, runGemMcp }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
+  const trimmedTools = new WeakSet();
+  let queuedSend, closedByUser = false;
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = gem ? null : [], initialCommands, model, ctx;
   let settings, updating = false, onSettings, threadSettings, models = [], modes = [], canPlan = false;
-  let available = [], nextMode, gemFull = false, nativeMode, canResume = false, canFork = false, inherited = '';
+  let available = [], nextMode, savingMode, gemFull = false, nativeMode, canResume = false, canFork = false, inherited = '';
   // Codex may keep working or finish without sleeping after an async question.
-  const followUps = [];
-  let steering;
+  const followUps = [], seenQuestions = new Set(), pendingAnswers = new Map();
+  let steering, lastCarried;
   let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
   const processes = new Map(), acpTools = new Map(), children = new Map();
   let draining;
   const current = () => closed ? null : questions.size ? questions.values().next().value.card ?? null : followUps[0] ?? null;
   function addQuestion(item) {
     const qs = item?.questions;
-    if (!Array.isArray(qs) || !qs.length || !qs.every((q) => typeof q?.title === 'string' && q.title.trim() &&
-      (q.options == null || Array.isArray(q.options) && q.options.every((v) => typeof v === 'string')))) return;
-    if (item.id && followUps.some((a) => a.itemId === item.id)) return;
+    if (!validQuestionGroup(qs) || item.id && seenQuestions.has(item.id)) return;
+    if (item.id) seenQuestions.add(item.id);
     followUps.push({ key: randomUUID(), itemId: item.id, async: true, title: 'GPT 需要你补充信息', questions: qs.map((q) =>
       ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) });
   }
@@ -363,7 +368,8 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (control.variant) return applySetting(available.find((c) => c.field === 'model'), control.variant + value);
     if (field === 'mode' && confirmed !== true) throw new Error('请先确认权限变更');
     if (field === 'mode' && !gem && value !== control.value) {
-      if (goalRead || !goalKnown) throw new Error(goalRead ? '正在读取目标状态，请稍后再修改权限' : '无法确认目标状态，请重新打开对话后再修改权限');
+      // A new thread has no saved goal. Its capability probe must not delay permission changes.
+      if (!goalKnown || resume && goalRead) throw new Error(goalRead ? '正在读取目标状态，请稍后再修改权限' : '无法确认目标状态，请重新打开对话后再修改权限');
       // A goal can start its next turn inside Codex, without calling send() or applyNextMode().
       if (goal?.status === 'active') {
         if (steering || stopping) throw new Error('请等当前操作结束后再修改权限');
@@ -422,6 +428,16 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     return Object.fromEntries(available.filter((c) => !c.variant && ['model', 'thought_level', 'speed', 'plan'].includes(c.field))
       .map((c) => [c.field, c.value]));
   }
+  function terminalFork(mode) {
+    const control = settings?.controls.find((c) => c.field === 'mode');
+    const p = CODEX_MODES.find((m) => m.value === mode)?.params;
+    if (gem || closed || updating || !p || mode !== control?.value || !offered(control, mode))
+      throw new Error('无法确认终端副本的权限，请重新选择权限后再试');
+    // Without explicit overrides codex fork can silently grant the account's full access.
+    const args = ['fork', id, '-a', p.approvalPolicy, '-c', `default_permissions="${p.permissions}"`];
+    if (p.approvalsReviewer) args.push('-c', `approvals_reviewer="${p.approvalsReviewer}"`);
+    return { id, args };
+  }
   async function restoreGem(prefs, value) {
     const full = value === 'full', target = Object.entries({ model: prefs?.model, thought_level: prefs?.thought_level, mode: full ? 'default' : value });
     const current = (field) => field === 'mode' ? nativeMode : available.find((c) => c.field === field)?.value;
@@ -468,8 +484,24 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     nextMode = undefined;
     showSettings();
   }
+  function saveIdleMode() {
+    if (gem || !nextMode) return;
+    // Persist in Codex before this chat can sleep, unless another turn started in the same read.
+    queueMicrotask(() => {
+      if (!nextMode || closed || started || updating || savingMode || children.size || questions.size || goal?.status === 'active') return;
+      savingMode = applyNextMode().finally(() => { savingMode = null; });
+      savingMode.catch((e) => { if (!closed) record({ role: 'note', text: '未能保存下一轮权限，请核对后再发送：' + e.message }); });
+    });
+  }
   let goal = null, goalSeq = 0, goalKnown = !resume, goalRead, compactQueued = false, commandTurn, reviewResult;
-  let pausingForMode = false;
+  let pausingForMode = false, goalsDisabled = false;
+  const noGoals = '当前 Codex 未开启或不支持目标功能';
+  function skipMissingGoals(e) {
+    // Never discard a live goal, including one announced while a read was in flight.
+    if (!e.goalsDisabled || goal) throw e;
+    goalKnown = goalsDisabled = true;
+    if (!closed) emit({ ...state(), items: [], goalsDisabled });
+  }
   async function pauseForMode() {
     const previous = goal;
     pausingForMode = true;
@@ -491,7 +523,9 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const next = g && { ...g, rev: goalSeq };
     if (isDeepStrictEqual(next, goal)) return;
     goal = next;
-    emit({ ...state(), items: [], goal });
+    const restored = goalsDisabled;
+    goalsDisabled = false;
+    emit({ ...state(), items: [], goal, ...(restored && { goalsDisabled }) });
     if (changed && nextMode && goal?.status === 'active' && !updating && !stopping)
       pauseForMode().catch((e) => { if (!closed) record({ role: 'note', text: e.message }); });
   }
@@ -500,11 +534,12 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const prior = goal, seq = goalSeq;
     goalRead = request('thread/goal/get', { threadId: id }, 10000).then((r) => {
       const g = r?.goal;
+      if (g === null && goalKnown && !goal) return; // A fresh probe must not invalidate a concurrent goal/set.
       if (prior === goal && seq === goalSeq) showGoal(g);
       if (!goalKnown) throw new Error('未能确认当前目标，请重新打开对话');
       // A matching notification may have arrived first. A clear or replacement invalidates the read for stop().
       if (goalSeq === seq + 1 && sameGoal(g) && goal.status === g.status) return goal.rev;
-    }).finally(() => { goalRead = null; });
+    }, skipMissingGoals).finally(() => { goalRead = null; });
     return goalRead;
   }
   async function pauseGoal(key) {
@@ -544,12 +579,14 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     emit({ ...state(), items: [], compactQueued });
   }
   async function command({ name, text = '', token: active, cancel, action, rev = 0 }) {
+    if (savingMode) await savingMode;
     if (closed || !id || attaching || gem || !['review', 'compact', 'goal'].includes(name)) throw new Error('当前对话不支持这个指令');
     if (typeof text !== 'string' || text.length > (name === 'goal' ? 4000 : 8192)) throw new Error('指令内容无效或过长');
     text = text.trim();
     if (name === 'goal') {
-      if (action === 'get') { await readGoal(); return { goal }; }
-      if (!goalKnown) await readGoal();
+      if (!goalsDisabled && (action === 'get' || !goalKnown)) await readGoal();
+      if (goalsDisabled) throw new Error(noGoals);
+      if (action === 'get') return { goal };
       if (rev !== (goal?.rev ?? 0)) throw new Error('目标已变化，请重新选择');
       if (action === 'set' && goal) throw new Error('请先清除当前目标');
       if (!(action === 'set' && text || action === 'clear' && goal || action === 'pause' && goal?.status === 'active' ||
@@ -617,8 +654,9 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         const removed = items.splice(0, keep);
         if (part) part.index = Math.max(0, part.index - keep);
         if (gem) {
-          const dropped = new Set(removed);
-          for (const [k, m] of calls) if (dropped.has(m) && m.status !== 'running') calls.set(k, null);
+          // Evict replay rows, not live ACP jobs. Their IDs still guard permission relaunches.
+          for (const m of removed) if (m.role === 'tool') trimmedTools.add(m);
+          for (const [k, m] of calls) if (trimmedTools.has(m) && m.status !== 'running' && m.status !== 'background') calls.set(k, null);
         }
       }
     }
@@ -650,7 +688,10 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (edits?.length) changes.set(key, edits);
     dirty.delete(m);
     if (m.status !== 'running') m.ms ??= Date.now() - m.at;
-    if (prev) { bytes += size(m) - oldSize; publish(m); } else { calls.set(key, m); record(m); }
+    if (prev) {
+      if (!trimmedTools.has(m)) bytes += size(m) - oldSize;
+      publish(m);
+    } else { calls.set(key, m); record(m); }
     if (m.status === 'completed') for (const c of changes.get(key) ?? []) {
       const e = gem ? acpEdit(c) : codexEdit(c, true);
       if (e.text) record({ role: 'edit', ...e });
@@ -659,9 +700,11 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   }
   function begin(automatic) {
     if (automatic) followUps.length = 0; // never steer an unrelated autonomous turn with an old answer
+    lastCarried = followUps.at(-1);
     // Reconnect replays the saved prefix and this live tail once.
     // An unsolicited ACP reply may already be in the transcript with the same prompt count.
-    if (lastTurn && !(gem && automatic) && !calls.size && (clipped || items.length > 500 || bytes > 1 << 20)) try {
+    if (lastTurn && !(gem && automatic) && (clipped || items.length > 500 || bytes > 1 << 20) &&
+        (!calls.size || gem && [...calls.values()].every((m) => trimmedTools.has(m)))) try {
       const end = savedThrough(id, before, lastTurn, sent - saved);
       if (end > before) { before = end; saved = sent; items.length = 0; bytes = 0; clipped = false; }
     } catch {} // a temporarily locked history database must not drop the tail or block a send
@@ -693,15 +736,16 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         m.wait = false; publish(m);
       }
       // agy reports daemon results with the original tool ID, sometimes several turns later.
-      if (!gem || m?.status !== 'background' || !items.includes(m)) calls.delete(key);
+      if (!gem || m?.status !== 'background') calls.delete(key);
     }
     const ms = Date.now() - started;
     lastTurn = status === 'completed' && (gem ? !pushed : turn);
     commandTurn = null;
     pushed = false;
     const stopped = stopping;
-    // A rejected turn/start never began and must leave the previous questions available for retry.
-    if (status !== 'completed' && (turn || stopping || closed)) followUps.length = 0;
+    // Drop only questions from the interrupted turn. Earlier groups wait in order until answered or skipped.
+    if (status !== 'completed') followUps.length = followUps.indexOf(lastCarried) + 1;
+    lastCarried = null;
     processes.clear(); acpTools.clear();
     if (closed) children.clear();
     for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
@@ -712,6 +756,15 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     }
     token = started = turn = null; stopping = false; changes.clear();
     if (error) record({ role: 'note', text: limit(error, 1000) });
+    // Codex can acknowledge a steer, then discard the queued input on interrupt before recording it.
+    if (status !== 'completed' && !closed && pendingAnswers.size) {
+      const retry = [...pendingAnswers.values()].filter((a) => a.card !== followUps[0]);
+      if (retry.length) {
+        record({ role: 'note', text: '本轮提前结束，GPT 未确认收到部分回答。请核对后再答。' });
+        followUps.unshift(...retry.map(({ card }) => ({ ...card, key: randomUUID() })));
+      }
+    }
+    pendingAnswers.clear();
     record({ role: 'done', text: String(ms), status, continuing: compact || status === 'completed' && queue.length > 0,
       ...(stopped && { stopped }), ...(error && { error: limit(error, 1000) }) });
     if (compact) {
@@ -725,16 +778,23 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         });
       });
     }
-    if (queue.length) {
-      // Never run a follow-up after an interrupted/failed prompt.
-      const next = status === 'completed' && queue.shift();
-      if (!next) for (const q of queue.splice(0)) record({ role: 'note', text: '排队消息未发送\n' + q.text });
+    if (queue.length && status !== 'completed') {
+      for (const q of queue.splice(0)) record({ role: 'note', text: '排队消息未发送\n' + q.text });
       emit({ ...state(), items: [], queue });
-      if (next) send(next.text).catch((e) => {
-        for (const q of [next, ...queue.splice(0)]) record({ role: 'note', text: '未发送：' + e.message + '\n' + q.text });
-        emit({ ...state(), items: [], queue });
-      });
-    }
+    } else drainQueue();
+    saveIdleMode();
+  }
+  const queueFailure = (e) => `${queue.length} 条排队消息未发送：${limit(e.message, 160)}`;
+  function drainQueue() {
+    // A daemon can wake agy and finish another turn while the head waits for a permission change.
+    if (queuedSend || started || !queue.length) return;
+    const next = queue[0];
+    queuedSend = send(next.text, null, null, next).catch((e) => {
+      if (queue[0] !== next) return;
+      const queueError = queueFailure(e);
+      for (const q of queue.splice(0)) record({ role: 'note', text: '未发送：' + e.message + '\n' + q.text });
+      emit({ ...state(), items: [], queue, ...(!closedByUser && { queueError }) });
+    }).finally(() => { queuedSend = null; drainQueue(); });
   }
   function ask(rpc, p, method, child, childPatch) {
     const card = { key: randomUUID() };
@@ -902,6 +962,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const key = '$agent:' + threadId;
     tool(key, { status, wait: false });
     calls.delete(key);
+    saveIdleMode();
   }
   function codexEvent(method, p) {
     if (method === 'turn/completed') {
@@ -926,6 +987,12 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (method !== 'item/started' && method !== 'item/completed') return;
     const i = p.item, done = method === 'item/completed';
     if (!i?.type) return;
+    if (done && i.type === 'userMessage' && pendingAnswers.size) {
+      // Older CLIs omit clientId. Match only one outstanding answer with exactly the same text.
+      const key = i.clientId ?? [...pendingAnswers].find(([, a]) => i.content?.some((v) => v.type === 'text' && v.text === a.text))?.[0];
+      pendingAnswers.delete(key);
+      return;
+    }
     if (done && i.type === 'exitedReviewMode' && typeof i.review === 'string') reviewResult = i.review;
     if (i.type === 'agentMessage' || i.type === 'plan') {
       if (!done) return;
@@ -1044,6 +1111,10 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
       try {
         if (gem && error?.code === -32000 && (!error.message || /authentication|login|sign.?in|登录/i.test(error.message)))
           throw new Error('Gemini 需要登录，请在电脑上运行 claude-multi new gemini，重新登录这个 Google 账号');
+        // Older Codex versions deserialize the RPC method as a Rust enum instead of reporting -32601.
+        if (error && req.method.startsWith('thread/goal/') && (error.code === -32601 || error.code === -32600 &&
+            (error.message === 'goals feature is disabled' || error.message?.startsWith('Invalid request: unknown variant `' + req.method + '`, expected '))))
+          throw Object.assign(new Error(noGoals), { goalsDisabled: true });
         if (error) throw Object.assign(new Error(limit(error.message, 500) || '请求失败'), { uncertain: req.method === 'turn/start' && !!turn });
         req.onResult?.(result); req.resolve(result);
       } catch (e) {
@@ -1090,7 +1161,7 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         if (u.size > 0) ctx = Math.round(100 * u.used / u.size);
         cancelledWake = false;
       }
-      if (u.sessionUpdate === 'tool_call_update' && calls.get(u.toolCallId)?.status === 'background') {
+      if ((u.sessionUpdate === 'tool_call_update' || u.sessionUpdate === 'tool_call') && calls.get(u.toolCallId)?.status === 'background') {
         if (!['completed', 'failed'].includes(u.status)) return acpEvent(u, true);
         cancelledWake = false;
       }
@@ -1172,7 +1243,8 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   }
   // A permission change may replace agy, but the conversation, stream and replay tail stay alive.
   let resolveExit, replacing = false, attaching = true;
-  const exited = new Promise((resolve) => { resolveExit = resolve; });
+  // A failed permission relaunch may exit before send() rejects. Publish the unsent messages before 'gone'.
+  const exited = new Promise((resolve) => { resolveExit = () => resolve(queuedSend); });
   function watch(p) {
     let kill;
     const ended = new Promise((resolve) => {
@@ -1214,7 +1286,8 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   }
   function close(byUser = false) {
     if (!closed) {
-      if (byUser === true && started) { stopping = true; finish('interrupted'); }
+      closedByUser = byUser === true;
+      if (closedByUser && started) { stopping = true; finish('interrupted'); }
       failed(new Error('对话进程已退出'));
       terminate().then(resolveExit);
     }
@@ -1236,14 +1309,20 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
   async function init(session = resume) {
     const clientInfo = { name: 'claude_multi', version: '1.0.0' };
     const copying = !!fork && !id; // reopening for a permission change must resume the child
+    function verifyForkMode(s) {
+      const sandbox = s.sandboxPolicy ?? s.sandbox, p = CODEX_MODES[0].params;
+      if (s.approvalPolicy !== p.approvalPolicy || s.approvalsReviewer !== p.approvalsReviewer ||
+          s.activePermissionProfile && s.activePermissionProfile.id !== p.permissions ||
+          sandbox?.type !== 'readOnly' || sandbox.networkAccess || sandbox.writableRoots?.length)
+        throw new Error('无法确认副本的只读权限，已停止打开');
+    }
     // Bind before consuming any live events in the same read as the handshake. Ignore earlier load replay.
     function attached(r) {
       const actual = gem ? r?.sessionId ?? session : r?.thread?.id;
       if (typeof actual !== 'string' || !/^[\w-]{1,128}$/.test(actual) || session && actual !== session) throw new Error('对话编号不匹配');
       if (copying) {
         if (actual === fork.id || !gem && r.thread.forkedFromId !== fork.id) throw new Error('没有取得独立的对话副本');
-        if (!gem && (r.approvalPolicy !== 'on-request' || r.approvalsReviewer !== 'user' || r.sandbox?.type !== 'readOnly' || r.sandbox.networkAccess))
-          throw new Error('无法确认副本的只读权限，已停止打开');
+        if (!gem) verifyForkMode(r);
         fork.claim?.(actual); // reserve the child before another tab can resume it
       }
       if (!id && (session || copying)) before = historyEnd(actual);
@@ -1278,32 +1357,38 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     } else {
       await request('initialize', { clientInfo, capabilities: { experimentalApi: true } });
       write({ method: 'initialized', params: {} });
-      const params = { cwd, ...CODEX_MODES[0].params };
       if (fork) {
         if (!fork.lastTurnId) throw new Error('请等 GPT 完成一次回复后再复制');
         // Codex copies the goal too. Defer it, then clear it only on the verified child before any prompt.
         const prefs = fork.prefs ?? {};
-        await request('thread/fork', { ...params, threadId: fork.id, lastTurnId: fork.lastTurnId, model: prefs.model, threadSource: 'user',
+        await request('thread/fork', { cwd, ...CODEX_MODES[0].params, threadId: fork.id, lastTurnId: fork.lastTurnId, model: prefs.model, threadSource: 'user',
           ...(prefs.thought_level && { config: { model_reasoning_effort: prefs.thought_level } }),
           ...(prefs.speed && { serviceTier: prefs.speed === 'priority' ? 'priority' : null }),
           excludeTurns: true, deferGoalContinuation: true }, 30000, attached);
-        await request('thread/goal/clear', { threadId: id, origin: 'user' });
+        await request('thread/goal/clear', { threadId: id, origin: 'user' }, 30000, (r) => {
+          if (typeof r?.cleared !== 'boolean' || !r.cleared && goal) throw new Error('未能确认副本目标已清除');
+        }).catch(skipMissingGoals);
         if (prefs.plan === 'plan') {
           await loadCatalog();
           await applySetting({ field: 'plan' }, 'plan');
         }
+        // A copied goal can be announced during clear. Recheck it without deleting a replacement.
+        if (goal) await readGoal();
+        if (goal) throw new Error('未能确认副本目标已清除');
+        if (threadSettings) verifyForkMode(threadSettings);
         if (prefs.model && model !== prefs.model || prefs.thought_level && (threadSettings?.effort ?? threadSettings?.reasoningEffort) !== prefs.thought_level ||
             prefs.speed && (threadSettings?.serviceTier ?? 'default') !== prefs.speed)
           throw new Error('GPT 未确认副本的模型、思考深度或速度，已停止打开');
         attaching = false;
-      } else await request(resume ? 'thread/resume' : 'thread/start', { ...params,
+      } else await request(resume ? 'thread/resume' : 'thread/start', { cwd,
         ...(resume && { threadId: resume, excludeTurns: true }) }, 30000, attached);
       if (model && fork?.prefs?.plan !== 'plan') loadCatalog().catch(() => {});
-      if (model && resume) readGoal().catch(() => {});
+      if (model && !fork) readGoal().catch(() => {});
     }
     return id;
   }
-  async function send(text, active, selected) {
+  async function send(text, active, selected, queued) {
+    if (savingMode) await savingMode;
     if (attaching) throw new Error('对话还没连接好');
     if (selected != null) {
       if (gem || !Array.isArray(selected) || selected.length > 16 || selected.some((v) => typeof v !== 'string' || !/^[0-9a-f]{32}$/.test(v)))
@@ -1329,18 +1414,24 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
         if (!turn || steering) throw new Error('正在处理上一条消息，请稍后再试');
         if (nextMode && goal) throw new Error('本轮仍使用原权限，请等本轮结束后再发送');
         const asked = followUps[0];
+        // Only earlier groups survive an interrupted turn. Register before writing in case the item precedes the ACK.
+        const clientUserMessageId = asked && followUps.includes(lastCarried) ? randomUUID() : undefined;
+        if (clientUserMessageId) pendingAnswers.set(clientUserMessageId, { card: asked, text });
+        let recorded = false;
         steering = active;
         try {
-          let recorded = false;
           // The ACK and turn/completed can share one stdout read. Record before consuming the next frame.
-          await request('turn/steer', { threadId: id, expectedTurnId: turn, input: input() }, 30000, () => {
+          await request('turn/steer', { threadId: id, expectedTurnId: turn, clientUserMessageId, input: input() }, 30000, () => {
             if (token !== active) return;
             if (asked && asked === followUps[0]) followUps.shift();
             record({ role: 'user', text });
             recorded = true;
           });
           if (!recorded) throw Object.assign(new Error('本轮已结束，无法确认补充消息是否送达，请核实后再发'), { uncertain: true });
-        } finally { if (steering === active) steering = null; }
+        } finally {
+          if (!recorded) pendingAnswers.delete(clientUserMessageId);
+          if (steering === active) steering = null;
+        }
       }
       return;
     }
@@ -1349,13 +1440,13 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     if (nextMode) {
       if (selected) pickedSkills(text, selected); // reject stale picks before changing permissions
       await applyNextMode();
+      if (queued && (started || queue[0] !== queued)) return;
       if (closed || started || questions.size || updating || nextMode || asked !== followUps[0]) throw new Error('对话状态已变化，请确认后再发');
     }
     const parts = gem ? null : input();
     if (asked) followUps.shift();
     begin(false);
     const key = token;
-    recordPrompt(text);
     try {
       if (gem) {
         const prompt = text.replace(/^ {0,3}>.*$/gm, (line) => line.replace(/([\s\u0085])\/(?=[^/\s\u0085]+(?:[\s\u0085]|$))/g, '$1/\u200b'));
@@ -1366,15 +1457,19 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
           else if (stopReason === 'end_turn') finish('completed');
           else finish('failed', '本轮提前结束：' + stopReason);
         }).catch((e) => { if (token === key) finish('failed', e.message); });
+        if (queued) { queue.shift(); emit({ ...state(), items: [], queue }); }
+        recordPrompt(text);
       } else {
-        await request('turn/start', { threadId: id, input: parts }, 30000, (r) => {
+        recordPrompt(text);
+        // A late receipt for this answer must not acknowledge a later, identically worded steer.
+        await request('turn/start', { threadId: id, input: parts, ...(lastCarried && { clientUserMessageId: randomUUID() }) }, 30000, (r) => {
           if (token !== key) return;
           if (!r?.turn?.id) throw Object.assign(new Error('未收到轮次编号，请核实消息是否送达'), { uncertain: true });
           turn = r.turn.id; publish();
         });
       }
     } catch (e) {
-      if (token === key && !turn) finish('failed', e.message);
+      if (token === key && !turn) finish('failed', queued ? queueFailure(e) : e.message);
       if (asked && !closed && !started && !e.uncertain) { followUps.unshift(asked); publish(); }
       throw e;
     }
@@ -1465,10 +1560,10 @@ function connectAgent(proc, { gem, cwd, resume, fork, emit: sendFrame, historyEn
     const tail = items.slice();
     if (part) tail.splice(part.index, 0, { role: 'chunk', at: part.at, text: part.text.slice(0, part.text.length - buffer.length) });
     if (clipped) tail.unshift({ role: 'note', text: '本轮过程很长，重连时只显示最近的部分' });
-    return { ...state(), before, queue, commands, settings, goal, compactQueued, items: tail, reset: true, ...(clipped && { clipped }) };
+    return { ...state(), before, queue, commands, settings, goal, ...(goalsDisabled && { goalsDisabled }), compactQueued, items: tail, reset: true, ...(clipped && { clipped }) };
   }
   return { ready: init().catch((e) => { close(); throw e; }), exited, close, send, stop, answer, configure, command, state, snapshot,
-    skills, mcp, preferences, get updating() { return updating || !!fork && attaching; }, get canFork() { return canFork; },
+    skills, mcp, preferences, terminalFork, get updating() { return updating || !!fork && attaching; }, get canFork() { return canFork; },
     get hasChildren() { return children.size > 0; },
     get before() { return before; }, get title() { return title; }, get sent() { return sent; }, get line() { return { model, ctx }; } };
 }
@@ -1542,4 +1637,4 @@ async function codexMcp(request, check, threadId, cwd, home, act, name, version)
   return { servers: await list(), note: '已保存到当前 GPT 账号。其他对话可重新连接以应用更改。' };
 }
 
-module.exports = { connectAgent, codexCommand, codexEdit, textEdit, limit, gemSkills };
+module.exports = { connectAgent, codexCommand, codexEdit, textEdit, limit, gemSkills, validQuestionGroup };

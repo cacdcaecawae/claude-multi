@@ -212,7 +212,7 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   assert.deepEqual(control('model').options.map((o) => o.value), ['first', 'second']);
   assert.equal(control('thought_level').value, 'high');
   assert.equal(control('mode').value, 'ask');
-  assert.equal(sent.find((m) => m.method === 'thread/resume').params.permissions, ':read-only');
+  assert.deepEqual(sent.find((m) => m.method === 'thread/resume').params, { cwd: process.cwd(), threadId: id, excludeTurns: true });
   assert.deepEqual(control('mode').options.map((o) => o.value), ['ask', 'auto']);
   const count = sent.length;
   for (const [field, value] of [['model', 'hidden'], ['thought_level', 'medium'], ['mode', 'full'], ['permissions', ':danger-full-access']])
@@ -233,6 +233,7 @@ test('Codex settings follow the active thread, its models and allowed profiles, 
   tell('thread/settings/updated', { threadSettings: auto });
   await change;
   assert.equal(control('mode').value, 'auto');
+  assert.deepEqual(a.terminalFork('auto').args, ['fork', id, '-a', 'on-request', '-c', 'default_permissions=":workspace"', '-c', 'approvals_reviewer="auto_review"']);
   await assert.rejects(a.configure({ field: 'mode', value: 'ask', rev, confirmed: true }), /变化/);
   for (const [field, value, params] of [['thought_level', 'low', { effort: 'low' }], ['model', 'second', { model: 'second', effort: 'medium' }]]) {
     const pending = a.configure({ field, value, rev: settings().rev });
@@ -299,7 +300,25 @@ test('Codex catalog failures and managed approval restrictions never open additi
   await a.send('still usable');
 });
 
-test('Codex Ask is read-only and a change while running waits for a fresh turn, including after a steer', async (t) => {
+test('Codex starts with account permissions and resumes with the saved thread permissions', async (t) => {
+  for (const resume of [null, 'session-1']) {
+    const { a, id, sent, replies } = fixture(t, false, resume);
+    const method = resume ? 'thread/resume' : 'thread/start';
+    replies[method] = { thread: { id }, model: 'chosen', approvalPolicy: 'never', approvalsReviewer: 'auto_review', sandbox: { type: 'dangerFullAccess' } };
+    replies['permissionProfile/list'] = { data: [{ id: ':danger-full-access', allowed: true }] };
+    replies['configRequirements/read'] = { requirements: { allowedApprovalsReviewers: ['auto_review'] } };
+    replies['model/list'] = { data: [] };
+    await a.ready; await sleep(0);
+    assert.deepEqual(sent.find((m) => m.method === method).params, {
+      cwd: process.cwd(), ...(resume && { threadId: id, excludeTurns: true }),
+    });
+    assert.equal(a.snapshot().settings.controls.find((c) => c.field === 'mode').value, 'full');
+    assert.ok(!a.terminalFork('full').args.some((arg) => arg.includes('approvals_reviewer')));
+    assert.ok(!sent.some((m) => m.method === 'thread/settings/update'));
+  }
+});
+
+test('Codex saves a pending mode when idle without changing the active turn or its steers', async (t) => {
   const { a, id, put, tell, sent, replies } = fixture(t);
   const ask = { model: 'm', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
   replies['thread/start'] = { thread: { id }, ...ask };
@@ -307,22 +326,26 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
   replies['permissionProfile/list'] = { data: [':read-only', ':workspace', ':danger-full-access'].map((id) => ({ id, allowed: true })) };
   replies['configRequirements/read'] = { requirements: { allowedApprovalsReviewers: ['user', 'auto_review'] } };
   await a.ready; await sleep(0);
-  const start = sent.find((m) => m.method === 'thread/start').params;
-  assert.deepEqual([start.permissions, start.approvalPolicy, start.approvalsReviewer], [':read-only', 'on-request', 'user']);
   const mode = () => a.snapshot().settings.controls.at(-1);
   assert.deepEqual(mode().options.map((o) => o.value), ['ask', 'auto', 'full']);
+  assert.deepEqual(a.terminalFork('ask'), { id, args: ['fork', id, '-a', 'on-request', '-c', 'default_permissions=":read-only"', '-c', 'approvals_reviewer="user"'] });
+  assert.throws(() => a.terminalFork('full'), /权限/);
   tell('thread/settings/updated', { threadSettings: { ...ask, sandbox: { type: 'workspaceWrite' } } });
   assert.equal(mode().value, undefined);
+  assert.throws(() => a.terminalFork(), /权限/);
   tell('thread/settings/updated', { threadSettings: ask });
   await a.send('first');
   await a.configure({ field: 'mode', value: 'full', rev: a.snapshot().settings.rev, confirmed: true });
   assert.equal(mode().activeValue, 'ask');
+  assert.throws(() => a.terminalFork('ask'), /权限/);
+  assert.deepEqual(a.terminalFork('full').args, ['fork', id, '-a', 'never', '-c', 'default_permissions=":danger-full-access"']);
   await a.send('more', a.state().token);
+  replies['skills/list'] = { data: [{ cwd: process.cwd(), skills: [] }] };
+  await assert.rejects(a.send('$gone', a.state().token, ['a'.repeat(32)]), /技能/);
   assert.equal(sent.some((m) => m.method === 'thread/settings/update'), false);
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
-  replies['skills/list'] = { data: [{ cwd: process.cwd(), skills: [] }] };
-  await assert.rejects(a.send('$gone', null, ['a'.repeat(32)]), /技能/);
-  assert.equal(sent.some((m) => m.method === 'thread/settings/update'), false);
+  await sleep(0);
+  assert.equal(sent.at(-1).method, 'thread/settings/update');
   assert.equal(mode().activeValue, 'ask');
   const fresh = a.send('second');
   assert.deepEqual(sent.at(-1).params, { threadId: id, permissions: ':danger-full-access', approvalPolicy: 'never' });
@@ -333,6 +356,8 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
   assert.equal(sent.at(-1).method, 'turn/start');
   await a.configure({ field: 'mode', value: 'ask', rev: a.snapshot().settings.rev, confirmed: true });
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  await sleep(0);
+  assert.equal(sent.at(-1).params.permissions, ':read-only');
   for (const run of [() => a.send('third'), () => a.command({ name: 'review' }), () => a.command({ name: 'goal', action: 'set', text: 'test' }), () => a.send('retry')]) {
     const blocked = run();
     assert.equal(sent.at(-1).method, 'thread/settings/update');
@@ -341,6 +366,7 @@ test('Codex Ask is read-only and a change while running waits for a fresh turn, 
     assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
   }
   assert.equal(sent.filter((m) => m.method === 'turn/start').length, 2);
+  assert.ok(a.snapshot().items.some((m) => m.role === 'note' && /未能保存下一轮权限/.test(m.text)));
   assert.equal(sent.some((m) => m.method === 'review/start' || m.method === 'thread/goal/set'), false);
 });
 
@@ -360,6 +386,106 @@ async function goalPermissions(t, resume) {
   const readOnly = { model: 'm', approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
   return { ...f, active, paused: { ...active, status: 'paused' }, ask, mode, readOnly };
 }
+
+test('Codex saves the downgrade after the last child finishes even without another prompt', async (t) => {
+  const { a, ask, mode, readOnly, tell, put, sent } = await goalPermissions(t);
+  await a.send('start');
+  tell('item/started', { item: { type: 'subAgentActivity', kind: 'started', agentThreadId: 'worker' } });
+  await ask();
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  await sleep(0);
+  assert.ok(a.hasChildren && !sent.some((m) => m.method === 'thread/settings/update'));
+  tell('thread/closed', { threadId: 'worker' });
+  await sleep(0);
+  assert.equal(sent.at(-1).method, 'thread/settings/update');
+  assert.equal(sent.at(-1).params.permissions, ':read-only');
+  put({ id: sent.at(-1).id, result: {} });
+  tell('thread/settings/updated', { threadSettings: readOnly });
+  await sleep(0);
+  assert.deepEqual([mode().value, mode().activeValue, a.updating], ['ask', undefined, false]);
+  assert.equal(sent.filter((m) => m.method === 'turn/start').length, 1);
+});
+
+test('a fresh Codex thread checks goal support without delaying permission changes', async (t) => {
+  const { a, put, tell, sent, events, ask, mode, readOnly, active } = await goalPermissions(t);
+  const read = sent.find((m) => m.method === 'thread/goal/get');
+  const change = ask();
+  assert.equal(sent.at(-1).method, 'thread/settings/update');
+  tell('thread/settings/updated', { threadSettings: readOnly });
+  put({ id: sent.at(-1).id, result: {} });
+  await change;
+  put({ id: read.id, error: { code: -32600, message: 'goals feature is disabled' } });
+  await sleep(0);
+  assert.equal(mode().value, 'ask');
+  assert.equal(a.snapshot().goalsDisabled, true);
+  assert.equal(events.at(-1).goalsDisabled, true);
+  await assert.rejects(a.command({ name: 'goal', action: 'set', text: 'test' }), /不支持目标/);
+  assert.ok(!sent.some((m) => m.method === 'thread/goal/set'));
+  tell('thread/goal/updated', { goal: active });
+  assert.equal(events.at(-1).goalsDisabled, false);
+  tell('thread/goal/updated', { goal: { ...active, tokensUsed: 100 } });
+  assert.equal(events.at(-1).goalsDisabled, undefined); // no command menu redraw on each usage tick
+});
+
+test('a fresh goal capability check cannot swallow a concurrent first goal', async (t) => {
+  const { a, put, sent, active } = await goalPermissions(t);
+  const read = sent.find((m) => m.method === 'thread/goal/get');
+  const change = a.command({ name: 'goal', action: 'set', text: active.objective });
+  const set = sent.at(-1);
+  assert.equal(set.method, 'thread/goal/set');
+  put({ id: read.id, result: { goal: null } });
+  await sleep(0);
+  put({ id: set.id, result: { goal: active } });
+  await change;
+  assert.equal(a.snapshot().goal.objective, active.objective);
+  assert.equal(a.sent, 1);
+});
+
+test('disabled or unsupported Codex goals do not block permissions after resume', async (t) => {
+  for (const error of [
+    { code: -32600, message: 'goals feature is disabled' },
+    { code: -32601, message: 'Method not found' },
+    { code: -32600, message: 'Invalid request: unknown variant `thread/goal/get`, expected one of `initialize`' },
+  ]) {
+    const { a, sent, put, tell, ask, mode, readOnly } = await goalPermissions(t, 'session-1');
+    put({ id: sent.find((m) => m.method === 'thread/goal/get').id, error });
+    await sleep(0);
+    assert.equal(a.snapshot().goalsDisabled, true);
+    const change = ask();
+    assert.equal(sent.at(-1).method, 'thread/settings/update');
+    tell('thread/settings/updated', { threadSettings: readOnly });
+    put({ id: sent.at(-1).id, result: {} });
+    await change;
+    assert.equal(mode().value, 'ask');
+  }
+});
+
+test('a transient goal read failure or a late unsupported reply cannot bypass the Codex pause guard', async (t) => {
+  for (const error of [
+    { code: -32600, message: 'thread is busy' },
+    { code: -32600, message: 'Invalid request: unknown variant `thread/other`, expected one of `initialize`' },
+    { code: -32603, message: 'goals feature is disabled' },
+    { code: -32601, message: 'Method not found' },
+  ]) {
+    const { a, sent, put, tell, active, ask } = await goalPermissions(t, 'session-1');
+    if (error.code === -32601) tell('thread/goal/updated', { goal: active });
+    put({ id: sent.find((m) => m.method === 'thread/goal/get').id, error });
+    await sleep(0);
+    assert.ok(!a.snapshot().goalsDisabled);
+    if (!a.snapshot().goal) {
+      await assert.rejects(ask(), /无法确认目标/);
+      const retry = a.command({ name: 'goal', action: 'get' });
+      put({ id: sent.at(-1).id, result: { goal: active } });
+      await retry;
+    }
+    const change = ask();
+    assert.equal(sent.at(-1).method, 'thread/goal/set');
+    assert.equal(sent.at(-1).params.status, 'paused');
+    put({ id: sent.at(-1).id, error: { code: -32601, message: 'Method not found' } });
+    await assert.rejects(change, /暂停目标/);
+    assert.ok(!sent.some((m) => m.method === 'thread/settings/update'));
+  }
+});
 
 test('changing permissions pauses an active Codex goal without interrupting its turn, and resume waits for confirmed permissions', async (t) => {
   const { a, id, put, tell, sent, replies, active, paused, ask, mode, readOnly } = await goalPermissions(t);
@@ -438,6 +564,8 @@ test('a Codex continuation racing a permission change stops only the new turn ev
   for (const late of [false, true]) {
     const { a, put, tell, sent, active, paused, ask, mode } = await goalPermissions(t);
     await a.send('work');
+    tell('item/started', { item: { type: 'subAgentActivity', agentThreadId: 'child', agentPath: 'worker', kind: 'started' } });
+    tell('turn/started', { threadId: 'child', turnId: 'child-turn', turn: { id: 'child-turn' } });
     if (!late) tell('thread/goal/updated', { goal: active });
     const change = ask();
     if (late) tell('thread/goal/updated', { goal: active });
@@ -450,11 +578,44 @@ test('a Codex continuation racing a permission change stops only the new turn ev
     tell('turn/completed', { turnId: 'turn-2', turn: { id: 'turn-2', status: 'interrupted' } });
     await sleep(0);
     await change;
+    assert.equal(a.hasChildren, true);
+    assert.deepEqual(sent.filter((m) => m.method === 'turn/interrupt').map((m) => m.params.turnId), ['turn-2']);
     assert.equal(a.state().busy, false);
     assert.equal(a.snapshot().goal.status, 'paused');
     assert.deepEqual([mode().value, mode().activeValue], ['ask', 'full']);
     assert.equal(sent.filter((m) => m.method === 'thread/goal/set').length, 1);
   }
+});
+
+test('a queued permission change cannot run a new prompt after a late goal refuses to pause', async (t) => {
+  const { a, sent, replies, put, tell, ask, active } = await goalPermissions(t);
+  await a.send('work');
+  await ask();
+  tell('thread/goal/updated', { goal: active });
+  assert.equal(sent.at(-1).params.status, 'paused');
+  put({ id: sent.at(-1).id, error: { message: 'cannot pause' } });
+  await sleep(0);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  replies['thread/settings/update'] = {};
+  await assert.rejects(a.send('second'), /请先暂停目标/);
+  assert.ok(!sent.some((m) => m.method === 'thread/settings/update'));
+  assert.equal(sent.filter((m) => m.method === 'turn/start').length, 1);
+});
+
+test('a queued permission removed from Gemini options must be reselected before a new prompt', async (t) => {
+  const { a, id, replies, sent, put, update } = fixture(t, true);
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] };
+  replies['session/new'] = { sessionId: id, configOptions: [mode] };
+  replies['session/set_config_option'] = { configOptions: [mode] };
+  await a.ready; await a.send('first');
+  const first = sent.at(-1).id;
+  await a.configure({ field: 'mode', value: 'accept-edits', confirmed: true, rev: a.snapshot().settings.rev });
+  update('config_option_update', { configOptions: [{ ...mode, options: [{ value: 'default' }] }] });
+  put({ id: first, result: { stopReason: 'end_turn' } });
+  await sleep(0);
+  await assert.rejects(a.send('second'), /当前对话不再支持/);
+  assert.ok(!sent.some((m) => m.method === 'session/set_config_option'));
+  assert.equal(sent.filter((m) => m.method === 'session/prompt').length, 1);
 });
 
 test('inline Codex review uses the root turn for approval, output and interrupt even when its inner turn starts first', async (t) => {
@@ -761,8 +922,52 @@ test('Gemini Full access restarts on the next prompt in both directions, retaini
   assert.equal(a.state().id, id);
 });
 
+test('Gemini Full access only auto-approves a complete action with one unambiguous choice', async (t) => {
+  const { a, id, tell, sent, replies } = fixture(t, true);
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] };
+  replies['session/new'] = replies['session/resume'] = { sessionId: id, configOptions: [mode] };
+  await a.ready;
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  await a.send('check');
+
+  const rawInput = { CommandLine: 'echo ok' };
+  const allow = { kind: 'allow_once', optionId: 'yes', name: 'Yes' };
+  const reject = { kind: 'reject_once', optionId: 'no', name: 'No' };
+  let rpc = 80;
+  function request(fields, options) {
+    const toolCall = { kind: 'execute', toolCallId: 'call-' + ++rpc, title: 'run', rawInput, ...fields };
+    tell('session/request_permission', { toolCall, options }, rpc);
+  }
+  request({}, [allow, reject]);
+  assert.equal(sent.at(-1).id, rpc);
+  assert.equal(sent.at(-1).result.outcome.optionId, 'yes');
+  assert.equal(a.state().ask, null);
+
+  // Keep the command executable so each individual guard is the only reason it needs a human.
+  for (const [reason, fields, options, allowed] of [
+    ['conflicting inputs', { args: { CommandLine: 'echo different' } }, [allow, reject], []],
+    ['ask_question', { name: 'ask_question' }, [allow, reject], ['yes']],
+    ['Question', { rawInput: { ...rawInput, Question: 'Proceed?' } }, [allow, reject], ['yes']],
+    ['Questions', { rawInput: { ...rawInput, Questions: ['Proceed?'] } }, [allow, reject], ['yes']],
+    ['two allow_once choices', {}, [allow, { ...allow, optionId: 'other', name: 'Other' }, reject], ['yes', 'other']],
+  ]) {
+    const before = sent.length;
+    request(fields, options);
+    assert.equal(sent.length, before, reason + ' must not be answered automatically');
+    const card = a.state().ask;
+    assert.ok(card, reason);
+    assert.deepEqual(card.options.filter((o) => o.allow).map((o) => o.value), allowed, reason);
+    if (!allowed.length) assert.throws(() => a.answer(card.key, 'yes'), /选项无效/);
+    const choice = allowed.at(-1) ?? 'no';
+    a.answer(card.key, choice);
+    assert.equal(sent.at(-1).id, rpc);
+    assert.deepEqual(sent.at(-1).result.outcome, { outcome: 'selected', optionId: choice });
+    assert.equal(a.state().ask, null);
+  }
+});
+
 test('a pending Gemini relaunch waits for daemons and returns every blocked follow-up', async (t) => {
-  const { a, id, replies, sent, put, update, launches } = fixture(t, true);
+  const { a, id, replies, sent, put, update, launches, events } = fixture(t, true);
   const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] };
   replies['session/new'] = { sessionId: id, configOptions: [mode] };
   await a.ready; await a.send('start');
@@ -774,6 +979,10 @@ test('a pending Gemini relaunch waits for daemons and returns every blocked foll
   await sleep(0);
   assert.deepEqual(a.snapshot().queue, []);
   assert.deepEqual(a.snapshot().items.filter((m) => m.role === 'note').map((m) => m.text.split('\n').at(-1)), ['follow A', 'follow B']);
+  assert.equal(events.filter((f) => f.queueError).length, 1);
+  assert.match(events.at(-1).queueError, /^2 条排队消息未发送.*后台任务/);
+  assert.doesNotMatch(events.at(-1).queueError, /follow/);
+  assert.deepEqual(events.at(-1).queue, []);
   await assert.rejects(a.send('retry'), /后台任务/);
   assert.deepEqual(launches, [false]);
   update('tool_call_update', { toolCallId: 'dev', status: 'completed' });
@@ -781,6 +990,103 @@ test('a pending Gemini relaunch waits for daemons and returns every blocked foll
   replies['session/resume'] = { configOptions: [{ ...mode, options: [{ value: 'accept-edits' }] }] };
   await assert.rejects(a.send('missing mode'), /权限选项/);
   assert.equal(sent.filter((m) => m.method === 'session/prompt').length, 1);
+});
+
+test('a Gemini wake cannot consume or reorder prompts waiting on a permission change', async (t) => {
+  const mode = { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] };
+  for (const late of [true, false]) {
+    const { a, id, replies, put, update, sent, events } = fixture(t, true);
+    replies['session/new'] = { sessionId: id, configOptions: [mode] };
+    await a.ready; await a.send('first');
+    await a.configure({ field: 'mode', value: 'accept-edits', rev: a.snapshot().settings.rev, confirmed: true });
+    await a.send('A', a.state().token); await a.send('B', a.state().token);
+    const end = () => put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+    end();
+    const change = sent.at(-1);
+    assert.equal(change.method, 'session/set_config_option');
+    update('agent_message_chunk', { content: { type: 'text', text: 'automatic reply' } });
+    update('usage_update', { used: 1, size: 10 });
+    if (late) await sleep(600);
+    assert.deepEqual(a.snapshot().queue.map((q) => q.text), ['A', 'B']);
+    put({ id: change.id, result: { configOptions: [{ ...mode, currentValue: 'accept-edits' }] } });
+    await sleep(late ? 0 : 600);
+    assert.equal(sent.at(-1).params.prompt[0].text, 'A');
+    end(); await sleep(0);
+    assert.equal(sent.at(-1).params.prompt[0].text, 'B');
+    end(); await sleep(0);
+    assert.equal(events.some((f) => f.queueError), false);
+    assert.equal(events.flatMap((f) => f.items).filter((m) => m.role === 'done' && !m.continuing).length, 1);
+  }
+});
+
+test('a broken ACP pipe reports both unsent messages only once', async (t) => {
+  const { a, put, proc, sent, events } = fixture(t, true);
+  await a.ready; await a.send('first');
+  await a.send('A', a.state().token); await a.send('B', a.state().token);
+  proc.stdin.write = () => { throw Error('EPIPE'); };
+  put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+  await sleep(0);
+  const items = a.snapshot().items;
+  assert.deepEqual(items.filter((m) => m.role === 'note' && m.text.includes('\n')).map((m) => m.text.split('\n').at(-1)), ['A', 'B']);
+  assert.deepEqual(items.filter((m) => m.role === 'done' && !m.continuing).map((m) => m.error), ['2 条排队消息未发送：EPIPE']);
+  assert.equal(events.some((f) => f.queueError), false);
+});
+
+test('Gemini reports a failed follow-up before exit, but not after an explicit close', async (t) => {
+  function crashOnInit() {
+    const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    p.stdin.once('data', () => process.nextTick(() => p.emit('exit', 1)));
+    return p;
+  }
+  for (const reason of ['mismatch', 'exit', 'close']) {
+    const byUser = reason === 'close';
+    const { a, id, replies, sent, put, events } = fixture(t, true, null, false, null, null, reason === 'exit' ? { restartGem: crashOnInit } : {});
+    replies['session/new'] = { sessionId: id, configOptions: [{ id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] }] };
+    replies['session/resume'] = byUser ? undefined : { sessionId: 'different' };
+    await a.ready; await a.send('first');
+    await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+    await a.send('second', a.state().token);
+    a.exited.then(() => events.push({ gone: true }));
+    put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+    if (byUser) { await sleep(0); await a.close(true); }
+    await a.exited;
+    assert.ok(events.at(-1).gone);
+    assert.match(events.at(-3).items[0].text, /未发送.*\nsecond$/);
+    assert.deepEqual(events.at(-2).queue, []);
+    if (!byUser) assert.match(events.at(-2).queueError, reason === 'exit' ? /排队消息未发送.*已退出/ : /排队消息未发送.*编号不匹配/);
+    assert.equal(events.filter((f) => f.queueError).length, byUser ? 0 : 1);
+    assert.equal(sent.filter((m) => m.method === 'session/prompt').length, 1);
+  }
+});
+
+test('Gemini keeps live daemon IDs when a long turn trims both running and background rows', async (t) => {
+  const { a, id, replies, sent, put, update, launches, events } = fixture(t, true, null, false, () => 37);
+  const configOptions = [{ id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }] }];
+  replies['session/new'] = { sessionId: id, configOptions };
+  replies['session/resume'] = { configOptions };
+  const start = (toolCallId) => update('tool_call', { toolCallId, kind: 'execute', title: toolCallId, status: 'in_progress', rawInput: { IsDaemon: true } });
+  const end = () => put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
+  await a.ready; await a.send('first'); start('server-A'); end();
+  await a.send('long'); start('server-B');
+  for (let i = 0; i < 1100; i++) update('tool_call', { toolCallId: String(i), kind: 'read', status: 'completed' });
+  end();
+  assert.ok(a.snapshot().clipped && !a.snapshot().items.some((m) => m.text.includes('server-')));
+  await a.send('next'); end();
+  assert.equal(a.before, 37);
+  await a.configure({ field: 'mode', value: 'full', confirmed: true, rev: a.snapshot().settings.rev });
+  for (const [toolCallId, status] of [['server-A', 'completed'], ['server-B', 'failed']]) {
+    update('tool_call_update', { toolCallId, status: 'in_progress' });
+    assert.equal(a.state().busy, false);
+    await assert.rejects(a.send('blocked'), /后台任务/);
+    assert.deepEqual(launches, [false]);
+    const row = events.flatMap((f) => f.items).find((m) => m.text.includes(toolCallId));
+    update('tool_call_update', { toolCallId, status });
+    assert.ok(events.some((f) => f.items.some((m) => m.call === row.call && m.status === status)));
+    await a.stop(a.state().token);
+  }
+  await a.send('now allowed');
+  assert.deepEqual(launches, [false, true]);
+  assert.equal(sent.at(-1).params.prompt[0].text, 'now allowed');
 });
 
 test('a failed Gemini permission relaunch cannot send on a different session or leave close waiting', async (t) => {
@@ -1064,6 +1370,51 @@ test('Web forks load the saved prefix in a new, read-only thread and clear only 
     assert.equal(bad.sent.at(-1).method, 'thread/fork');
   }
   assert.deepEqual(claims, [id]);
+  async function waitingOnClear() {
+    const copy = newCopy({ model: 'm' });
+    delete copy.replies['thread/goal/clear'];
+    await new Promise(setImmediate);
+    assert.equal(copy.sent.at(-1).method, 'thread/goal/clear');
+    return copy;
+  }
+  for (const [reply, fail, live] of [
+    [{ error: { code: -32600, message: 'goals feature is disabled' } }],
+    [{ error: { code: -32601, message: 'Method not found' } }],
+    [{ error: { code: -32600, message: 'cannot clear copied goal' } }, /cannot clear/],
+    [{ result: {} }, /副本目标/],
+    [{ result: { cleared: false } }, /副本目标/, true],
+    [{ error: { code: -32601, message: 'Method not found' } }, /不支持目标/, true],
+  ]) {
+    const copy = await waitingOnClear();
+    if (live) copy.tell('thread/goal/updated', { goal: { threadId: id, status: 'active', objective: 'copied' } });
+    copy.put({ id: copy.sent.at(-1).id, ...reply });
+    if (fail) await assert.rejects(copy.a.ready, fail);
+    else {
+      assert.equal(await copy.a.ready, id);
+      assert.equal(copy.a.snapshot().goalsDisabled, true);
+    }
+  }
+  // A goal update can race the clear acknowledgement. Recheck the child, never clear a replacement.
+  const copied = { threadId: id, status: 'active', objective: 'copied' };
+  for (const remaining of [null, { ...copied, objective: 'replacement' }]) {
+    const copy = await waitingOnClear();
+    copy.tell('thread/goal/updated', { goal: copied });
+    copy.replies['thread/goal/get'] = { goal: remaining };
+    copy.put({ id: copy.sent.at(-1).id, result: { cleared: true } });
+    if (remaining) await assert.rejects(copy.a.ready, /副本目标/);
+    else { await copy.a.ready; assert.equal(copy.a.snapshot().goal, null); }
+    assert.deepEqual(copy.sent.filter((m) => m.method.startsWith('thread/goal/')).map((m) => [m.method, m.params.threadId]),
+      [['thread/goal/clear', id], ['thread/goal/get', id]]);
+  }
+  // The initial read-only response cannot vouch for a later settings notification.
+  for (const change of [null, { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
+    { activePermissionProfile: { id: 'managed' } }, { sandboxPolicy: { type: 'readOnly', networkAccess: true } }]) {
+    const copy = await waitingOnClear();
+    copy.tell('thread/settings/updated', { threadSettings: { model: 'm', ...safe, ...change } });
+    copy.put({ id: copy.sent.at(-1).id, result: { cleared: true } });
+    if (change) await assert.rejects(copy.a.ready, /只读权限/);
+    else assert.equal(await copy.a.ready, id);
+  }
 });
 
 test('Codex streams only the requested thread and turn, final text wins, history stays separate', async (t) => {
@@ -1220,6 +1571,103 @@ test('Rejected answers keep pending questions for retry, closed sessions invalid
   await a.close();
   assert.equal(a.state().ask, null);
   assert.throws(() => a.answer(second.key, null), /失效/);
+});
+
+test('Resumed Codex questions are consumed one group at a time, across steers, skips and answer turns', async (t) => {
+  const group = (id) => ({ id, type: 'agentMessage', delivery: 'async', questions: [{ title: id }, { title: '补充' }] });
+  const skipped = [];
+  const { a, tell, sent } = fixture(t, false, 'session-1', false, null, null, {
+    resumeQuestions: () => ['one', 'two', 'three', 'four'].map(group),
+    dismissQuestion: (id, item) => skipped.push([id, item])
+  });
+  await a.ready;
+  const ask = () => a.state().ask;
+  assert.equal(ask().itemId, 'one');
+  await a.answer(ask().key, ['A', null]);
+  assert.equal(sent.at(-1).method, 'turn/start');
+  assert.equal(ask().itemId, 'two');
+  a.answer(ask().key, null);
+  assert.deepEqual(skipped, [['session-1', 'two']]);
+  assert.equal(ask().itemId, 'three');
+  await a.answer(ask().key, [null, 'B']);
+  assert.equal(sent.at(-1).method, 'turn/steer');
+  assert.equal(ask().itemId, 'four');
+  tell('item/completed', { item: { type: 'userMessage', content: [{ type: 'text', text: '补充\nB' }] } }); // legacy CLI without clientId
+  for (const id of ['one', 'two', 'three', 'cancelled']) tell('item/completed', { item: group(id) });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  assert.equal(a.snapshot().ask.itemId, 'four');
+  await a.send('手动回答最后一组');
+  assert.equal(ask(), null);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.equal(ask(), null);
+});
+
+test('Interrupted Codex steers restore only unrecorded earlier questions, once and in order', async (t) => {
+  const group = (id) => ({ id, type: 'agentMessage', delivery: 'async', questions: [{ title: id }] });
+  const { a, tell, sent, events } = fixture(t, false, 'session-1', false, null, null, {
+    resumeQuestions: () => ['one', 'two', 'three', 'four', 'five'].map(group)
+  });
+  await a.ready;
+  const ask = () => a.state().ask;
+  await a.answer(ask().key, ['same']);
+  const firstMessage = sent.at(-1).params.clientUserMessageId;
+  const second = ask().key;
+  await a.answer(second, ['same']);
+  const firstSteer = sent.at(-1).params.clientUserMessageId;
+  await a.answer(ask().key, ['same']);
+  const secondSteer = sent.at(-1).params.clientUserMessageId;
+  assert.ok(firstMessage && firstSteer && secondSteer);
+  assert.equal(new Set([firstMessage, firstSteer, secondSteer]).size, 3);
+  const receipt = (clientId) => ({ type: 'userMessage', clientId, content: [{ type: 'text', text: 'same' }] });
+  tell('item/completed', { item: receipt(firstMessage) });
+  tell('item/completed', { threadId: 'child', item: receipt(firstSteer) });
+  tell('item/completed', { item: receipt('other') });
+  tell('item/completed', { item: receipt(secondSteer) });
+  await a.answer(ask().key, ['fourth']);
+  tell('item/completed', { item: group('cancelled') });
+  assert.equal(ask().itemId, 'five');
+  await a.stop(a.state().token);
+  const n = sent.length;
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  assert.equal(events.at(-1).items[0].stopped, true);
+  assert.equal(events.at(-1).ask.itemId, 'two');
+  assert.equal(a.snapshot().items.filter((m) => m.role === 'note' && /未确认收到/.test(m.text)).length, 1);
+  assert.throws(() => a.answer(second, ['repeat']), /失效/);
+  for (const id of ['two', 'four', 'five']) {
+    assert.equal(ask().itemId, id);
+    a.answer(ask().key, null);
+  }
+  assert.equal(ask(), null);
+  assert.equal(sent.length, n);
+});
+
+test('Codex clears delivered, rejected and completed steers without reviving old questions', async (t) => {
+  const { a, tell, sent, replies, put } = fixture(t, false, 'session-1', false, null, null, {
+    resumeQuestions: () => ['one', 'two', 'three', 'four'].map((id) => ({ id, questions: [{ title: id }] }))
+  });
+  await a.ready;
+  const reply = () => a.answer(a.state().ask.key, ['reply']);
+  const end = (status) => tell('turn/completed', { turn: { id: 'turn-1', status } });
+  await reply();
+  replies['turn/steer'] = undefined;
+  const rejected = reply();
+  put({ id: sent.at(-1).id, error: { message: 'rejected' } });
+  await assert.rejects(rejected, /rejected/);
+  assert.equal(a.state().ask.itemId, 'two');
+  const accepted = reply(), m = sent.at(-1);
+  tell('item/completed', { item: { type: 'userMessage', clientId: m.params.clientUserMessageId } });
+  put({ id: m.id, result: { turnId: 'turn-1' } });
+  await accepted;
+  end('failed');
+  assert.equal(a.state().ask.itemId, 'three');
+  replies['turn/steer'] = { turnId: 'turn-1' };
+  await reply(); await reply();
+  end('completed');
+  assert.equal(a.state().ask, null);
+  await a.send('next');
+  end('interrupted');
+  assert.equal(a.state().ask, null);
+  assert.ok(!a.snapshot().items.some((m) => /未确认收到/.test(m.text)));
 });
 
 test('Codex discards stale async choices on interruption, manual answers and autonomous turns', async (t) => {
@@ -1732,8 +2180,8 @@ test('progress from a known ACP daemon never starts a turn or queues the next pr
   update('tool_call', { ...tool, status: 'in_progress' });
   put({ id: sent.at(-1).id, result: { stopReason: 'end_turn' } });
   const row = a.snapshot().items.find((m) => m.role === 'tool');
-  for (const fields of [{ toolCallId: tool.toolCallId }, tool]) {
-    update('tool_call_update', { ...fields, status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'GET /' } }] });
+  for (const [event, fields] of [['tool_call_update', { toolCallId: tool.toolCallId }], ['tool_call_update', tool], ['tool_call', tool]]) {
+    update(event, { ...fields, status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'GET /' } }] });
     assert.equal(a.state().busy, false);
     assert.equal(row.output, 'GET /');
     assert.equal(row.status, 'background');

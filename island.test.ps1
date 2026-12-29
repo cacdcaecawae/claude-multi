@@ -123,6 +123,9 @@ try {
   function Log-Error($msg) { throw $msg }
   function Live-Pid($id) { throw 'Web alerts do not require a terminal PID' }
   function Get-CimInstance { throw 'A web agent has no attach process' }
+  $failed = New-Alert @{kind='done'; failed=$true; msg='Unsent'} (Get-Date)
+  $question = New-Alert @{kind='ask'; async=$true; msg='Question'} (Get-Date)
+  if ($failed.Children[0].Child.Text -ne [char]0xE7BA -or $question.Children[0].Child.Text -ne [char]0xE897) { throw 'Wrong notification icon' }
   foreach ($kind in 'gpt','gem') {
     $s = @{ id="web-$kind"; web=$true; agent=$true; pid=55; cwd='C:\test'; title='web'; acct=0; at=1000 }
     $s[$kind] = $true

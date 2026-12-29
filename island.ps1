@@ -852,8 +852,8 @@ function New-Alert($n, [datetime]$t) {
   $seen = Bare $n.title
   $ask = $n.kind -eq 'ask'
   # phone-style: tinted round icon (check = done, lock = wants permission), project as the title
-  $c = if ($ask) { 'FF9F0A' } else { '30D158' }
-  $icon = if ($ask) { '&#xE72E;' } else { '&#xE73E;' } # Segoe MDL2 Lock / CheckMark
+  $c = if ($ask -or $n.failed) { 'FF9F0A' } else { '30D158' }
+  $icon = if ($n.failed) { '&#xE7BA;' } elseif ($n.async) { '&#xE897;' } elseif ($ask) { '&#xE72E;' } else { '&#xE73E;' } # Warning / Help / Lock / CheckMark
   # the conversation's name on top, as on the web page: the folder alone ("ly" for all opened in the home folder) can't tell them apart
   $title = if ($n.title) { $n.title } elseif ($n.project) { $n.project } else { 'Claude' }
   $sub = if ($n.title -and $n.project) { "$($n.project) · $($n.msg)" } else { $n.msg }

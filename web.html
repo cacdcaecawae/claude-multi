@@ -1611,6 +1611,7 @@ function newNotes() {
   const n = fresh.find((x) => b.has(x.id)) ?? fresh[0], more = fresh.length > 1 ? `${fresh.length} 个对话有新回复，` : '';
   if (b.has(n.id)) return toast(`${more}管家${n.kind === 'ask' ? '在等你回答' : '答完了'}，${butler ? '点上面的「← 回到管家」看' : '进入管家看'}`, 6000);
   const title = n.title || state.sessions.find((x) => x.id === n.id)?.title || n.project || '一个对话';
+  if (n.async || n.failed) return toast(`${more}「${title}」${n.msg}`, 6000);
   toast(`${more}「${title}」${n.kind === 'ask' ? '在等你' : '答完了'}，${FINE ? '在右边「对话」里点开看' : '点上面的「操作台」看'}`, 6000);
 }
 function drawSide() {
@@ -1711,7 +1712,7 @@ function renderChats() {
     <button class="ico" data-new title="新对话">${svg(I.plus)}</button><button class="ico" data-refresh title="刷新">${svg(I.refresh)}</button>`;
   if (bell) {
     $('#view').html = kindBar + (notes.length ? sec('notes', `<span>提示<b class="count">${notes.length}</b></span><button class="link" data-readall>全部已读</button>`,
-        notes.map((n) => `<div class="row"${n.id ? ` data-open="${esc(n.id)}" tabindex="0" role="button"` : ''}><i class="dot ${n.kind === 'ask' ? 'ask' : 'done'}">${n.kind === 'ask' ? '!' : '✓'}</i>
+        notes.map((n) => `<div class="row"${n.id ? ` data-open="${esc(n.id)}" tabindex="0" role="button"` : ''}><i class="dot ${n.kind === 'ask' || n.failed ? 'ask' : 'done'}">${n.async ? '?' : n.kind === 'ask' || n.failed ? '!' : '✓'}</i>
           <div class="main"><div class="t">${esc(n.title || n.project || 'Claude')}</div><div class="m">${esc(n.project)} · ${esc(n.msg)}</div></div>
           <span class="when">${ago(n.at)}</span></div>`).join('')) : '')
       + sec('run', `<span>运行中<b class="count">${run.length}</b></span>`, run.length ? run.map(chatRow).join('') : '<div class="empty">没有在运行的对话</div>');
@@ -2009,7 +2010,7 @@ function popOver(btn) {
   if (was) { was.close(); return null; }
   send.insertAdjacentHTML('beforeend', '<div class="bPop"></div>');
   const pop = send.querySelector('.bPop');
-  const off = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) close(); };
+  const off = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) { pop.commit?.(); close(); } };
   const close = () => { pop.remove(); btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', off, true); };
   btn.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', off, true); pop.close = close; btn.classList.add('open');
@@ -3097,7 +3098,7 @@ function makeConv(body, title, opened) {
   line.setAttribute('aria-autocomplete', 'list');
   const hidePicker = () => { slash.hidden = true; line.removeAttribute('aria-activedescendant'); };
   let cmds = null, asking = null, slashQ = '', picked = 0, offered = [], slashNote = '';
-  let skillList, skillFetch, skillNote = '', skillAt = 0, skillsOnly = false, dismissed, pendingCmd = false;
+  let skillList, skillFetch, skillNote = '', skillAt = 0, skillsOnly = false, dismissed, pendingCmd = false, navigated = false;
   function resetSkills() {
     skillFetch = skillList = null;
     skillNote = ''; skillAt = 0;
@@ -3133,7 +3134,7 @@ function makeConv(body, title, opened) {
     if (c.gpt) {
       add('compact', '压缩上下文，保留对话');
       add('review', '审查未提交的更改或指定内容', '要求');
-      add('goal', '设置目标或管理进度', '目标');
+      if (!agent?.goalsDisabled) add('goal', '设置目标或管理进度', '目标');
     }
     if (c.id) {
       add('fork', '复制到最近一次完整回复');
@@ -3177,11 +3178,17 @@ function makeConv(body, title, opened) {
     const commands = m.prefix === '$' || skillsOnly ? [] : rows(agentCommands());
     const skills = rows(skillList ?? []).map((x) => ({ ...x, skill: true }));
     const signature = m.prefix + m.start + ':' + query;
-    if (slashQ !== signature) { picked = 0; slashQ = signature; }
+    if (slashQ !== signature) { picked = 0; navigated = false; slashQ = signature; }
     const groups = [['指令', commands], ['技能', skills]];
     if (skills[0]?.rank < (commands[0]?.rank ?? Infinity)) groups.reverse();
     offered = groups.flatMap(([, list]) => list.slice(0, 80));
-    picked = Math.min(Math.max(0, offered.length - 1), picked);
+    picked = Math.max(0, Math.min(picked, offered.length - 1));
+    // An inline path may match a description. Leave Enter for sending until a name matches or the user picks a row.
+    if (!navigated && m.prefix === '/' && line.value.slice(0, m.start).trim()) {
+      const name = normalize(offered[0]?.name);
+      const tail = line.value.slice(m.caret, m.start + 1 + name.length);
+      picked = query && normalize(m.q + tail) === name ? 0 : -1;
+    }
     let i = 0;
     slash.innerHTML = groups.map(([title, list]) => {
       const skill = title === '技能';
@@ -3198,7 +3205,7 @@ function makeConv(body, title, opened) {
       }).join('') + (note ? `<div class="slashNote">${esc(note)}</div>` : '');
     }).join('');
     slash.hidden = false;
-    if (offered.length) line.setAttribute('aria-activedescendant', slash.id + '-' + picked);
+    if (offered[picked]) line.setAttribute('aria-activedescendant', slash.id + '-' + picked);
     else line.removeAttribute('aria-activedescendant');
     slash.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
@@ -3296,7 +3303,7 @@ function makeConv(body, title, opened) {
   if (c.id) try { line.value = localStorage.getItem(draftKey()) ?? ''; } catch {}
   restoreMarks();
   line.addEventListener('beforeinput', () => { if (marks.length) edit = [line.selectionStart, line.selectionEnd]; });
-  line.addEventListener('input', () => { dismissed = false; goMode(); grow(edit); edit = null; });
+  line.addEventListener('input', () => { dismissed = navigated = false; goMode(); grow(edit); edit = null; });
   let atts = [], sending = false; // the pictures waiting to go, each { url: shown here, up: its upload, to the path }
   const { drawAtts } = attachInput(c, el, $p, line, () => atts, goMode);
   const imagesShown = () => { // the [Image #N] on Claude's screen: one more each time it has attached a pasted picture
@@ -3544,12 +3551,16 @@ function makeConv(body, title, opened) {
     }
     if (!slash.hidden) { // the / list up: its keys
       if (kind === 'agent' && e.key === 'Escape') { e.preventDefault(); dismissed = true; hidePicker(); return; }
-      if (kind === 'agent' && !offered.length && e.key === 'Enter' && !e.shiftKey && !trigger()?.q) { e.preventDefault(); return; }
+      if (kind === 'agent' && !offered.length && e.key === 'Enter' && !e.shiftKey && /^[/$]$/.test(line.value)) { e.preventDefault(); return; }
       if (!offered.length) { if (e.key === 'Escape') { e.preventDefault(); slash.hidden = true; return; } } // a line saying why, nothing to take
-      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); picked = (picked + (e.key === 'ArrowDown' ? 1 : offered.length - 1)) % offered.length; return slashDraw(); }
-      else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault(); navigated = true;
+        picked = (e.key === 'ArrowDown' ? picked + 1 : Math.max(0, picked) + offered.length - 1) % offered.length;
+        return slashDraw();
+      }
+      else if (e.key === 'Tab' || (picked >= 0 && e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault();
-        return slashTake(picked, e.key === 'Enter' && normalize(offered[picked]?.name) === (kind === 'agent' ? normalize(trigger()?.q) : slashQ));
+        return slashTake(Math.max(0, picked), e.key === 'Enter' && normalize(offered[picked]?.name) === (kind === 'agent' ? normalize(trigger()?.q) : slashQ));
       }
       else if (e.key === 'Escape') { e.preventDefault(); slash.hidden = true; return; }
     }
@@ -3872,7 +3883,9 @@ function makeConv(body, title, opened) {
     const control = planControl(), current = key, rev = agent?.settings?.rev;
     if (!control || c.ended || sending || configuring) return false;
     const apply = async () => {
-      if (key !== current || c.closed || c.ended || agent?.settings?.rev !== rev) return false;
+      if (key !== current || c.closed || c.ended || agent?.settings?.rev !== rev) {
+        toast('对话设置已变化，请重新选择'); return false;
+      }
       if (agentBusy() || configuring || sending) return toast('请等对话空闲后再切换规划模式');
       if (control.value !== value && !await changeSetting(control.field, value, rev)) return false;
       if (draft == null) return true;
@@ -3896,11 +3909,11 @@ function makeConv(body, title, opened) {
     pop.classList.add('agentPick');
     pop.tabIndex = -1;
     pop.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); pop.close(); btn.focus(); } };
-    async function apply(target, value) {
+    async function apply(target, value, focus = true) {
       if (key !== current || c.ended || c.closed || agent?.settings?.rev !== rev) return toast('对话设置已变化，请重新选择');
       if (busy()) return toast('请等对话空闲后再修改设置');
       await changeSetting(target, value, rev);
-      $p(`[data-setting="${field}"]`)?.focus({ preventScroll: true });
+      if (focus) $p(`[data-setting="${field}"]`)?.focus({ preventScroll: true });
     }
     function choose(target, option) {
       pop.close(); btn.focus();
@@ -3917,9 +3930,27 @@ function makeConv(body, title, opened) {
         <b></b>${reset ? `<button data-reset title="恢复默认档位" aria-label="恢复默认档位">${svg(I.refresh)}</button>` : '<span></span>'}</header>
         ${control ? `<button class="pick" aria-label="选择模型">${esc(settingName(control))}${svg(I.down)}</button>` : ''}
         ${levels?.length ? effortTrack(levels, effort.value) : `<small>${hint}</small>`}${busy() ? '<small>对话空闲后可修改</small>' : ''}`;
-      if (levels?.length) effortSlide(pop, levels, (v) => choose(effort, effort.options.find((o) => o.value === v)));
       const range = pop.querySelector('input'), pick = pop.querySelector('.pick');
-      if (range) range.disabled = busy() || levels.length < 2;
+      if (range) {
+        range.disabled = busy() || levels.length < 2;
+        // Browsers fire change for each arrow step. Commit once on Enter or leaving the slider.
+        const tip = document.createElement('small');
+        tip.textContent = 'Enter 确认 · Esc 取消'; tip.hidden = true; pop.append(tip);
+        const selected = () => effort.options[range.value];
+        effortSlide(pop, levels, () => { if (tip.hidden) choose(effort, selected()); });
+        range.onkeydown = (e) => {
+          if (/^(Arrow(Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/.test(e.key)) tip.hidden = false;
+          else if (e.key === 'Escape') tip.hidden = true;
+          else if (e.key === 'Enter') { e.preventDefault(); tip.hidden = true; choose(effort, selected()); }
+        };
+        pop.onpointerdown = () => { tip.hidden = true; };
+        pop.commit = () => {
+          if (tip.hidden || !range.isConnected) return;
+          tip.hidden = true;
+          if (selected().value !== effort.value) apply(effort.field, selected().value, false);
+        };
+        range.onblur = pop.commit;
+      }
       if (pick) { pick.disabled = !control.options.length; pick.onclick = list; }
       if (reset) { const b = pop.querySelector('[data-reset]'); b.disabled = busy(); b.onclick = () => choose(effort, reset); }
       if (speed) { const b = pop.querySelector('[data-fast]'); b.disabled = busy(); b.onclick = () => choose(speed, speed.options.find((o) => o.value !== speed.value)); }
@@ -3977,14 +4008,14 @@ function makeConv(body, title, opened) {
     if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
     const wasBusy = agentBusy(), prior = agent;
     agent = { before: agent?.before, commands: agent?.commands, settings: frame.reset ? null : agent?.settings,
-      ...(!frame.reset && { goal: agent?.goal, compactQueued: agent?.compactQueued }), ...st };
+      ...(!frame.reset && { goal: agent?.goal, goalsDisabled: agent?.goalsDisabled, compactQueued: agent?.compactQueued }), ...st };
     if (c.gpt && (frame.reset || prior?.goal?.rev !== agent.goal?.rev || prior?.compactQueued !== agent.compactQueued ||
         agent.goal && !!(prior?.busy || prior?.ask) !== !!(agent.busy || agent.ask))) drawTasks();
     if (frame.settings || frame.reset) drawSettings();
     else if (wasBusy !== agentBusy()) $p('.agentPick')?.close();
     if (frame.skillsChanged || frame.reset) resetSkills();
     if (frame.reset && sideBadge) sideBadge.hidden = sideStart() < 0;
-    if (frame.reset || frame.commands || frame.settings || frame.skillsChanged) slashDraw();
+    if (frame.reset || frame.commands || frame.settings || frame.skillsChanged || 'goalsDisabled' in frame) slashDraw();
     if (frame.queue) {
       const pending = $p('.hQueue');
       pending.innerHTML = frame.queue.map((m) => `<div class="hm user pending"><span class="lab">排队中</span>${userBody(shownText(m.text), filesOf(m.text), true)}</div>`).join('');
@@ -4070,22 +4101,21 @@ function makeConv(body, title, opened) {
     const a = !c.ended && agent?.ask;
     busyNow = !!agent?.busy && !c.ended; menuNow = !!a && !a.async; typeNow = writeNow = false;
     goMode();
-    const st = a ? 'ask' : busyNow ? 'busy' : '';
+    const st = menuNow ? 'ask' : busyNow ? 'busy' : '';
     if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
-    const status = agent?.stopping && busyNow ? 'stopping' : a?.key ?? (busyNow ? agent.commandTurn || 'busy' : '');
-    if (live.$status === status) return; // no redraw of a partially answered question during streaming
-    live.$status = status;
+    const status = agent?.stopping && busyNow ? 'stopping' : menuNow ? a.key : busyNow ? agent.commandTurn || 'busy' : '';
     // Keep the form (including a half-written answer) through streaming, turn completion and intervening approvals.
-    followUpPanel?.remove();
-    if (!a) followUpPanel = null;
     if (a?.async && !agent.stopping) {
-      live.replaceChildren();
-      if (followUpPanel?.dataset.question !== a.key) followUpPanel = newFollowUp(a);
-      $p('.send > .box').before(followUpPanel);
-      return;
+      if (followUpPanel?.dataset.question !== a.key) { followUpPanel?.remove(); followUpPanel = newFollowUp(a); }
+      if (!followUpPanel.parentNode) $p('.send > .box').before(followUpPanel);
+    } else {
+      followUpPanel?.remove();
+      if (!a) followUpPanel = null;
     }
+    if (live.$status === status) return;
+    live.$status = status;
     const cancel = '<button type="button" data-cancel>停止本轮</button>';
-    if (!a || agent.stopping) {
+    if (!menuNow || agent.stopping) {
       const label = status === 'review' ? '正在审查' : status === 'compact' ? '正在压缩上下文' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复';
       live.innerHTML = !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : label + ' ' + cancel}</div>`;
     } else {
@@ -4161,6 +4191,7 @@ function makeConv(body, title, opened) {
     if (switching) switched(); else stopTools(); // another tab may have switched this Claude
     if (kind === 'agent' || was === 'agent') {
       agent = null; cmds = asking = null; slashNote = ''; liveHtml = ''; busyNow = menuNow = false;
+      followUpPanel?.remove(); followUpPanel = null;
       resetSkills(); slash.hidden = true;
       resetHist();
       if (r.terminal && !r.id) { c.id = session.id = null; save(); }
@@ -4224,15 +4255,19 @@ function makeConv(body, title, opened) {
   }
   function forkTerminal() {
     if (!agent || !c.gpt || !c.id || !c.g) return;
-    const current = key;
+    const current = key, mode = agent.settings?.controls.find((o) => o.field === 'mode');
+    if (!mode?.value || !mode.options.some((o) => o.value === mode.value))
+      return toast('无法复制当前权限，请先在网页选择一档可用权限');
     $('#sheetIn').innerHTML = `<div class="stitle">在终端打开副本？</div>
       <p>Codex 会在新标签页里复制已保存的对话。原对话继续运行，之后的消息各自独立。两边使用同一个文件夹。</p>
+      <p>副本从第一轮起使用${mode.activeValue != null ? '你为下一轮选择的' : ''}「<b>${esc(settingName(mode))}</b>」权限。</p>
       <div class="btns"><button class="btn" id="stayChat">取消</button><button class="btn primary" id="toTerminal">打开副本</button></div>`;
     $('#stayChat').onclick = sheetOff;
     $('#toTerminal').onclick = () => {
       sheetOff();
       if (c.closed || c.ended || current !== key || !agent) return;
-      addConv(c.g, makeConv({ fork: { key, id: c.id }, gpt: true, acct: c.acct, open: true, dir: c.dir() }, c.title + ' · 副本'));
+      if (agent.settings?.controls.find((o) => o.field === 'mode')?.value !== mode.value) return toast('权限已变化，请重新确认');
+      addConv(c.g, makeConv({ fork: { key, id: c.id, mode: mode.value }, gpt: true, acct: c.acct, open: true, dir: c.dir() }, c.title + ' · 副本'));
     };
     $('#sheet').classList.add('on');
   }
