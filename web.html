@@ -2097,14 +2097,18 @@ const LOOKS = { auto: '跟随系统', light: '亮色', dark: '暗色' };
 // its button: your avatar (your name's first character), or the gear while there's no name
 const GEAR = $('#gear').innerHTML;
 const CLI = { codex: ['Codex', OPENAI, 'codex update'], agy: ['Gemini · agy', AGY_LOGO, 'agy update'], claude: ['Claude Code', SPARK, 'claude update'] };
-let cliChecking = false;
-function drawCli() {
-  const v = state?.cliUpdates, items = v?.items ?? [], fresh = items.filter((x) => x.status === 'available');
+let cliChecking = false, cliSeen = {}; // cliSeen: the newest version of each you've seen in 设置 on this browser, no longer pointed out
+function drawCliNote() {
+  try { cliSeen = JSON.parse(localStorage.getItem('cm-cli-seen')) ?? cliSeen; } catch {}
+  const fresh = (state?.cliUpdates?.items ?? []).filter((x) => x.status === 'available' && cliSeen[x.id] !== x.latest);
   const note = fresh.length ? `${fresh.length} 个工具可更新` : '';
   $('#sCli').hidden = !note; $('#sCli').textContent = note;
   $('#gear').classList.toggle('hasUpdates', !!note);
   $('#gear').setAttribute('aria-label', note ? '设置，' + note : '设置');
-  const panel = $('#cliTools');
+  return fresh;
+}
+function drawCli() {
+  const v = state?.cliUpdates, items = v?.items ?? [], fresh = drawCliNote(), panel = $('#cliTools');
   if (!panel || !v) return;
   const checking = cliChecking || v.checking, check = panel.querySelector('[data-cli-check]');
   check.disabled = checking; check.textContent = checking ? '检查中…' : '检查更新';
@@ -2119,6 +2123,11 @@ function drawCli() {
       <div class="m">${version ? esc(version) + (newer ? ' ' : ' · ') : ''}${detail}</div></div>
       ${newer ? `<button class="btn" data-cli-copy="${id}" title="${command}" aria-label="复制 ${name} 更新命令">复制命令</button>` : ''}</div>`;
   }).join('');
+  // seen: the list is on the screen, not below the sheet's edge (a closed sheet has no size: never)
+  if (!fresh.length || $('#cliList').getBoundingClientRect().top >= $('#sheetIn').getBoundingClientRect().bottom) return;
+  for (const x of fresh) cliSeen[x.id] = x.latest;
+  try { localStorage.setItem('cm-cli-seen', JSON.stringify(cliSeen)); } catch {}
+  drawCliNote();
 }
 async function checkCli() {
   if (cliChecking || state?.cliUpdates?.checking) return;
@@ -2205,7 +2214,8 @@ function openSettings() {
         .then((j) => { joins = j; joinForm = false; draw(); toast('已提交，批准后账号会出现在「额度」里'); }, (err) => { b.disabled = false; toast(`没提交成：${err.message}`); });
     }
   };
-  draw(); $('#sheet').classList.add('on', 'mid');
+  $('#sheet').classList.add('on', 'mid'); draw(); // on first: drawCli tells whether its list is on the screen
+  $('#sheetIn').onscroll = drawCli;
   if (state?.cliUpdates && !state.cliUpdates.at) checkCli();
 }
 $('#gear').onclick = openSettings;
