@@ -721,6 +721,25 @@ if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) do
   .ask .choices { display: grid; gap: 6px; min-width: 0; }
   .ask .choices input { border: 1px solid var(--border); background: var(--bg); color: var(--fg); padding: 9px; border-radius: 7px; width: 100%; }
   .ask .choices .pick[aria-pressed=true] { background: var(--tint); border-color: var(--accent); }
+  div.followUp { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px; align-items: center; margin-bottom: 8px; padding: 10px 14px;
+    max-height: min(48dvh, 460px); overflow: auto; overscroll-behavior: contain; border-radius: 18px; background: var(--bg); border-color: var(--inputB); box-shadow: 0 2px 10px var(--lift); }
+  .followUp .questionNav, .followUp .questionActions { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--fg2); white-space: nowrap; }
+  .followUp .questionNav, .followUp .pick, .followUp .q { grid-column: 1/-1; min-width: 0; overflow-wrap: anywhere; }
+  .questionNav > span:first-child { margin-right: auto; display: inline-flex; gap: 6px; align-items: center; }
+  .questionNav svg { width: 16px; height: 16px; }
+  .questionNav [data-prev] svg { transform: rotate(90deg); }
+  .questionNav [data-next] svg { transform: rotate(-90deg); }
+  .followUp .choices { display: contents; }
+  .followUp .pick { padding: 7px 5px; border-color: transparent; font-size: 14px; }
+  .followUp .pick .n { border-radius: 5px; }
+  .followUp .choices input { min-width: 0; padding: 8px 4px; border-color: transparent; font-size: 14px; }
+  .followUp .choices input:focus { border-color: var(--inputB); }
+  .followUp .questionActions .btn { border-radius: 18px; padding: 6px 11px; }
+  @media (max-width: 480px) {
+    div.followUp { padding: 8px; }
+    .followUp .choices input { font-size: 16px; }
+    .followUp .ico { width: 30px; height: 32px; }
+  }
   .ask .btns { flex-wrap: wrap; }
   .ask [data-decision] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .busy button { color: var(--fg2); text-decoration: underline; }
@@ -2895,7 +2914,8 @@ function makeConv(body, title) {
   if (!body.id && !body.mac) body.accountId ??= chosenId(body.gpt ? 'gpt' : body.gem ? 'gem' : 'claude', body.acct);
   const c = { id: body.id ?? null, title, acct: body.acct ?? null, gpt: !!body.gpt, gem: !!body.gem, mac: body.mac === true ? 'mac' : body.mac || null, g: null, started: false, ended: false, closed: false, live: '' }; // gpt: a GPT one (Codex); mac: on the Mac mini
   let term = null, fit = null, es = null, key = null, kind = null, mine = null, ptySize = null, q = Promise.resolve(), shown = false;
-  let agent = null, configuring = false;
+  let agent = null, configuring = false, followUpPanel;
+  const agentBusy = () => !!(agent?.busy || agent?.ask && !agent.ask.async);
   const activity = new Map(); // an async hook may arrive before its JSONL entry
   const action = (op, data) => post('/api/agent', { key, id: agent?.id ?? c.id, op, ...data });
   let view = body.fork ? 'term' : !body.id && (c.gpt || c.gem) ? launchView(c.gpt ? 'gpt' : 'gem') : 'hist';
@@ -3436,7 +3456,7 @@ function makeConv(body, title) {
   function confirmMode(target, option, apply) {
     const next = c.gem && (option.value === 'full' || (target.activeValue ?? target.value) === 'full');
     $('#sheetIn').innerHTML = `<div class="stitle">切换到「${esc(option.name)}」？</div>
-      <p>${esc(option.description)} 仅更改当前对话的设置。${next ? '下一轮会在后台重新连接 Gemini，留在本页即可。' : agent.busy || agent.ask ? '下一轮生效。' : ''}</p>
+      <p>${esc(option.description)} 仅更改当前对话的设置。${next ? '下一轮会在后台重新连接 Gemini，留在本页即可。' : agentBusy() ? '下一轮生效。' : ''}</p>
       <div class="btns"><button class="btn" id="keepMode">取消</button><button class="btn primary" id="changeMode">确认切换</button></div>`;
     $('#keepMode').onclick = sheetOff;
     $('#changeMode').onclick = () => { sheetOff(); apply(); };
@@ -3447,7 +3467,7 @@ function makeConv(body, title) {
     if (!control || c.ended || sending || configuring) return false;
     const apply = async () => {
       if (key !== current || c.closed || c.ended || agent?.settings?.rev !== rev) return false;
-      if (agent.busy || agent.ask || configuring || sending) return toast('请等对话空闲后再切换规划模式');
+      if (agentBusy() || configuring || sending) return toast('请等对话空闲后再切换规划模式');
       if (control.value !== value && !await changeSetting(control.field, value, rev)) return false;
       if (draft == null) return true;
       if (current !== key || c.closed || c.ended || draft !== line.value) return false;
@@ -3466,7 +3486,7 @@ function makeConv(body, title) {
     const current = key, { rev, controls } = agent.settings;
     const field = btn.dataset.setting, control = controls.find((o) => o.field === field), pop = popOver(btn);
     if (!pop) return;
-    const busy = () => sending || configuring || field !== 'mode' && (agent?.busy || agent?.ask);
+    const busy = () => sending || configuring || field !== 'mode' && agentBusy();
     pop.classList.add('agentPick');
     pop.tabIndex = -1;
     pop.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); pop.close(); btn.focus(); } };
@@ -3502,7 +3522,7 @@ function makeConv(body, title) {
     }
     function list() {
       const permissions = field === 'mode', search = !permissions && control.options.length > 6;
-      const hint = control.activeValue != null ? `下一轮生效，当前为${esc(control.activeName)}` : agent.busy || agent.ask ? '下一轮生效' : '';
+      const hint = control.activeValue != null ? `下一轮生效，当前为${esc(control.activeName)}` : agentBusy() ? '下一轮生效' : '';
       pop.innerHTML = (permissions ? `<div class="h">对话权限${hint ? `<small>${hint}</small>` : ''}</div>`
         : `<header>${effort ? `<button data-depth aria-label="返回思考深度">${svg(I.back)}</button>` : '<span></span>'}<strong>选择模型</strong><span></span></header>
           ${busy() ? '<small>对话空闲后可修改</small>' : ''}${search ? '<input type="text" aria-label="搜索模型" placeholder="搜索模型"><small hidden>没有匹配的模型</small>' : ''}`) +
@@ -3549,10 +3569,10 @@ function makeConv(body, title) {
     if (!$p('.hNew')) return;
     const { items, ...st } = frame;
     if (st.ask?.key && st.ask.key === agent?.ask?.key) st.ask = agent.ask;
-    const wasBusy = !!(agent?.busy || agent?.ask);
+    const wasBusy = agentBusy();
     agent = { before: agent?.before, commands: agent?.commands, settings: frame.reset ? null : agent?.settings, ...st };
     if (frame.settings || frame.reset) drawSettings();
-    else if (wasBusy !== !!(agent.busy || agent.ask)) $p('.agentPick')?.close();
+    else if (wasBusy !== agentBusy()) $p('.agentPick')?.close();
     if (frame.commands) slashDraw();
     if (frame.queue) {
       const pending = $p('.hQueue');
@@ -3565,41 +3585,106 @@ function makeConv(body, title) {
     if (atEnd) hist.scrollTop = hist.scrollHeight;
     else if (!frame.reset && !frame.settings) { unseen = true; endBtn(); }
   }
+  const questionFields = (a) => a.questions?.map((q) => `<div class="choices">${askHead({ ask: q.text })}
+    ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
+    ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="${a.async ? '或自行撰写回复' : '填写回答'}" maxlength="8192">` : ''}</div>`).join('') ?? '';
+  function bindQuestions(form, a, changed) {
+    return [...form.querySelectorAll('.choices')].map((field, i) => {
+      const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
+      function select(b) {
+        for (const o of choices) o.setAttribute('aria-pressed', String(o === b));
+        if (b && input) input.value = '';
+        changed?.();
+      }
+      if (input) input.oninput = () => select();
+      for (const b of choices) b.onclick = () => select(b);
+      return { field, value() {
+        const pick = field.querySelector('[aria-pressed=true]');
+        return pick ? a.questions[i].options[+pick.dataset.choice].label : input?.value.trim() ? input.value : null;
+      } };
+    });
+  }
+  async function submitAnswer(form, a, value) {
+    if (agent?.ask?.key !== a.key || c.closed || c.ended) return;
+    const buttons = form.querySelectorAll('button:enabled, input:enabled');
+    buttons.forEach((b) => b.disabled = true);
+    try { await action('answer', { question: a.key, value }); }
+    catch (e) { buttons.forEach((b) => b.disabled = false); toast(e.message); }
+  }
+  function newFollowUp(a) {
+    const panel = document.createElement('div'), count = a.questions.length;
+    panel.className = 'ask followUp'; panel.dataset.question = a.key;
+    panel.setAttribute('role', 'group'); panel.setAttribute('aria-label', a.title);
+    panel.innerHTML = `<div class="questionNav"><span>${svg('<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1-2 2.8m0 3h.01"/>')}问题</span>
+      ${count > 1 ? `<button class="ico" data-prev aria-label="上一题">${svg(I.down)}</button><span aria-live="polite"></span><button class="ico" data-next aria-label="下一题">${svg(I.down)}</button>` : ''}
+      <button class="ico" data-dismiss aria-label="关闭问题" title="关闭，不发送回答">${svg(I.close)}</button></div>
+      ${questionFields(a)}<div class="questionActions"><button class="btn" data-skip>跳过</button><button class="btn primary" data-submit></button></div>`;
+    const find = (s) => panel.querySelector(s), submit = find('[data-submit]'), skip = find('[data-skip]');
+    const pages = bindQuestions(panel, a, draw);
+    let index = 0;
+    function draw() {
+      pages.forEach(({ field }, i) => field.hidden = i !== index);
+      if (count > 1) {
+        find('[aria-live]').textContent = `第 ${index + 1} 题，共 ${count} 题`;
+        find('[data-prev]').disabled = !index;
+        find('[data-next]').disabled = index === count - 1;
+      }
+      const last = index === count - 1, prior = pages.slice(0, index).some((p) => p.value());
+      submit.textContent = last ? '提交回答' : '下一步';
+      submit.disabled = !(pages[index].value() || last && prior);
+      skip.hidden = last && prior;
+    }
+    function move(to) {
+      index = to; draw(); panel.scrollTop = 0;
+    }
+    if (count > 1) {
+      find('[data-prev]').onclick = () => move(index - 1);
+      find('[data-next]').onclick = () => move(index + 1);
+    }
+    const dismiss = () => submitAnswer(panel, a, null);
+    find('[data-dismiss]').onclick = dismiss;
+    skip.onclick = () => {
+      if (index === count - 1) return dismiss();
+      const input = pages[index].field.querySelector('input');
+      input.value = ''; input.oninput(); move(index + 1);
+    };
+    submit.onclick = () => index < count - 1 ? move(index + 1) : submitAnswer(panel, a, pages.map((p) => p.value()));
+    panel.onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.isComposing && e.target.tagName === 'INPUT') { e.preventDefault(); submit.click(); }
+    };
+    draw();
+    return panel;
+  }
   function showAgent(live) {
     const a = !c.ended && agent?.ask;
-    busyNow = !!agent?.busy && !c.ended; menuNow = !!a; typeNow = writeNow = false;
+    busyNow = !!agent?.busy && !c.ended; menuNow = !!a && !a.async; typeNow = writeNow = false;
     goMode();
-    const st = menuNow ? 'ask' : busyNow ? 'busy' : '';
+    const st = a ? 'ask' : busyNow ? 'busy' : '';
     if (c.live !== st) { c.live = st; if (c.g) drawTabs(c.g); }
     const status = agent?.stopping && busyNow ? 'stopping' : a?.key ?? (busyNow ? 'busy' : '');
     if (live.$status === status) return; // no redraw of a partially answered question during streaming
     live.$status = status;
+    // Keep the form (including a half-written answer) through streaming, turn completion and intervening approvals.
+    followUpPanel?.remove();
+    if (!a) followUpPanel = null;
+    if (a?.async && !agent.stopping) {
+      live.replaceChildren();
+      if (followUpPanel?.dataset.question !== a.key) followUpPanel = newFollowUp(a);
+      $p('.send > .box').before(followUpPanel);
+      return;
+    }
     const cancel = '<button type="button" data-cancel>停止本轮</button>';
     if (!a || agent.stopping) {
       live.innerHTML = !busyNow ? '' : `<div class="busy" role="status"><i></i>${agent.stopping ? '正在停止…' : (c.gem ? 'Gemini' : 'GPT') + ' 正在回复 ' + cancel}</div>`;
     } else {
-      const questions = a.questions?.map((q, i) => `<div class="choices">${askHead({ ask: q.text })}
-        ${askOpts({ opts: (q.options ?? []).map((o, n) => ({ n: n + 1, label: o.label, desc: o.description })) }, (o) => `data-choice="${o.n - 1}" aria-pressed="false"`)}
-        ${!q.options?.length || q.other ? `<input type="${q.secret ? 'password' : 'text'}" aria-label="${esc(q.text)}" autocomplete="off" placeholder="填写回答" maxlength="8192">` : ''}</div>`).join('');
-      live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questions ?? ''}
+      live.innerHTML = `<div class="ask">${askHead({ ask: a.title })}${a.detail ? `<pre>${esc(a.detail)}</pre>` : ''}${questionFields(a)}
         <div class="btns">${a.options ? a.options.map((o, i) => `<button class="btn${o.allow && i === 0 ? ' primary' : ''}" data-decision="${i}">${esc(o.label)}</button>`).join('')
           : '<button class="btn primary" data-submit>提交回答</button>'}</div>${a.options ? '' : `<div class="row2">${cancel}</div>`}</div>`;
-      for (const field of live.querySelectorAll('.choices')) {
-        const input = field.querySelector('input'), choices = field.querySelectorAll('[data-choice]');
-        const select = (b) => { for (const o of choices) o.setAttribute('aria-pressed', String(o === b)); };
-        if (input) input.oninput = () => select();
-        for (const b of choices) b.onclick = () => { select(b); if (input) input.value = ''; };
-      }
-      const buttons = live.querySelectorAll('[data-decision], [data-submit]');
-      for (const b of buttons) b.onclick = async () => {
-        const value = a.options ? a.options[+b.dataset.decision].value : [...live.querySelectorAll('.choices')].map((field, i) => {
-          const pick = field.querySelector('[aria-pressed=true]');
-          return pick ? a.questions[i].options[+pick.dataset.choice].label : field.querySelector('input')?.value ?? '';
-        });
-        if (Array.isArray(value) && !value.every((v) => v.trim())) return toast('请完整回答问题');
-        buttons.forEach((b) => b.disabled = true);
-        try { await action('answer', { question: a.key, value }); }
-        catch (e) { buttons.forEach((b) => b.disabled = false); toast(e.message); }
+      const fields = bindQuestions(live, a);
+      for (const b of live.querySelectorAll('[data-decision], [data-submit]')) b.onclick = () => {
+        const value = a.options ? a.options[+b.dataset.decision].value : fields.map((p) => p.value());
+        if (Array.isArray(value) && !value.every(Boolean)) return toast('请完整回答问题');
+        submitAnswer(live, a, value);
       };
     }
     const btn = live.querySelector('[data-cancel]');

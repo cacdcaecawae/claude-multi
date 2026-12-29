@@ -886,7 +886,7 @@ if (SESSION0) {
   item(11, 'plan', { text: '先补测试' }, 2300);
   assert.deepEqual(roles(gptHistory(home, 't1', { from: 11 })), ['claude:先补测试']);
   // what the 管家 and the phones read of it: your last words (who set its turn going), its last reply, its turn's state
-  const { gptLast, gptTurn, gistText } = require('./claude-multi');
+  const { gptLast, gptTurn, gptQuestions, dismissQuestion, gistText } = require('./claude-multi');
   h.exec('alter table thread_turns add column started_at integer'); // when each began, in seconds (Codex's column)
   assert.deepEqual([gptLast(home, 't1', 'userMessage'), gptLast(home, 't1', 'agentMessage'), gptTurn(home, 't1')?.status, gptTurn(home, 'none')], ['再加个测试', '写好了', 'completed', null]);
   // a question of its own, and it sleeping till you answer (its record's last call): ask, its id. At work after it, or
@@ -903,6 +903,24 @@ if (SESSION0) {
   assert.equal(after(call('sleep')), null);
   h.prepare("update thread_turns set status = 'completed' where rollout_ordinal = 12").run(); item(15, 'agentMessage', { id: 'call_q2', questions: [{ title: '?' }] }, 3003);
   assert.equal(after(call('sleep')), null); // its turn over
+  const questionIds = () => gptQuestions(home, 't1').map((q) => q.id);
+  // item() uses u2 for all later rows. A question from any other turn must not be restored.
+  assert.deepEqual(questionIds(), []);
+  const questionItem = (n, type, data) => h.prepare('insert into thread_items values (?, ?, ?, ?, ?, ?, ?)').run('t1', 'u3', n, type, j(data), 4000, 4001);
+  const ask = (id) => ({ id, delivery: 'async', questions: [{ title: '选哪个？', options: ['A', 'B', 'C'] }] });
+  questionItem(16, 'agentMessage', ask('answered'));
+  questionItem(17, 'userMessage', { content: [{ type: 'text', text: 'A' }] });
+  questionItem(18, 'agentMessage', ask('first'));
+  questionItem(19, 'agentMessage', ask('second'));
+  questionItem(20, 'agentMessage', { text: '已发出选项。' });
+  assert.deepEqual(questionIds(), ['first', 'second']);
+  h.prepare("update thread_turns set status = 'interrupted' where turn_id='u3'").run();
+  assert.deepEqual(questionIds(), []);
+  h.prepare("update thread_turns set status = 'completed' where turn_id='u3'").run();
+  dismissQuestion('t1', 'first');
+  assert.deepEqual(questionIds(), ['second']);
+  dismissQuestion('t1', 'second');
+  assert.deepEqual(questionIds(), []);
   h.prepare('delete from thread_items where rollout_ordinal >= 12').run(); h.prepare('delete from thread_turns where rollout_ordinal = 12').run();
   assert.equal(gistText('好的。\n\n已经改好了 `a.js`，测试都过了。\n\n```js\nx\n```'), '好的。 已经改好了 a.js，测试都过了。');
   h.close();
@@ -1899,6 +1917,7 @@ if (SESSION0) {
       gemQuotaRead: null, refreshGemQuota: async () => {}, dropNote: (n) => notes.push(n), gptSessions: () => [{ id: 'id', title: 'GPT 对话' }],
       listGemini: () => [{ id: 'id', title: 'Gemini 对话' }],
       setTimeout, saveRun() {}, gptUnmark() {},
+      dismissQuestion() {},
       connectAgent: (_, { emit, restartGem }) => ({ title: 'first prompt', emit, restartGem, state: () => ({ id: fail ? null : 'id', busy: true }),
         exited: new Promise((resolve) => proc.once('exit', resolve)),
         ready: fail ? Promise.reject(Error('unsupported')) : Promise.resolve('id'), close: async () => { closed = true; } })
@@ -2329,6 +2348,9 @@ if (SESSION0) {
   await assert.rejects(agentApi(null, { ...op, id: 'wrong' }), /已变化/);
   await assert.rejects(agentApi(null, { ...op, op: 'answer', by: 'butler' }), /用户正在操作/);
   await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /用户正在操作/);
+  native.typed = 0;
+  await assert.rejects(agentApi(null, { ...op, by: 'butler' }), /等你回答/);
+  await assert.rejects(agentApi(null, { ...op, give: { id: 1 } }), /等你回答/);
   native.agent.state = () => ({ id: 'T2' });
   native.agent.send = (text) => { native.text = text; };
   await agentApi(null, op);

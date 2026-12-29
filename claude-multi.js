@@ -1477,6 +1477,32 @@ function gptLast(home, id, kind) {
     } finally { d.close(); }
   } catch { return ''; }
 }
+// A normal user message answers an async question. Dismissing it has no Codex event, so remember only its id.
+const GPT_SKIPS = path.join(ROOT, 'web-question-skips.json');
+function dismissQuestion(id, itemId) {
+  writeWhole(GPT_SKIPS, JSON.stringify({ ...readJson(GPT_SKIPS), [id]: itemId }));
+}
+function gptQuestions(home, id) {
+  try {
+    const d = codexDb(home, 'thread_history_1.sqlite');
+    try {
+      const last = d.prepare('select turn_id, status from thread_turns where thread_id = ? order by rollout_ordinal desc limit 1').get(id);
+      if (last?.status !== 'completed') return [];
+      const rows = d.prepare(`select case when item_type = 'agentMessage' then item_json end q from thread_items
+        where thread_id = ? and turn_id = ? and (item_type = 'userMessage' or
+        (item_type = 'agentMessage' and json_extract(item_json, '$.delivery') = 'async' and json_array_length(item_json, '$.questions') > 0))
+        order by rollout_ordinal desc`).all(id, last.turn_id);
+      const skip = readJson(GPT_SKIPS)?.[id], items = [];
+      for (const row of rows) {
+        if (!row.q) break;
+        const item = JSON.parse(row.q);
+        if (skip && item.id === skip) break;
+        items.push(item);
+      }
+      return items.reverse();
+    } finally { d.close(); }
+  } catch { return []; } // unavailable history must not block resuming the thread
+}
 // its last turn ({status, started: when, in ms, ask}), or null. ask: the turn going, but only waiting on you: a question of
 // its own (request_user_input_async, in its record as an answer with questions) no message of yours has come after, and it
 // sleeping till one does (its clock's sleep). Asked, it may go on working meanwhile (busy then): it then sleeps when it has
@@ -4910,6 +4936,7 @@ async function web() {
       t.ask = ask;
     };
     t.agent = connectAgent(proc, { gem, cwd, resume, emit,
+      resumeQuestions: (id) => gptQuestions(g.home, id), dismissQuestion,
       restartGem: (full) => {
         if (!gem || t.switching || t.gone || t.discarded || load().geminiOn !== g.id) throw new Error('对话已切换或结束');
         t.proc = launch(full);
@@ -4932,6 +4959,7 @@ async function web() {
     t.ready = t.agent.ready.then((id) => {
       if (t.gone || t.switching || gem && load().geminiOn !== g.id) throw new Error('对话已切换或结束，请重新打开');
       info.id = id;
+      t.ask = t.agent.state().ask?.key; // an already visible question is not a new notification on resume
       if (!gem) { t.marked = t.pid; markWeb(t); }
       invalidate(); saveTerms(); unDoze(resume);
       logSession(g.id, cwd, gem ? 'acp' : 'app-server');
@@ -5882,6 +5910,7 @@ async function web() {
         if (b.op !== 'send' || Date.now() - (t.typed ?? 0) < 120000) throw new Error('用户正在操作，请稍后再发');
       } else t.typed = Date.now();
       if (b.op === 'send') {
+        if ((b.by === 'butler' || b.give) && a.state().ask) throw new Error('对话里有问题等你回答，暂时不能派发任务');
         if (a.state().busy && (!b.token || b.by === 'butler' || b.give)) throw new Error('上条消息还在处理中，等完成后再发送');
         const reserved = b.give && editTickets((all) => ticketOp(all, { ...b.give, op: 'reserve', conv: b.id }));
         t.at = Date.now();
@@ -6763,7 +6792,7 @@ async function setup() {
   if (!process.env.SSH_CONNECTION) openBrowser(link);
 }
 
-module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, agentSavedThrough, gemOn, agyCred, gemSettings, newGemini };
+module.exports = { readTickets, readProjects, webKey, CODEX_END, codexAsk, gemKeys, oaiDelete, priorOwners, stillStarting, startingOwners, keepOwners, writeWhole, macSysOf, dozable, shellsIn, claudeCmd, gemAgyConvs, gemEnded, gemSum, gemTrust, agySlash, saveGemQuota, gemUsage, gemRename, gemDelete, sameStart, withHooks, usageState, joinApply, checkJoins, pointJoins, readJoins, fetchUsage, quotaSource, webPid, peekHead, peekPdf, slashKeep, macSlashCmd, slashParse, macSlash, shellCmd, frontOf, FRONT_PS, asksPermission, projectOp, dirsIn, isDir, macList, MAC_USAGE, fileServed, macUsageNow, procStarts, tokensBeside, keepOut, replayPty, recycle, copyTo, claudeShare, lastTyped, listSessions, MAC_WATCH, macName, macCmd, macRules, dpapiRead, oaiInput, oaiText, oaiItems, oaiSend, oaiPoll, oaiStop, oaiRead, jsonBody, codexBlocked, codexKeys, listGpt, gptHistory, gptUsage, gptTrust, gptLast, gptTurn, gptQuestions, dismissQuestion, gistText, hold, inLive, keepDefaults, butlerCost, blogSent, unwrapPaste, parseUntil, ticketOp, stageOf, tellSplit, tellAgain, readSeen, allNotes, notesUnseen, notesInto, turnBy, butlerNotice, waitsNow, pickOn, bark, barkMsg, gist, pushText, pushBody, pushAuth, pushPublic, pickOpen, keyMatch, keyCookie, shareTrust, childEnv, helpersBusy, statusline, saveLine, readLine, lastReq, tokenStats, tokenRoots, unlinkAll, unreadNotes, history, recordImage, saveUpload, sdkParts, lead, keepLast, shareMemory, shareMcp, nextRenewal, untilFree, takeSwitch, editOf, codexEdit, queueNow, updateCheck, upgrade, listGemini, gemHistory, agentSavedThrough, gemOn, agyCred, gemSettings, newGemini };
 if (require.main === module) {
   fs.mkdirSync(ROOT, { recursive: true });
   const [cmd] = process.argv.slice(2);

@@ -107,18 +107,27 @@ const GEM_MODES = new Map([
   ['full', ['完全访问', '允许 Gemini 自动改文件和执行命令，不再逐次询问。']],
 ]);
 const catalogReads = ['model/list', 'permissionProfile/list', 'configRequirements/read', 'collaborationMode/list'];
-function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem }) {
+function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, savedThrough, wakeStatus, restartGem, resumeQuestions, dismissQuestion }) {
   const pending = new Map(), questions = new Map(), calls = new Map(), changes = new Map(), dirty = new Set(), items = [], queue = [];
   let seq = 0, id, turn, started, token, stopping = false, closed = false, before = 0, bytes = 0, clipped = false;
   let part, buffer = '', timer, output = '', title = '', sent = 0, commands = [], initialCommands, model, ctx;
   let settings, updating = false, onSettings, threadSettings, models = [], modes = [], canPlan = false;
   let available = [], nextMode, gemFull = false, nativeMode, canResume = false;
-  // Async Codex questions don't have an RPC to answer. It keeps working until clock.sleep.
-  let followUp, sleeping, steering;
+  // Codex may keep working or finish without sleeping after an async question.
+  const followUps = [];
+  let steering;
   let lastTurn, saved = 0, pushed, quiet, cancelledWake = false, sentAsk;
   const processes = new Map(), acpTools = new Map(), children = new Map();
   let draining;
-  const current = () => questions.size ? questions.values().next().value.card ?? null : sleeping && followUp || null;
+  const current = () => closed ? null : questions.size ? questions.values().next().value.card ?? null : followUps[0] ?? null;
+  function addQuestion(item) {
+    const qs = item?.questions;
+    if (!Array.isArray(qs) || !qs.length || !qs.every((q) => typeof q?.title === 'string' && q.title.trim() &&
+      (q.options == null || Array.isArray(q.options) && q.options.every((v) => typeof v === 'string')))) return;
+    if (item.id && followUps.some((a) => a.itemId === item.id)) return;
+    followUps.push({ key: randomUUID(), itemId: item.id, async: true, title: 'GPT 需要你补充信息', questions: qs.map((q) =>
+      ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) });
+  }
   const state = () => ({ id, token, busy: !!started, stopping, ask: current() });
   function emit(frame) {
     // Cards are immutable per key. A new connection always gets the full card in snapshot().
@@ -359,6 +368,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (m.status !== 'running' && key !== '$plan') { changes.delete(key); if (!gem) calls.set(key, null); }
   }
   function begin(automatic) {
+    if (automatic) followUps.length = 0; // never steer an unrelated autonomous turn with an old answer
     // Reconnect replays the saved prefix and this live tail once.
     // An unsolicited ACP reply may already be in the transcript with the same prompt count.
     if (lastTurn && !(gem && automatic) && !calls.size && (clipped || items.length > 500 || bytes > 1 << 20)) try {
@@ -396,7 +406,9 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     lastTurn = status === 'completed' && (gem ? !pushed : turn);
     pushed = false;
     const stopped = stopping;
-    followUp = sleeping = steering = null; processes.clear(); acpTools.clear();
+    // A rejected turn/start never began and must leave the previous questions available for retry.
+    if (status !== 'completed' && (turn || stopping || closed)) followUps.length = 0;
+    processes.clear(); acpTools.clear();
     if (closed) children.clear();
     for (const [rpc, q] of questions) if (!children.has(q.thread)) questions.delete(rpc);
     token = started = turn = null; stopping = false; changes.clear();
@@ -550,10 +562,19 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
   function answer(key, value) {
     const [rpc, q] = questions.entries().next().value ?? [];
     const card = current();
-    if (!card || key !== card.key || stopping || !q && steering) throw new Error('问题已失效，请刷新后重试');
+    if (!card || key !== card.key || stopping || !q && (steering || updating)) throw new Error('问题已失效，请刷新后重试');
+    if (card.async && value === null) {
+      if (card.itemId) dismissQuestion?.(id, card.itemId);
+      followUps.shift();
+      return publish();
+    }
     if (card.options ? !card.options.some((o) => o.value === value) : !Array.isArray(value) || value.length !== card.questions.length
-      || !value.every((v) => typeof v === 'string' && v.trim() && v.length <= 8192)) throw new Error('选项无效');
-    if (!q) return send(value.length === 1 ? value[0] : value.map((v, i) => card.questions[i].text + '：' + v).join('\n'), token);
+      || !value.every((v) => card.async && v === null || typeof v === 'string' && v.trim() && v.length <= 8192)) throw new Error('选项无效');
+    if (!q) {
+      const text = value.length === 1 ? value[0] : value.map((v, i) => v && card.questions[i].text + '\n' + v).filter(Boolean).join('\n\n');
+      if (!text) throw new Error('选项无效');
+      return send(text, token);
+    }
     write({ id: rpc, result: q.decide(value) });
     resolved(rpc);
   }
@@ -595,19 +616,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     if (method !== 'item/started' && method !== 'item/completed') return;
     const i = p.item, done = method === 'item/completed';
     if (!i?.type) return;
-    if (i.type === 'sleep') {
-      if (!done) sleeping = i.id;
-      else if (sleeping === i.id) sleeping = null;
-      if (followUp) publish();
-      return;
-    }
     if (i.type === 'agentMessage' || i.type === 'plan') {
       if (!done) return;
-      if (i.questions?.length) {
-        followUp = { key: randomUUID(), title: 'GPT 需要你补充信息', questions: i.questions.map((q) =>
-          ({ text: q.title, options: q.options?.map((label) => ({ label })), other: true })) };
-      }
-      reply(i.text || i.questions?.map((q) => q.title).join('\n'));
+      if (i.type === 'agentMessage' && !stopping) addQuestion(i);
+      reply(i.text || (Array.isArray(i.questions) && i.questions.map((q) => q?.title).join('\n')));
       return;
     }
     if (i.type === 'contextCompaction' && done) return record({ role: 'note', text: '更早的内容已压缩' });
@@ -899,6 +911,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       attaching = false;
       if (gem) acpSettings(r?.configOptions);
       else if (r.model) codexSettings(r);
+      if (!gem && session) for (const item of resumeQuestions?.(actual) ?? []) addQuestion(item);
       if (initialCommands) { receive(initialCommands); initialCommands = null; }
     }
     if (gem) {
@@ -932,14 +945,14 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         emit({ ...state(), items: [], queue });
       } else {
         if (!turn || steering) throw new Error('正在处理上一条消息，请稍后再试');
-        const asked = followUp;
+        const asked = followUps[0];
         steering = active;
         try {
           let recorded = false;
           // The ACK and turn/completed can share one stdout read. Record before consuming the next frame.
           await request('turn/steer', { threadId: id, expectedTurnId: turn, input: [{ type: 'text', text, text_elements: [] }] }, 30000, () => {
             if (token !== active) return;
-            if (asked === followUp) followUp = null;
+            if (asked && asked === followUps[0]) followUps.shift();
             record({ role: 'user', text });
             recorded = true;
           });
@@ -948,10 +961,13 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       }
       return;
     }
+    if (steering) throw new Error('正在确认上一条补充消息，请稍后再试');
+    const asked = followUps[0];
     if (nextMode) {
       await applyNextMode();
-      if (closed || started || questions.size || updating || nextMode) throw new Error('对话状态已变化，请确认后再发');
+      if (closed || started || questions.size || updating || nextMode || asked !== followUps[0]) throw new Error('对话状态已变化，请确认后再发');
     }
+    if (asked) followUps.shift();
     begin(false);
     const key = token;
     sent++; title ||= limit(text.split('\n')[0], 100);
@@ -971,7 +987,11 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
           turn = r.turn.id; publish();
         });
       }
-    } catch (e) { if (token === key && !turn) finish('failed', e.message); throw e; }
+    } catch (e) {
+      if (token === key && !turn) finish('failed', e.message);
+      if (asked && !closed && !started && !e.uncertain) { followUps.unshift(asked); publish(); }
+      throw e;
+    }
   }
   // On Windows turn/interrupt can leave the foreground command running in a background terminal.
   // Never clean the entire thread: earlier turns may have started servers the user wants to keep.

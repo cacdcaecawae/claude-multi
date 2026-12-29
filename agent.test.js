@@ -389,15 +389,18 @@ test('an active goal can start on resume or after a turn, ask, and be interrupte
   assert.equal(a.state().busy, false);
 });
 
-test('Codex async questions wait during sleep and wake only the turn that asked', async (t) => {
+test('Codex async questions appear immediately, survive completion and can be answered in the same conversation', async (t) => {
   const { a, tell, sent, events } = fixture(t);
   await a.ready; await a.send('start');
   const question = { type: 'agentMessage', id: 'q', text: '先做哪个？', delivery: 'async', questions: [{ title: '先做哪个？', options: ['甲', '乙'] }] };
   const clock = { type: 'sleep', id: 's', durationMs: 900000 };
   tell('item/completed', { item: question });
-  assert.equal(a.state().ask, null); // still working
+  const shown = a.state().ask;
+  assert.ok(shown.async && a.state().busy);
+  assert.equal(events.at(-1).ask.key, shown.key);
   tell('item/started', { item: clock });
   const q = a.snapshot().ask;
+  assert.equal(q.key, shown.key);
   assert.deepEqual(q.questions[0].options.map((o) => o.label), ['甲', '乙']);
   assert.equal(events.at(-1).ask.key, q.key);
   assert.throws(() => a.answer(q.key, [' ']));
@@ -416,9 +419,84 @@ test('Codex async questions wait during sleep and wake only the turn that asked'
   const next = a.state().ask;
   assert.notEqual(next.key, q.key);
   assert.throws(() => a.answer(q.key, ['乙']));
+  tell('item/completed', { item: clock });
   tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.equal(a.state().busy, false);
+  assert.equal(a.snapshot().ask.key, next.key);
+  const reply = a.answer(next.key, ['甲']);
+  assert.throws(() => a.answer(next.key, ['乙']), /失效/);
+  await reply;
   assert.equal(a.state().ask, null);
-  assert.throws(() => a.answer(next.key, ['甲']));
+  assert.equal(sent.at(-1).method, 'turn/start');
+  assert.equal(sent.at(-1).params.input[0].text, '甲');
+});
+
+test('ABC without sleep stays actionable after the final message, answers or skips once, and leaves approvals alone', async (t) => {
+  const { a, tell, sent, events } = fixture(t);
+  await a.ready; await a.send('给几个选项');
+  const ask = (id) => tell('item/completed', { item: { id, type: 'agentMessage', delivery: 'async', text: '选 A、B、C',
+    questions: [{ title: '选哪个？', options: ['A', 'B', 'C'] }, { title: '补充要求？' }] } });
+  ask('one');
+  const first = a.state().ask;
+  assert.throws(() => a.answer(first.key, [null, null]));
+  ask('two');
+  tell('item/commandExecution/requestApproval', { command: 'echo ok' }, 45);
+  assert.equal(a.state().ask.detail, 'echo ok');
+  assert.throws(() => a.answer(first.key, null));
+  a.answer(a.state().ask.key, 'decline');
+  assert.equal(a.state().ask.key, first.key);
+  const n = sent.length;
+  a.answer(first.key, null);
+  const second = a.state().ask;
+  assert.notEqual(second.key, first.key);
+  assert.equal(sent.length, n); // dismissing an optional question never steers or interrupts the turn
+  tell('item/completed', { item: { id: 'end', type: 'agentMessage', text: '选项已发出。' } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  assert.deepEqual(events.at(-1).ask, { key: second.key });
+  assert.equal(a.snapshot().ask.questions[0].options.length, 3);
+  await a.answer(second.key, ['B', null]);
+  assert.equal(sent.at(-1).method, 'turn/start');
+  assert.equal(sent.at(-1).params.input[0].text, '选哪个？\nB');
+  assert.equal(a.snapshot().ask, null);
+});
+
+test('Rejected answers keep pending questions for retry, closed sessions invalidate them', async (t) => {
+  const { a, tell, sent, replies, put } = fixture(t);
+  await a.ready; await a.send('start');
+  for (const id of ['one', 'one', 'two']) tell('item/completed', { item: { type: 'agentMessage', id,
+    delivery: 'async', questions: [{ title: id }] } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  const first = a.state().ask.key;
+  replies['turn/start'] = undefined;
+  const reply = a.answer(first, ['A']);
+  put({ id: sent.at(-1).id, error: { message: 'rejected' } });
+  await assert.rejects(reply, /rejected/);
+  assert.equal(a.state().ask.key, first);
+  a.answer(first, null);
+  const second = a.state().ask;
+  assert.equal(second.itemId, 'two');
+  await a.close();
+  assert.equal(a.state().ask, null);
+  assert.throws(() => a.answer(second.key, null), /失效/);
+});
+
+test('Codex discards stale async choices on interruption, manual answers and autonomous turns', async (t) => {
+  const { a, tell, sent } = fixture(t);
+  const ask = () => {
+    tell('item/completed', { item: { type: 'agentMessage', questions: [{ title: '要继续吗？' }] } });
+    return a.state().ask.key;
+  };
+  const finish = (status) => tell('turn/completed', { turn: { id: 'turn-1', status } });
+  await a.ready; await a.send('start');
+  const cancelled = ask(); finish('interrupted');
+  assert.equal(a.state().ask, null); assert.throws(() => a.answer(cancelled, ['是']));
+  await a.send('next');
+  const manual = ask(); finish('completed');
+  await a.send('我来手动答'); assert.throws(() => a.answer(manual, ['是']));
+  const pending = ask(); finish('completed');
+  tell('turn/started', { turnId: 'auto', turn: { id: 'auto' } });
+  assert.equal(a.state().ask, null); assert.throws(() => a.answer(pending, ['是']));
+  assert.ok(!sent.some((m) => m.method === 'turn/steer'));
 });
 
 test('Codex approvals require the current question and a valid answer. Interrupt cannot cross turns', async (t) => {
