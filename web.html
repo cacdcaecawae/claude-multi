@@ -2946,8 +2946,9 @@ function makeConv(body, title) {
     if (view === 'hist') drawLive(); // the terminal may already have a question the debounced redraw hasn't shown
     const why = cantSend();
     if (why) { toast(why, 4000); return false; }
-    const cmd = /^\/([\w-]+)$/.exec(v.trim())?.[1];
-    if (kind === 'agent' && cmd && !agent.commands?.some((x) => x.name === cmd)) {
+    const [, cmd, args] = /^\/([\w-]+)(\s+\S)?/.exec(v) ?? [];
+    // with words after it, only a name that's surely a command: "/tmp 目录满了" is a message
+    if (kind === 'agent' && cmd && (!args ? /^\/[\w-]+\s*$/.test(v) : TERMINAL_CMDS.has(cmd)) && !agent.commands?.some((x) => x.name === cmd)) {
       toast(`/${cmd} 需要切到「终端」使用，输入内容已保留`, 4000);
       return false;
     }
@@ -4300,6 +4301,8 @@ function toolRow(row, m) {
     ? `${active.$tool.wait ? '等你确认' : '正在执行'} · ${active.dataset.k}  ${active.querySelector('.step span').textContent.slice(0, 56)}`
     : `${tools.length} 个操作 · ${[...counts].map(([k, v]) => `${k} ${v}`).join('、')}${failed ? ` · ${failed} 个失败` : ''}`;
 }
+// Codex's and agy's own commands that take words after them
+const TERMINAL_CMDS = new Set(['model', 'review', 'plan', 'goal', 'rename', 'resume', 'fork', 'compact', 'fast', 'permissions', 'side', 'btw', 'mcp', 'usage', 'rewind']);
 function addItems(box, items, gpt = false, live = box) { // gpt: a GPT one's, its replies headed GPT; {gem: true}: a Gemini one's; {mac: its id}: a Mac's one's, headed with its mark
   if (items.length === 1 && items[0].role === 'chunk' && box.$partial) return box.$partial.firstChild.appendData(items[0].text);
   // the turn's 改动 card sits last: out while the turn's new items go in, back at its end after them (a box emptied

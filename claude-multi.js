@@ -4103,7 +4103,7 @@ function slashList(exe, configDir, cwd, timeout = 20000) {
 // what came between the question and the first message the lines show (a row starting ❯ or ●, found by its
 // first words), drawn the way Claude Code draws a conversation. skip: the lines before that message.
 function lead(items, lines, more = false) { // more: the record goes back further than items
-  items = items.filter((it) => it.role !== 'edit'); // the page's 改动 card: no line in a terminal
+  items = items.filter((it) => it.role !== 'edit' && it.role !== 'result'); // the page's 改动 card and tool states: no line in a terminal
   const key = (t) => String(t).split('\n')[0].replace(/[\s*`#>]/g, '').slice(0, 16);
   let cut = -1, skip = 0;
   // each message's key at its last place in the record, made once (each row against every message took ~1 s on a long

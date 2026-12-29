@@ -805,6 +805,8 @@ const press = async (key, shift = false) => {
     await evaluate("ha.say('/tmp 目录满了')");
     assert.equal(chatPosts.at(-1)?.text, '/tmp 目录满了');
     assert.equal(await evaluate("ha.say('/unsupported')"), false);
+    assert.equal(await evaluate("ha.say('/model gpt-x')"), false); // a command with words after it: not a message either
+    assert.equal(chatPosts.at(-1).text, '/tmp 目录满了');
     if (gem) {
       const searched = cmdAsks.length;
       await evaluate("(() => { const t = findAgent('.send textarea'); t.focus(); t.value = '/'; t.dispatchEvent(new Event('input')); })()");

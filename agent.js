@@ -167,7 +167,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
   function tool(key, fields, edits) {
     const prev = calls.get(key);
     if (!key || prev === null) return;
-    if (!prev) reply();
+    if (!prev && !fields.agentPath) reply(); // a child's own child can start while the parent is mid-sentence
     const m = prev ?? { role: 'tool', call: randomUUID(), at: Date.now(), status: 'running', text: 'Tool' };
     const oldSize = size(m);
     Object.assign(m, fields);
@@ -369,6 +369,14 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
     write({ id: rpc, result: q.decide(value) });
     resolved(rpc);
   }
+  // Each thread reports only the children it started itself, so a grandchild is announced on its parent's thread.
+  function startChild(i, parent) {
+    if (!i.agentThreadId || i.agentThreadId === id || !['started', 'interacted'].includes(i.kind)) return;
+    if (!children.has(i.agentThreadId)) children.set(i.agentThreadId, { parent, edits: new Map(), running: new Map() });
+    const key = '$agent:' + i.agentThreadId, agentPath = limit(i.agentPath || i.agentThreadId, 200);
+    tool(key, { text: 'Agent  ' + agentPath, agentPath, status: 'running' });
+    if (!started) { const m = calls.get(key); m.status = 'background'; publish(m); }
+  }
   function endChild(threadId, status) {
     if (!children.delete(threadId)) return;
     for (const [rpc, q] of questions) if (q.thread === threadId) resolved(rpc);
@@ -431,11 +439,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
       case 'imageView': text = 'Read  ' + i.path; break;
       case 'mcpToolCall': text = `MCP  ${i.server}.${i.tool}`; output = i.error?.message; break;
       case 'dynamicToolCall': text = 'Tool  ' + i.tool; break;
-      case 'subAgentActivity':
-        if (!i.agentThreadId || !['started', 'interacted'].includes(i.kind)) return;
-        if (!children.has(i.agentThreadId)) children.set(i.agentThreadId, { parent: turn, edits: new Map() });
-        const agentPath = limit(i.agentPath || i.agentThreadId, 200);
-        return tool('$agent:' + i.agentThreadId, { text: 'Agent  ' + agentPath, agentPath, status: 'running' });
+      case 'subAgentActivity': return startChild(i, turn);
       case 'collabAgentToolCall':
         text = 'Agent  ' + [i.tool, i.prompt].filter(Boolean).join(' · ');
         output = Object.entries(i.agentsStates ?? {}).map(([k, s]) => `${k} · ${s.status} ${s.message ?? ''}`).join('\n'); break;
@@ -584,7 +588,7 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         u.sessionUpdate === 'tool_call_update' && (calls.has(u.toolCallId) || ['pending', 'in_progress'].includes(u.status)))) begin(true);
     }
     // The parent's turn may have ended before its child asks, or before Codex reports its exit.
-    if (!gem && p?.threadId === id && rpc == null && p?.item?.type === 'subAgentActivity' &&
+    if (!gem && (p?.threadId === id || children.has(p?.threadId)) && rpc == null && p?.item?.type === 'subAgentActivity' &&
         (method === 'item/started' || method === 'item/completed')) {
       const i = p.item, child = children.get(i.agentThreadId);
       if (child && (!p.turnId || child.parent === p.turnId) && ['completed', 'interrupted'].includes(i.kind))
@@ -602,6 +606,10 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         if (rpc != null) return childApproval(rpc, p, method, calls.get('$agent:' + p.threadId)).catch(close);
         if (method === 'turn/completed' || method === 'thread/closed')
           return endChild(p.threadId, p.turn?.status === 'completed' ? 'completed' : p.turn?.status === 'failed' ? 'failed' : 'stopped');
+        if (p.item?.type === 'subAgentActivity') return startChild(p.item, p.turnId);
+        // Kept after it completes: an interrupt completes a command whose process lives on. Codex lists the ones still there.
+        if (method === 'item/started' && p.item?.type === 'commandExecution' && p.item.processId && p.item.source !== 'unifiedExecInteraction')
+          child.running.set(p.item.id, p.item.processId);
         if (p.item?.type === 'fileChange' && p.item.id) {
           const k = p.turnId + ':' + p.item.id;
           if (method === 'item/started' && Array.isArray(p.item.changes)) child.edits.set(k, p.item.changes);
@@ -748,13 +756,13 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
   }
   // On Windows turn/interrupt can leave the foreground command running in a background terminal.
   // Never clean the entire thread: earlier turns may have started servers the user wants to keep.
-  async function stopCommands(running) {
+  async function stopCommands(running, threadId = id) {
     let cursor;
     do {
-      const page = await request('thread/backgroundTerminals/list', { threadId: id, cursor }, 3000);
+      const page = await request('thread/backgroundTerminals/list', { threadId, cursor }, 3000);
       for (const { itemId, processId } of page.data) {
         if (!processId || running.get(itemId) !== processId) continue;
-        const result = await request('thread/backgroundTerminals/terminate', { threadId: id, processId }, 3000);
+        const result = await request('thread/backgroundTerminals/terminate', { threadId, processId }, 3000);
         if (!result.terminated) throw new Error('命令退出状态未知');
         running.delete(itemId);
       }
@@ -782,6 +790,12 @@ function connectAgent(proc, { gem, cwd, resume, emit: sendFrame, historyEnd, sav
         await request('turn/interrupt', { threadId: id, turnId: turn });
         if (running.size) try { await stopCommands(running); }
         catch { if (!closed) record({ role: 'note', text: '无法确认命令是否已退出，请检查后台进程。' }); }
+        // Codex lets children go on after the parent's interrupt, and the page has no other way to stop them.
+        // The parent comes first, so nobody is left to start another; a Map also visits what's added meanwhile.
+        for (const [threadId, child] of children) if (child.turn) try {
+          await request('turn/interrupt', { threadId, turnId: child.turn }).catch((e) => { if (children.has(threadId)) throw e; }); // else it just ended
+          if (child.running.size) await stopCommands(child.running, threadId);
+        } catch { if (!closed) record({ role: 'note', text: '无法确认子任务是否已停止，请检查后台进程。' }); }
       }
     } catch (e) { if (token === key) { stopping = false; publish(); } throw e; }
     finally {

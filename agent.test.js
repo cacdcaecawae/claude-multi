@@ -948,6 +948,73 @@ test('a live child can ask after its parent finishes, across another turn, until
   assert.equal(sent.at(-1).error.code, -32600);
 });
 
+test("a child's own child can ask, without cutting the parent's sentence or registering the parent as a child", async (t) => {
+  const { a, id, tell, sent } = fixture(t);
+  await a.ready; await a.send('review');
+  const item = { type: 'subAgentActivity', agentThreadId: 'sub', agentPath: '/root/helper/sub' };
+  const child = { threadId: 'child', turnId: 'c1' }, sub = { threadId: 'sub', turnId: 's1' };
+  const rows = () => a.snapshot().items.filter((m) => m.agentPath).map((m) => [m.agentPath, m.status]);
+  tell('item/started', { ...child, item: { ...item, kind: 'started' } }); // an unknown thread can't bring in its own
+  assert.equal(a.hasChildren, false);
+  tell('item/started', { item: { ...item, agentThreadId: 'child', agentPath: '/root/helper', kind: 'started' } });
+  tell('turn/started', { ...child, turn: { id: 'c1' } });
+  tell('item/agentMessage/delta', { delta: '前半' });
+  tell('item/started', { ...child, item: { ...item, kind: 'started' } });
+  tell('item/completed', { ...child, item: { ...item, agentThreadId: id, agentPath: '/root', kind: 'interacted' } });
+  tell('item/agentMessage/delta', { delta: '后半' });
+  tell('item/completed', { item: { type: 'agentMessage', text: '前半后半' } });
+  assert.deepEqual(a.snapshot().items.filter((m) => m.role === 'claude').map((m) => m.text), ['前半后半']);
+  assert.deepEqual(rows(), [['/root/helper', 'running'], ['/root/helper/sub', 'running']]);
+  tell('turn/started', { ...sub, turn: { id: 's1' } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  tell('turn/completed', { ...child, turn: { id: 'c1', status: 'completed' } });
+  tell('item/commandExecution/requestApproval', { ...sub, command: 'npm test' }, 41);
+  assert.match(a.state().ask.title, /子任务 \/root\/helper\/sub · /);
+  a.answer(a.state().ask.key, 'accept');
+  assert.deepEqual(sent.at(-1), { id: 41, result: { decision: 'accept' } });
+  tell('turn/completed', { ...sub, turn: { id: 's1', status: 'completed' } });
+  assert.deepEqual(rows(), [['/root/helper', 'completed'], ['/root/helper/sub', 'completed']]);
+  assert.equal(a.hasChildren, false);
+});
+
+test('a child started while the parent is idle is in the background, and its parent can report its end', async (t) => {
+  const { a, tell } = fixture(t);
+  await a.ready; await a.send('review');
+  const item = { type: 'subAgentActivity', agentThreadId: 'sub', agentPath: 'sub' }, child = { threadId: 'child', turnId: 'c1' };
+  tell('item/started', { item: { ...item, agentThreadId: 'child', agentPath: 'helper', kind: 'started' } });
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+  tell('item/started', { ...child, item: { ...item, kind: 'started' } });
+  const row = a.snapshot().items.at(-1);
+  assert.deepEqual([row.agentPath, row.status, a.state().busy], ['sub', 'background', false]);
+  tell('item/completed', { ...child, item: { ...item, kind: 'completed' } });
+  assert.equal(a.snapshot().items.find((m) => m.agentPath === 'sub').status, 'completed');
+});
+
+test('停止 also stops the children, theirs, and the commands they started', async (t) => {
+  const { a, put, tell, sent } = fixture(t);
+  await a.ready; await a.send('review');
+  const start = (threadId, on) => {
+    tell('item/started', { ...on, item: { type: 'subAgentActivity', agentThreadId: threadId, agentPath: threadId, kind: 'started' } });
+    tell('turn/started', { threadId, turnId: threadId + '-1', turn: { id: threadId + '-1' } });
+  };
+  start('child'); start('sub', { threadId: 'child', turnId: 'child-1' });
+  tell('item/started', { threadId: 'sub', turnId: 'sub-1', item: { type: 'commandExecution', id: 'cmd', command: 'npm start', processId: '22' } });
+  const asked = async (method) => { for (let i = 0; i < 200 && sent.at(-1).method !== method; i++) await sleep(5); assert.equal(sent.at(-1).method, method); };
+  const stopping = a.stop(a.state().token);
+  tell('turn/completed', { turn: { id: 'turn-1', status: 'interrupted' } });
+  await asked('thread/backgroundTerminals/list');
+  assert.deepEqual(sent.filter((m) => m.method === 'turn/interrupt').map((m) => m.params),
+    [{ threadId: 'session-1', turnId: 'turn-1' }, { threadId: 'child', turnId: 'child-1' }, { threadId: 'sub', turnId: 'sub-1' }]);
+  assert.equal(sent.at(-1).params.threadId, 'sub');
+  put({ id: sent.at(-1).id, result: { data: [{ itemId: 'cmd', processId: '22' }, { itemId: 'other', processId: '23' }], nextCursor: null } });
+  await asked('thread/backgroundTerminals/terminate');
+  assert.deepEqual(sent.at(-1).params, { threadId: 'sub', processId: '22' });
+  put({ id: sent.at(-1).id, result: { terminated: true } });
+  await stopping;
+  assert.equal(a.state().busy, false);
+  assert.ok(!a.snapshot().items.some((m) => m.role === 'note'));
+});
+
 test('finishing normally leaves live commands in the background and unfinished plans incomplete', async (t) => {
   const { a, tell } = fixture(t);
   await a.ready; await a.send('work');

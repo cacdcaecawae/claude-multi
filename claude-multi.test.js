@@ -534,6 +534,8 @@ if (SESSION0) {
   assert.deepEqual(plain(l), [EARLIER, '❯ 第二个问题', MARK]);
   assert.deepEqual(plain(lead(items, ['● 第一个回答'])), ['❯ 第一个问题', MARK]);  // the very first: no note
   assert.equal(lead(items, ['…', '❯ 第二个问题']).text, '');                   // the screen starts at a question
+  // a tool's late state and a changed file are for the page: no line of their own
+  assert.deepEqual(plain(lead([...items.slice(0, 3), { role: 'result', text: '', call: 'x' }, { role: 'edit', text: 'a.js' }, items[3]], ['● 第二个回答'])), [EARLIER, '❯ 第二个问题', MARK]);
   const none = lead(items, ['● 认不出的', '● 两行']);                           // nothing on it found
   assert.equal(none.skip, 2);
   assert.deepEqual(plain(none), [EARLIER, '❯ 第三个问题', MARK]);
